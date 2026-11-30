@@ -1,12 +1,14 @@
 import type { FetchLike } from "./adapters/octoparse.js";
-import { ViciError, viciLeadSearch, viciNumber, type ViciApi } from "./adapters/vicidial.js";
+import { ViciError, viciLeadList, viciLeadSearch, viciListInfo, viciNumber, type ViciApi } from "./adapters/vicidial.js";
 import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
 import { many, one, type Db } from "./db/db.js";
+import { loadSettings } from "./settings.js";
 
 // The live VICIdial check: every lead that could still reach an export has its phone number
 // looked up in VICIdial. A number found there, in any list, holds the lead back as "already in
-// VICIdial". It runs in the background like an Octoparse pull, and only reads.
+// VICIdial"; a number found in one of the lists the team keeps as do-not-call lists (Settings)
+// blocks the lead as DNC. It runs in the background like an Octoparse pull, and only reads.
 // Measured on 1 Dec 2026 against the live dialer: 169 leads in 16 seconds, 7 found.
 
 type User = { id: number; email: string };
@@ -21,8 +23,12 @@ export type ViciCheck = {
   finished_at: Date | null;
 };
 
-// Leads that have not been looked up yet and still matter.
-const WAITING = "l.vici_checked_at IS NULL AND l.phone_e164 IS NOT NULL AND l.status IN ('in_review', 'approved')";
+const LIVE_HIT = "EXISTS (SELECT 1 FROM dedupe_matches m WHERE m.lead_id = l.id AND m.matched_ref LIKE 'vici_lead:%')";
+// Leads that have not been looked up yet and still matter, and leads found in VICIdial before the
+// app read which list they are in.
+const WAITING = `l.phone_e164 IS NOT NULL AND (
+  (l.vici_checked_at IS NULL AND l.status IN ('in_review', 'approved'))
+  OR (l.status = 'in_vici' AND l.vici_lists IS NULL AND ${LIVE_HIT}))`;
 // Gentle on the dialer: a few lookups at a time.
 const AT_ONCE = 3;
 const BATCH = 150;
@@ -47,57 +53,155 @@ export type ViciState = {
   waiting: number;
   checked: number;
   held: number;
+  // Leads blocked because their number is on one of the VICIdial lists kept as do-not-call lists.
+  dncBlocked: number;
+  dncLists: { listId: string; name: string | null }[];
   latest: ViciCheck | null;
   running: boolean;
 };
 
 export async function getViciState(db: Db, config: Pick<Config, "viciApi">): Promise<ViciState> {
-  const counts = await one<{ waiting: number; checked: number; held: number }>(
+  const counts = await one<{ waiting: number; checked: number; held: number; dnc: number }>(
     db,
     `SELECT (count(*) FILTER (WHERE ${WAITING}))::int AS waiting,
             (count(*) FILTER (WHERE l.vici_checked_at IS NOT NULL))::int AS checked,
-            (count(*) FILTER (WHERE l.vici_checked_at IS NOT NULL AND l.status = 'in_vici'))::int AS held
+            (count(*) FILTER (WHERE l.vici_checked_at IS NOT NULL AND l.status = 'in_vici'))::int AS held,
+            (count(*) FILTER (WHERE l.status = 'blocked_dnc' AND EXISTS (
+               SELECT 1 FROM dedupe_matches m WHERE m.lead_id = l.id AND m.match_type = 'dnc' AND m.matched_ref LIKE 'vici_list:%')))::int AS dnc
      FROM leads l`,
   );
   const latest = await one<ViciCheck>(db, "SELECT * FROM vici_checks ORDER BY id DESC LIMIT 1");
-  return { connected: Boolean(config.viciApi), waiting: counts?.waiting ?? 0, checked: counts?.checked ?? 0, held: counts?.held ?? 0, latest, running: latest?.status === "running" };
+  const ids = (await loadSettings(db)).viciDncListIds;
+  const names = await many<{ list_id: string; name: string }>(db, "SELECT list_id, name FROM vici_list_names");
+  return {
+    connected: Boolean(config.viciApi),
+    waiting: counts?.waiting ?? 0,
+    checked: counts?.checked ?? 0,
+    held: counts?.held ?? 0,
+    dncBlocked: counts?.dnc ?? 0,
+    dncLists: ids.map((listId) => ({ listId, name: names.find((row) => row.list_id === listId)?.name ?? null })),
+    latest,
+    running: latest?.status === "running",
+  };
+}
+
+// Applies the "these VICIdial lists are do-not-call lists" setting to what the lookups found. It
+// reads only what is stored, so it is also run when the setting changes.
+export async function applyViciDncLists(db: Db): Promise<{ blocked: number; released: number }> {
+  const ids = (await loadSettings(db)).viciDncListIds;
+  return await db.tx(async (tx) => {
+    // A lead blocked only because of a list that is no longer kept as a DNC list goes back to
+    // "already in VICIdial": its number is still there.
+    await tx.query("DELETE FROM dedupe_matches WHERE match_type = 'dnc' AND matched_ref LIKE 'vici_list:%' AND NOT (substr(matched_ref, 11) = ANY($1::text[]))", [ids]);
+    const released = await many<{ id: number }>(
+      tx,
+      `UPDATE leads l SET status = 'in_vici', updated_at = now(),
+              status_reason = 'Phone is already in VICIdial (list ' || replace(l.vici_lists, ',', ', ') || '), checked live'
+       WHERE l.status = 'blocked_dnc' AND l.vici_lists IS NOT NULL AND l.vici_lists <> ''
+         AND NOT EXISTS (SELECT 1 FROM dedupe_matches m WHERE m.lead_id = l.id AND m.match_type = 'dnc')
+         AND NOT EXISTS (SELECT 1 FROM dnc_numbers n WHERE n.phone_e164 = l.phone_e164)
+       RETURNING l.id`,
+    );
+    const hits = await many<{ id: number; list_id: string; name: string | null }>(
+      tx,
+      `SELECT DISTINCT ON (l.id) l.id, x.list_id, v.name
+       FROM leads l
+       CROSS JOIN LATERAL unnest(string_to_array(l.vici_lists, ',')) AS x(list_id)
+       LEFT JOIN vici_list_names v ON v.list_id = x.list_id
+       WHERE l.status IN ('in_vici', 'in_review', 'approved') AND l.vici_lists IS NOT NULL AND x.list_id = ANY($1::text[])
+       ORDER BY l.id, x.list_id`,
+      [ids],
+    );
+    if (hits.length > 0) {
+      const payload = JSON.stringify(
+        hits.map((hit) => ({
+          id: hit.id,
+          ref: `vici_list:${hit.list_id}`,
+          reason: `Phone is on the VICIdial do-not-call list ${hit.name ? `"${hit.name}" (${hit.list_id})` : hit.list_id}, checked live`,
+        })),
+      );
+      await tx.query(
+        `UPDATE leads SET status = 'blocked_dnc', status_reason = x.reason, updated_at = now()
+         FROM jsonb_to_recordset($1::jsonb) AS x(id int, reason text) WHERE leads.id = x.id`,
+        [payload],
+      );
+      await tx.query(
+        `INSERT INTO dedupe_matches (lead_id, match_type, matched_ref, rule_used)
+         SELECT x.id, 'dnc', x.ref, 'phone' FROM jsonb_to_recordset($1::jsonb) AS x(id int, ref text)`,
+        [payload],
+      );
+    }
+    return { blocked: hits.length, released: released.length };
+  });
 }
 
 type Waiting = { id: number; phone_e164: string };
+type Names = Map<string, string | null>;
 
-async function lookUp(db: Db, fetchImpl: FetchLike, api: ViciApi, lead: Waiting): Promise<boolean> {
+// Reads a list's name from VICIdial once per check and keeps it for the pages.
+async function listName(db: Db, fetchImpl: FetchLike, api: ViciApi, names: Names, listId: string): Promise<string | null> {
+  if (names.has(listId)) return names.get(listId) ?? null;
+  const info = await viciListInfo(fetchImpl, api, listId);
+  names.set(listId, info?.name ?? null);
+  if (info) {
+    await db.query(
+      `INSERT INTO vici_list_names (list_id, name, campaign_id) VALUES ($1, $2, $3)
+       ON CONFLICT (list_id) DO UPDATE SET name = EXCLUDED.name, campaign_id = EXCLUDED.campaign_id, fetched_at = now()`,
+      [listId, info.name, info.campaignId],
+    );
+  }
+  return info?.name ?? null;
+}
+
+async function lookUp(db: Db, fetchImpl: FetchLike, api: ViciApi, names: Names, lead: Waiting): Promise<boolean> {
   const number = viciNumber(lead.phone_e164);
   // A number outside the US and Canada cannot be compared the way VICIdial stores numbers.
   if (!number) {
-    await db.query("UPDATE leads SET vici_checked_at = now() WHERE id = $1", [lead.id]);
+    await db.query("UPDATE leads SET vici_checked_at = now(), vici_lists = '' WHERE id = $1", [lead.id]);
     return false;
   }
-  let result: Awaited<ReturnType<typeof viciLeadSearch>>;
+  const once = async () => {
+    const result = await viciLeadSearch(fetchImpl, api, number);
+    const lists: string[] = [];
+    for (const leadId of result.leadIds.slice(0, 10)) {
+      const listId = await viciLeadList(fetchImpl, api, leadId);
+      if (listId && !lists.includes(listId)) lists.push(listId);
+    }
+    const labels: string[] = [];
+    for (const listId of lists) {
+      const name = await listName(db, fetchImpl, api, names, listId);
+      labels.push(name ? `${listId} "${name}"` : listId);
+    }
+    return { ...result, lists, labels };
+  };
+  let result: Awaited<ReturnType<typeof once>>;
   try {
-    result = await viciLeadSearch(fetchImpl, api, number);
+    result = await once();
   } catch (error) {
     if (!(error instanceof ViciError) || /refused the lookup/.test(error.message)) throw error;
     // One more try for a lookup that failed for a moment.
-    result = await viciLeadSearch(fetchImpl, api, number);
+    result = await once();
   }
   if (!result.found) {
-    await db.query("UPDATE leads SET vici_checked_at = now() WHERE id = $1", [lead.id]);
+    await db.query("UPDATE leads SET vici_checked_at = now(), vici_lists = '' WHERE id = $1", [lead.id]);
     return false;
   }
-  const ids = result.leadIds.slice(0, 5).join(", ");
+  const where = result.labels.length > 0 ? `list ${result.labels.join(", ")}` : `VICIdial lead ${result.leadIds.slice(0, 5).join(", ")}`;
   await db.tx(async (tx) => {
     // Only a lead that is still on its way to an export is held back.
     await tx.query(
-      `UPDATE leads SET vici_checked_at = now(), updated_at = now(),
+      `UPDATE leads SET vici_checked_at = now(), updated_at = now(), vici_lists = $3,
               status = CASE WHEN status IN ('in_review', 'approved') THEN 'in_vici' ELSE status END,
-              status_reason = CASE WHEN status IN ('in_review', 'approved') THEN $2 ELSE status_reason END
+              status_reason = CASE WHEN status IN ('in_review', 'approved', 'in_vici') THEN $2 ELSE status_reason END
        WHERE id = $1`,
-      [lead.id, `Phone is already in VICIdial${ids ? ` (VICIdial lead ${ids})` : ""}, checked live`],
+      [lead.id, `Phone is already in VICIdial (${where}), checked live`, result.lists.join(",")],
     );
-    await tx.query("INSERT INTO dedupe_matches (lead_id, match_type, matched_ref, rule_used) VALUES ($1, 'vici', $2, 'phone')", [
-      lead.id,
-      `vici_lead:${result.leadIds[0] ?? "unknown"}`,
-    ]);
+    await tx.query(
+      `INSERT INTO dedupe_matches (lead_id, match_type, matched_ref, rule_used)
+       SELECT $1, 'vici', $2, 'phone'
+       WHERE NOT EXISTS (SELECT 1 FROM dedupe_matches m WHERE m.lead_id = $1 AND m.matched_ref LIKE 'vici_lead:%')`,
+      [lead.id, `vici_lead:${result.leadIds[0] ?? "unknown"}`],
+    );
   });
   return true;
 }
@@ -119,22 +223,34 @@ export async function startViciCheck(db: Db, config: Pick<Config, "viciApi">, fe
     let checked = 0;
     let found = 0;
     try {
+      const names: Names = new Map();
+      // The names of the do-not-call lists, so a blocked lead says which list it is on.
+      // A name that cannot be read for a moment is read again when a lead is found in that list.
+      for (const listId of (await loadSettings(db)).viciDncListIds) {
+        await listName(db, fetchImpl, api, names, listId).catch((error) => {
+          if (!(error instanceof ViciError) || /refused the lookup/.test(error.message)) throw error;
+        });
+      }
       // Keeps going until nothing is waiting, so leads imported while it runs are covered too.
       for (;;) {
         const leads = await many<Waiting>(db, `SELECT l.id, l.phone_e164 FROM leads l WHERE ${WAITING} ORDER BY l.id LIMIT ${BATCH}`);
         if (leads.length === 0) break;
         for (let start = 0; start < leads.length; start += AT_ONCE) {
-          const results = await Promise.all(leads.slice(start, start + AT_ONCE).map((lead) => lookUp(db, fetchImpl, api, lead)));
+          const results = await Promise.all(leads.slice(start, start + AT_ONCE).map((lead) => lookUp(db, fetchImpl, api, names, lead)));
           checked += results.length;
           found += results.filter(Boolean).length;
           await db.query("UPDATE vici_checks SET checked = $2, found = $3, updated_at = now() WHERE id = $1", [checkId, checked, found]);
         }
+        await applyViciDncLists(db);
       }
+      const dnc = await applyViciDncLists(db);
       await db.query("UPDATE vici_checks SET status = 'done', checked = $2, found = $3, finished_at = now(), updated_at = now() WHERE id = $1", [checkId, checked, found]);
-      await logAudit(db, input.user, "vici.checked", null, { checkId, checked, found });
+      await logAudit(db, input.user, "vici.checked", null, { checkId, checked, found, dncBlockedAtEnd: dnc.blocked });
     } catch (error) {
       if (!(error instanceof ViciError)) console.error(`[vici] check ${checkId} failed`, error);
       const message = error instanceof ViciError ? error.message : "Something went wrong on our side, and it has been logged.";
+      // What was found before it stopped is still sorted into "already there" and "do not call".
+      await applyViciDncLists(db).catch((failure) => console.error(`[vici] check ${checkId}: could not apply the DNC lists`, failure));
       await db
         .query("UPDATE vici_checks SET status = 'failed', checked = $2, found = $3, error = $4, finished_at = now(), updated_at = now() WHERE id = $1", [
           checkId,

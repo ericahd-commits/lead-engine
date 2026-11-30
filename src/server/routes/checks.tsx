@@ -181,10 +181,26 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
                   <strong>{count(vici.held)}</strong>
                 </div>
                 <div>
+                  <span>On a VICIdial DNC list, blocked</span>
+                  <strong>{count(vici.dncBlocked)}</strong>
+                </div>
+                <div>
                   <span>Still to look up</span>
                   <strong>{count(vici.waiting)}</strong>
                 </div>
               </div>
+              <span class="muted small" style="text-wrap:pretty;max-width:none">
+                {vici.dncLists.length > 0 ? (
+                  <>
+                    <b>Kept as do-not-call lists:</b>{" "}
+                    {vici.dncLists.map((list) => (list.name ? `${list.listId} ${list.name}` : list.listId)).join(" · ")}. A number found
+                    in one of these is blocked as DNC and can never be approved or exported.
+                  </>
+                ) : (
+                  <b>No VICIdial list is marked as a do-not-call list.</b>
+                )}{" "}
+                {can(session, "admin") ? <a href="/settings">Change the lists</a> : "An admin changes the lists in Settings."}
+              </span>
               {vici.running && vici.latest ? (
                 <div class="note">
                   <b>
@@ -253,7 +269,16 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
                 </>
               ) : (
                 <>
-                  <b>No DNC list is loaded.</b> Nothing in the app has been scrubbed, and exports say so. Which lists the law
+                  {vici.connected && vici.dncLists.length > 0 ? (
+                    <>
+                      <b>No DNC file is loaded.</b> Numbers on the VICIdial do-not-call lists above are blocked by the live check. A
+                      list that is not in VICIdial (federal or state, for example) has to be uploaded here. Which lists the law
+                    </>
+                  ) : (
+                    <>
+                      <b>No DNC list is loaded.</b> Nothing in the app has been scrubbed, and exports say so. Which lists the law
+                    </>
+                  )}{" "}
                   requires (federal, state, internal) has not been decided in this app; someone responsible for compliance must
                   confirm that before any dialing.
                 </>

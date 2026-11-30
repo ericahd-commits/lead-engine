@@ -21,6 +21,7 @@ import { registerKnownRoutes } from "./routes/known.js";
 import { registerOctoparseRoutes } from "./routes/octoparse.js";
 import { HELD, NEEDS_INFO, registerLeadRoutes } from "./routes/leads.js";
 import { registerSetupRoutes, registerUserRoutes } from "./routes/users.js";
+import { loadSettings } from "../settings.js";
 import { Brand, Chip, count, day, Flash, Page, render, Shell, when } from "./views.js";
 
 const LOGO = new Uint8Array(readFileSync(new URL("./assets/logo.png", import.meta.url)));
@@ -188,7 +189,8 @@ export function createApp(deps: Deps): Hono<Env> {
     const empty = total === 0 && (files?.count ?? 0) === 0;
 
     const needs: { tone: string; title: string; body: string; action: string; href: string }[] = [];
-    if (dnc.listCount === 0) {
+    const viciDnc = Boolean(config.viciApi) && (await loadSettings(db)).viciDncListIds.length > 0;
+    if (dnc.listCount === 0 && !viciDnc) {
       needs.push({
         tone: "warn",
         title: "No DNC list is loaded",

@@ -198,7 +198,12 @@ describe("the whole path through the pages", () => {
       enrichMonthlyCapUsd: 25,
       requiredFields: ["business_name", "phone_e164", "city"],
       sharedDomains: ["facebook.com", "yelp.com"],
+      viciDncListIds: ["999901", "999905", "999912", "999913", "999914", "999915", "999916", "999917"],
     });
+    const lists = await ann.post("/settings", { defaultCountry: "US", viciDncListIds: "999901\n 999917, 999901" });
+    expect(message(lists.location, "ok")).toContain("Settings saved");
+    expect((await db.query("SELECT value FROM settings WHERE key = 'viciDncListIds'")).rows[0]).toEqual({ value: ["999901", "999917"] });
+    expect(message((await ann.post("/settings", { defaultCountry: "US", viciDncListIds: "Z-DNC" })).location, "err")).toContain("digits only");
     expect(message((await ann.post("/settings", { defaultCountry: "USA" })).location, "err")).toContain("not valid");
 
     const demote = await ann.post("/users/1/role", { role: "reviewer" }, { referer: "/users" });
@@ -304,7 +309,10 @@ describe("the live VICIdial check on the pages", () => {
       db,
       config: testConfig({ viciApi: { url: "https://dialer.example.test/vicidial/non_agent_api.php", user: "leadengine", pass: "s3cret-pass" } }),
       fetchImpl: async (url) => {
-        const phone = new URL(String(url)).searchParams.get("phone_number") ?? "";
+        const query = new URL(String(url)).searchParams;
+        if (query.get("function") === "lead_field_info") return new Response("400003", { status: 200 });
+        if (query.get("function") === "list_info") return new Response(`${query.get("list_id")}|List ${query.get("list_id")}|C005|N||||0|`, { status: 200 });
+        const phone = query.get("phone_number") ?? "";
         asked.push(phone);
         return new Response(
           phone === "9375550102" ? `search_key|records_found|lead_ids\n${phone}|1|1291199` : `ERROR: lead_search NO MATCHES FOUND IN THE SYSTEM: |leadengine|||${phone}`,
@@ -335,7 +343,8 @@ describe("the live VICIdial check on the pages", () => {
     expect(after.text).not.toContain("lead(s) now");
     expect((await browser.get(`/imports/${runId}`)).text).toContain("Looked up live in VICIdial");
     expect((await browser.get("/leads?tab=all&lead=1")).text).toContain("Not in VICIdial when looked up live");
-    expect((await browser.get("/leads?tab=all&lead=2")).text).toContain("VICIdial lead 1291199");
+    expect((await browser.get("/leads?tab=all&lead=2")).text).toContain("list 400003");
+    expect(after.text).toContain("999901 List 999901");
     expect((await browser.get("/enrich")).text).not.toContain("have not been looked up in VICIdial yet");
 
     // Only an admin can send every lead through the lookup again.

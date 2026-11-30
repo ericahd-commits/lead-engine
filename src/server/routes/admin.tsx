@@ -3,6 +3,7 @@ import { logAudit } from "../../audit.js";
 import { many, one } from "../../db/db.js";
 import { DEDUPE_KEYS, loadSettings, REQUIRABLE_FIELDS, saveSettings, type Settings } from "../../settings.js";
 import { list, need, ok, str, type App, type Deps } from "../http.js";
+import { applyViciDncLists } from "../../viciCheck.js";
 import { count, Csrf, Page, Pager, render, when } from "../views.js";
 
 const KEY_HELP: Record<string, string> = {
@@ -107,6 +108,13 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
               </label>
             </div>
             <label>
+              VICIdial lists kept as do-not-call lists (list IDs, one per line). A lead whose number is found in one of these is
+              blocked as DNC. Saving re-sorts the leads already looked up.
+              <textarea id="vicidnc" name="viciDncListIds" rows={5}>
+                {settings.viciDncListIds.join("\n")}
+              </textarea>
+            </label>
+            <label>
               Shared websites (one per line). A match on these never counts as a duplicate.
               <textarea id="shared" name="sharedDomains" rows={8}>
                 {settings.sharedDomains.join("\n")}
@@ -159,15 +167,22 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
       // A form without these fields leaves the limits as they are.
       enrichMonthlyCapUsd: str(form, "enrichMonthlyCapUsd") ? Number(str(form, "enrichMonthlyCapUsd")) : current.enrichMonthlyCapUsd,
       enrichMaxPerLeadUsd: str(form, "enrichMaxPerLeadUsd") ? Number(str(form, "enrichMaxPerLeadUsd")) : current.enrichMaxPerLeadUsd,
+      viciDncListIds: "viciDncListIds" in form ? str(form, "viciDncListIds").split(/[\s,]+/) : current.viciDncListIds,
     } as unknown as Settings;
     let saved: Settings;
     try {
       saved = await saveSettings(db, next, session.user.id);
     } catch {
-      return c.redirect("/settings?err=Those+settings+are+not+valid.+The+country+must+be+a+two-letter+code+such+as+US,+and+the+enrichment+limits+must+be+numbers.", 303);
+      return c.redirect("/settings?err=Those+settings+are+not+valid.+The+country+must+be+a+two-letter+code+such+as+US,+the+enrichment+limits+must+be+numbers,+and+VICIdial+list+IDs+are+digits+only.", 303);
     }
     await logAudit(db, session.user, "settings.changed", null, saved);
-    return ok(c, "/settings", "Settings saved. They apply to the next import.");
+    const dnc = await applyViciDncLists(db);
+    const moved = dnc.blocked + dnc.released;
+    return ok(
+      c,
+      "/settings",
+      `Settings saved. They apply to the next import.${moved > 0 ? ` ${count(dnc.blocked)} lead(s) newly blocked as DNC and ${count(dnc.released)} released, from the VICIdial list change.` : ""}`,
+    );
   });
 
   app.get("/account", (c) => {

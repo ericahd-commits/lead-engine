@@ -151,7 +151,8 @@ export async function executeDncListDelete(db: Db, listId: number, user: User): 
          status_reason = (SELECT 'Duplicate of lead #' || m.matched_lead_id FROM dedupe_matches m
                           WHERE m.lead_id = l.id AND m.match_type = 'internal' ORDER BY m.id LIMIT 1)
        WHERE l.status = 'blocked_dnc'
-         AND NOT EXISTS (SELECT 1 FROM dnc_numbers n WHERE n.phone_e164 = l.phone_e164)`,
+         AND NOT EXISTS (SELECT 1 FROM dnc_numbers n WHERE n.phone_e164 = l.phone_e164)
+         AND NOT EXISTS (SELECT 1 FROM dedupe_matches m WHERE m.lead_id = l.id AND m.match_type = 'dnc' AND m.matched_ref LIKE 'vici_list:%')`,
     );
     // With no list left, nothing counts as scrubbed any more.
     await tx.query(

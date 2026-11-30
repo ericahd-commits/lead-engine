@@ -32,6 +32,9 @@ const settingsSchema = z.object({
   enrichMonthlyCapUsd: z.number().min(0).max(5000),
   // The most one lead can cost on Apify's price list: place + website contacts + one named person.
   enrichMaxPerLeadUsd: z.number().min(0.001).max(1),
+  // VICIdial list ids the team keeps as do-not-call lists. A lead whose number the live lookup
+  // finds in one of them is blocked as DNC, not just held back as already in VICIdial.
+  viciDncListIds: z.array(z.string().regex(/^\d{1,14}$/)).max(200),
 });
 
 export type Settings = z.infer<typeof settingsSchema>;
@@ -65,6 +68,9 @@ export const DEFAULT_SETTINGS: Settings = {
   // TODO: starting value, not yet confirmed by the team. Admins change it in Settings.
   enrichMonthlyCapUsd: 25,
   enrichMaxPerLeadUsd: 0.01,
+  // The lists Ericah pointed out on 1 Dec 2026: Z-DNC, Z-DNC-MATCH, DNCC, DC DISCONNECTED, CORP,
+  // DNC, DNCL, JAZZERCISE DNC. Admins change the set in Settings.
+  viciDncListIds: ["999901", "999905", "999912", "999913", "999914", "999915", "999916", "999917"],
 };
 
 export async function loadSettings(db: Db): Promise<Settings> {
@@ -81,6 +87,7 @@ export async function saveSettings(db: Db, next: Settings, userId: number): Prom
     ...next,
     defaultCountry: next.defaultCountry.trim().toUpperCase(),
     sharedDomains: [...new Set(next.sharedDomains.map((domain) => domain.trim().toLowerCase()).filter(Boolean))],
+    viciDncListIds: [...new Set(next.viciDncListIds.map((id) => id.trim()).filter(Boolean))],
   });
   for (const [key, value] of Object.entries(clean)) {
     await db.query(

@@ -313,10 +313,11 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
     // A file uploaded after this import re-checked its leads, so "not compared" only holds while none is loaded.
     const known = await getKnownState(db);
     const viciLive = config.viciApi
-      ? await one<{ waiting: number; held: number }>(
+      ? await one<{ waiting: number; held: number; dnc: number }>(
           db,
           `SELECT (count(*) FILTER (WHERE vici_checked_at IS NULL AND phone_e164 IS NOT NULL AND status IN ('in_review', 'approved')))::int AS waiting,
-                  (count(*) FILTER (WHERE status = 'in_vici'))::int AS held
+                  (count(*) FILTER (WHERE status = 'in_vici'))::int AS held,
+                  (count(*) FILTER (WHERE status = 'blocked_dnc'))::int AS dnc
            FROM leads WHERE run_id = $1`,
           [run.id],
         )
@@ -328,7 +329,7 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
       <Page c={c} title={title} active="imports" step="Step 2" crumb={`Import / #${run.id}`} sub={sub} aside={<Chip value={run.status} />}>
         {summary ? (
           <>
-            {!summary.dncChecked ? (
+            {!summary.dncChecked && !viciLive ? (
               <div class="note warn">
                 <b>These leads were not checked against a DNC list</b>, because none was loaded when the file was imported.
                 Upload one on the <a href="/checks">Checks page</a> and every lead that can still be exported is checked.
@@ -362,10 +363,14 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
                 ] as const
               ).map(([status, label, caveat]) => (
                 <a class="stat" href={`/leads?run=${run.id}&status=${status}`}>
-                  <b>{count(status === "in_vici" && viciLive ? viciLive.held : (summary[status] ?? 0))}</b>
+                  <b>{count(viciLive && status === "in_vici" ? viciLive.held : viciLive && status === "blocked_dnc" ? viciLive.dnc : (summary[status] ?? 0))}</b>
                   <strong>{label}</strong>
                   <span>
-                    {status === "in_vici" && viciLive
+                    {status === "blocked_dnc" && viciLive
+                      ? viciLive.waiting > 0
+                        ? "So far; the live lookup is still running"
+                        : "VICIdial do-not-call lists, looked up live" + (summary.dncChecked ? ", and the loaded files" : "")
+                      : status === "in_vici" && viciLive
                       ? viciLive.waiting > 0
                         ? "So far; the live lookup is still running"
                         : "Looked up live in VICIdial"

@@ -119,6 +119,12 @@ found there, in any list, holds the lead back as "already in VICIdial", with the
   be reached, the check stops and says why; no lead is marked clear because of an error.
 - It is a snapshot at lookup time. An admin can send every lead through the lookup again from the Checks page.
 - Read-only. Nothing is added to or changed in VICIdial; loading leads into a VICIdial list is not built.
+- Do-not-call lists: the team keeps its DNC numbers as ordinary VICIdial lists (Z-DNC, DNCL, JAZZERCISE DNC and
+  others). Settings holds the list IDs that count as do-not-call lists. For every number found, the app reads
+  which lists it is in (`lead_field_info`, `list_info`); a number in one of those lists is blocked as DNC with the
+  list's name, the rest are held back as already in VICIdial. Changing the setting re-sorts leads already looked up.
+- Export batches still describe the DNC scrub by the uploaded DNC files only. A list that is not in VICIdial
+  (federal or state) has to be uploaded as a file.
 - The API user needs "Modify Leads" set to 1 in VICIdial for `lead_search` to be allowed.
 
 ## Enrichment (step 4)

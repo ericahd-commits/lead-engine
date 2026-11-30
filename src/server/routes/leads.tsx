@@ -158,6 +158,8 @@ function checksFor(detail: Detail, dnc: DncState, known: KnownState): Check[] {
   const dncHit = matches.find((match) => match.match_type === "dnc");
   if (!lead.phone_e164) checks.push({ label: "DNC", tone: "", text: "No valid phone number to check" });
   else if (lead.status === "blocked_dnc") checks.push({ label: "DNC", tone: "bad", text: dncHit?.list_name ? `On the list "${dncHit.list_name}"` : (lead.status_reason ?? "On a DNC list") });
+  else if (dnc.listCount === 0 && lead.vici_checked_at)
+    checks.push({ label: "DNC", tone: passed ? "ok" : "", text: `Not on a VICIdial do-not-call list when looked up live, ${when(lead.vici_checked_at)}. No DNC file loaded` });
   else if (dnc.listCount === 0) checks.push({ label: "DNC", tone: "warn", text: "Not checked. No DNC list loaded" });
   else if (lead.dnc_checked_at) checks.push({ label: "DNC", tone: "ok", text: `Clear when last checked, ${when(lead.dnc_checked_at)}` });
   else checks.push({ label: "DNC", tone: "warn", text: "Not checked yet. Run a re-check on the Checks page" });
