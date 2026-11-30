@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { CsvError, parseCsv } from "../src/pipeline/csv.js";
 import { extractDncNumbers, uploadDncList } from "../src/pipeline/dnc.js";
 import { guessMapping } from "../src/pipeline/mapping.js";
-import { nameCityKey, normalizeDomain, normalizeEmail, normalizePhone } from "../src/pipeline/normalize.js";
+import { findSearches } from "../src/pipeline/importRun.js";
+import { nameCityKey, normalizeDomain, normalizeEmail, normalizePhone, streetOnly, usStateCode } from "../src/pipeline/normalize.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
 import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
 
@@ -29,6 +30,24 @@ describe("normalizing", () => {
     expect(nameCityKey("Joe's Pizza, LLC", "Dayton", "OH")).toBe("joes pizza|dayton|oh");
     expect(nameCityKey("JOES PIZZA", "dayton", "oh")).toBe("joes pizza|dayton|oh");
     expect(nameCityKey("Joe's Pizza", null, "OH")).toBeNull();
+  });
+
+  it("writes a US state as its two-letter code and leaves other regions alone", () => {
+    expect(usStateCode("California", "US")).toBe("CA");
+    expect(usStateCode("new  jersey", "USA")).toBe("NJ");
+    expect(usStateCode("ca", "US")).toBe("CA");
+    expect(usStateCode("Ontario", "US")).toBe("Ontario");
+    expect(usStateCode("Georgia", "GE")).toBe("Georgia");
+    expect(usStateCode(null, "US")).toBeNull();
+  });
+
+  it("cuts a full address down to the street only when it ends with the lead's own city", () => {
+    expect(streetOnly("907 Dell Ave, Campbell, CA 95008", "Campbell", ["California", "CA"], "95008")).toBe("907 Dell Ave");
+    expect(streetOnly("1820 W Campbell Ave # A, Campbell, CA 95008", "Campbell", ["California", "CA"], "95008")).toBe("1820 W Campbell Ave # A");
+    expect(streetOnly("12 Main St, Suite 4, Dayton, Ohio 45402-1234, United States", "Dayton", ["Ohio", "OH"], "45402")).toBe("12 Main St, Suite 4");
+    expect(streetOnly("907 Dell Ave", "Campbell", ["CA"], "95008")).toBe("907 Dell Ave");
+    expect(streetOnly("5 Campbell Rd, San Jose, CA 95128", "Campbell", ["CA"], "95008")).toBe("5 Campbell Rd, San Jose, CA 95128");
+    expect(streetOnly("907 Dell Ave, Campbell, CA 95008", null, ["CA"], "95008")).toBe("907 Dell Ave, Campbell, CA 95008");
   });
 
   it("pulls an email out of surrounding text", () => {
@@ -80,6 +99,7 @@ describe("reading CSV files", () => {
       region: "STATE",
       postal_code: "POSTAL_CODE",
       category: "GOOGLE_CATEGORYNAME",
+      place_id: "GOOGLE_PLACE_ID",
     });
   });
 });
@@ -100,6 +120,7 @@ describe("importing a file", () => {
   it("sorts rows into review, duplicate and invalid, and says why", async () => {
     const db = await freshDb();
     const user = await addUser(db, "Rita", "reviewer");
+    await saveSettings(db, { ...DEFAULT_SETTINGS, dedupeKeys: ["phone", "domain"] }, user.id);
     const { runId, summary } = await importCsv(db, user, FILE);
 
     expect(summary).toMatchObject({ total: 8, in_review: 4, duplicate: 2, invalid: 2, blocked_dnc: 0, dncChecked: false });
@@ -138,6 +159,58 @@ describe("importing a file", () => {
     );
     expect(match.rows).toEqual([{ rule_used: "phone", match_type: "internal" }]);
     await db.close();
+  });
+
+  it("reads an Octoparse Google Maps scrape: place ID and phone decide duplicates", async () => {
+    const maps = [
+      "Input_Item,keyword,Title,Address,Postal_Code,Country,City,State,Website,Phone,Google_id,Place_id,Category",
+      '"veterinarian in 95008 Campbell, California, USA","veterinarian in 95008 Campbell, California, USA",MedVet Campbell,"905 Dell Ave, Campbell, CA 95008",95008,US,Campbell,California,https://www.medvet.com/location/campbell/,(408) 371-6252,0x1:0x2,ChIJ-campbell,Animal hospital',
+      // The same business found again by the neighbouring ZIP search, with another number listed.
+      '"veterinarian in 95128 San Jose, California, USA","veterinarian in 95128 San Jose, California, USA",MedVet Campbell,"905 Dell Ave, Campbell, CA 95008",95008,US,Campbell,California,https://www.medvet.com/location/campbell/,(408) 371-6299,0x1:0x2,ChIJ-campbell,Animal hospital',
+      // Another location of the chain: same website, its own place and phone. A separate lead.
+      '"veterinarian in 95128 San Jose, California, USA","veterinarian in 95128 San Jose, California, USA",MedVet San Jose,"10 Park Ave, San Jose, CA 95128",95128,US,San Jose,California,https://www.medvet.com/location/san-jose/,(408) 371-6300,0x3:0x4,ChIJ-sanjose,Animal hospital',
+      // A different place that lists the first lead's phone.
+      '"veterinarian in 95128 San Jose, California, USA","veterinarian in 95128 San Jose, California, USA",MedVet Imaging,"907 Dell Ave, Campbell, CA 95008",95008,US,Campbell,California,,(408) 371-6252,0x5:0x6,ChIJ-imaging,Animal hospital',
+      // The scraper writes "null" where it found nothing; that is not an ID two leads can share.
+      '"veterinarian in 95128 San Jose, California, USA","veterinarian in 95128 San Jose, California, USA",Vet A,"1 A St, San Jose, CA 95128",95128,US,San Jose,California,,(408) 371-6301,,null,Veterinarian',
+      '"veterinarian in 95128 San Jose, California, USA","veterinarian in 95128 San Jose, California, USA",Vet B,"2 B St, San Jose, CA 95128",95128,US,San Jose,California,,(408) 371-6302,,null,Veterinarian',
+    ].join("\n");
+    const db = await freshDb();
+    const user = await addUser(db, "Rita", "reviewer");
+    const { runId, summary } = await importCsv(db, user, maps);
+
+    expect(summary).toMatchObject({ total: 6, in_review: 4, duplicate: 2, invalid: 0, dedupeKeys: ["place_id", "phone"] });
+    const leads = await leadStatuses(db, runId);
+    expect(leads.map((lead) => lead.status)).toEqual(["in_review", "duplicate", "in_review", "duplicate", "in_review", "in_review"]);
+    expect(leads[1]!.reason).toMatch(/^Same Google place ID as lead #\d+$/);
+    expect(leads[3]!.reason).toMatch(/^Same phone as lead #\d+$/);
+
+    const stored = await db.query<{ address: string; region: string; place_id: string | null }>(
+      "SELECT address, region, place_id FROM leads WHERE run_id = $1 ORDER BY id",
+      [runId],
+    );
+    expect(stored.rows[0]).toEqual({ address: "905 Dell Ave", region: "CA", place_id: "ChIJ-campbell" });
+    expect(stored.rows[5]!.place_id).toBeNull();
+
+    // The whole scraped row is still stored as it came.
+    const raw = await db.query<{ payload_json: Record<string, string> }>("SELECT payload_json FROM raw_records WHERE run_id = $1 ORDER BY row_number LIMIT 1", [runId]);
+    expect(raw.rows[0]!.payload_json).toMatchObject({ Address: "905 Dell Ave, Campbell, CA 95008", State: "California" });
+
+    const run = await db.query<{ searches: unknown }>("SELECT params_json->'searches' AS searches FROM runs WHERE id = $1", [runId]);
+    expect(run.rows[0]!.searches).toEqual({
+      column: "keyword",
+      distinct: 2,
+      values: [
+        { text: "veterinarian in 95008 Campbell, California, USA", rows: 1 },
+        { text: "veterinarian in 95128 San Jose, California, USA", rows: 5 },
+      ],
+    });
+    await db.close();
+  });
+
+  it("records no searches for a file that has no search column", () => {
+    expect(findSearches(["Name", "Phone"], [{ Name: "A", Phone: "1" }])).toBeNull();
+    expect(findSearches(["Name", "Keyword"], [{ Name: "A", Keyword: " " }])).toBeNull();
   });
 
   it("uses only the dedupe keys that are switched on", async () => {

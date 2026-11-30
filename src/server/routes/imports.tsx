@@ -2,7 +2,7 @@ import { HTTPException } from "hono/http-exception";
 import { requestApproval } from "../../approvals.js";
 import { many, one } from "../../db/db.js";
 import { describeRunDelete } from "../../deletes.js";
-import { createImport, getSuggestedMapping, ImportError, processImport, type RunSummary } from "../../pipeline/importRun.js";
+import { createImport, getSuggestedMapping, ImportError, KEY_LABEL, processImport, type RunSummary, type Searches } from "../../pipeline/importRun.js";
 import { getKnownState } from "../../pipeline/known.js";
 import { FIELD_LABELS, LEAD_FIELDS } from "../../pipeline/mapping.js";
 import { loadSettings } from "../../settings.js";
@@ -15,6 +15,7 @@ type RunRow = {
   file_name: string | null;
   status: string;
   row_count: number;
+  searches: Searches | null;
   summary_json: RunSummary | null;
   error: string | null;
   created_at: Date;
@@ -35,7 +36,7 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
     const session = c.get("session");
     const runs = await many<RunRow>(
       db,
-      `SELECT r.id, s.name AS source, r.file_name, r.status, r.row_count, r.summary_json, r.error, r.created_at, u.name AS uploader
+      `SELECT r.id, s.name AS source, r.file_name, r.status, r.row_count, r.params_json->'searches' AS searches, r.summary_json, r.error, r.created_at, u.name AS uploader
        FROM runs r JOIN sources s ON s.id = r.source_id LEFT JOIN users u ON u.id = r.created_by
        ORDER BY r.id DESC LIMIT 200`,
     );
@@ -176,7 +177,7 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
     const runId = idParam(c);
     const run = await one<RunRow>(
       db,
-      `SELECT r.id, s.name AS source, r.file_name, r.status, r.row_count, r.summary_json, r.error, r.created_at, u.name AS uploader
+      `SELECT r.id, s.name AS source, r.file_name, r.status, r.row_count, r.params_json->'searches' AS searches, r.summary_json, r.error, r.created_at, u.name AS uploader
        FROM runs r JOIN sources s ON s.id = r.source_id LEFT JOIN users u ON u.id = r.created_by WHERE r.id = $1`,
       [runId],
     );
@@ -198,6 +199,7 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
         c,
         <Page c={c} title={title} active="imports" step="Step 2" crumb={`Import / #${run.id}`} sub={sub}>
           {run.status === "failed" ? <div class="note err">The last attempt failed: {run.error}. No leads were saved. You can try again.</div> : null}
+          <SearchesCard searches={run.searches} />
           <form method="post" action={`/imports/${run.id}/process`} class="card flush" style="animation:rzFade 180ms ease">
             <Csrf session={session} />
             <div class="card-h" style="align-items:flex-start;padding-bottom:16px">
@@ -318,11 +320,12 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
               ))}
             </div>
             <p class="muted small">
-              Rules used: duplicates matched on {summary.dedupeKeys.join(", ") || "nothing"}; required fields:{" "}
+              Rules used: duplicates matched on {summary.dedupeKeys.map((key) => KEY_LABEL[key] ?? key).join(", ") || "nothing"}; required fields:{" "}
               {summary.requiredFields.join(", ") || "none"}. <a href={`/leads?run=${run.id}`}>See all leads from this import</a>
             </p>
           </>
         ) : null}
+        <SearchesCard searches={run.searches} />
         <DeleteCard c={c} runId={run.id} db={db} />
       </Page>,
     );
@@ -355,6 +358,39 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
     await requestApproval(db, { user: session.user, subjectType: "run", subjectId: runId, note: str(c.get("form"), "note") });
     return ok(c, "/approvals", "Delete requested. Nothing is deleted until an admin approves it.");
   });
+}
+
+// What the scraper searched for, as the file's own rows say. Shown only when the file has a
+// search column; a file without one says nothing here rather than "no searches".
+function SearchesCard({ searches }: { searches: Searches | null }) {
+  if (!searches || searches.values.length === 0) return null;
+  const first = searches.values.slice(0, 8);
+  const rest = searches.values.slice(8);
+  const notKept = searches.distinct - searches.values.length;
+  const line = (item: { text: string; rows: number }) => (
+    <div style="display:flex;justify-content:space-between;gap:16px">
+      <span>{item.text}</span>
+      <span class="muted">{count(item.rows)} rows</span>
+    </div>
+  );
+  return (
+    <div class="card" style="display:grid;gap:10px">
+      <div style="display:grid;gap:2px">
+        <h2 style="margin:0">What was searched</h2>
+        <span class="muted small">
+          {count(searches.distinct)} {searches.distinct === 1 ? "search" : "searches"}, read from the file's "{searches.column}" column.
+        </span>
+      </div>
+      <div class="small" style="display:grid;gap:4px">{first.map(line)}</div>
+      {rest.length > 0 ? (
+        <details class="small">
+          <summary style="cursor:pointer;font-weight:600">Show {count(rest.length)} more</summary>
+          <div style="display:grid;gap:4px;margin-top:8px">{rest.map(line)}</div>
+        </details>
+      ) : null}
+      {notKept > 0 ? <span class="muted tiny">{count(notKept)} more are not listed here; every row still holds its own search.</span> : null}
+    </div>
+  );
 }
 
 async function DeleteCard({ c, runId, db }: { c: Ctx; runId: number; db: Deps["db"] }) {

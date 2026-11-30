@@ -87,3 +87,46 @@ export function nameCityKey(name: string | null, city: string | null, region: st
   if (!nameKey || !cityKey) return null;
   return `${nameKey}|${cityKey}|${keyPart(region)}`;
 }
+
+const US_STATES: Record<string, string> = {
+  alabama: "AL", alaska: "AK", arizona: "AZ", arkansas: "AR", california: "CA", colorado: "CO", connecticut: "CT",
+  delaware: "DE", "district of columbia": "DC", florida: "FL", georgia: "GA", hawaii: "HI", idaho: "ID", illinois: "IL",
+  indiana: "IN", iowa: "IA", kansas: "KS", kentucky: "KY", louisiana: "LA", maine: "ME", maryland: "MD",
+  massachusetts: "MA", michigan: "MI", minnesota: "MN", mississippi: "MS", missouri: "MO", montana: "MT",
+  nebraska: "NE", nevada: "NV", "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM", "new york": "NY",
+  "north carolina": "NC", "north dakota": "ND", ohio: "OH", oklahoma: "OK", oregon: "OR", pennsylvania: "PA",
+  "rhode island": "RI", "south carolina": "SC", "south dakota": "SD", tennessee: "TN", texas: "TX", utah: "UT",
+  vermont: "VT", virginia: "VA", washington: "WA", "west virginia": "WV", wisconsin: "WI", wyoming: "WY",
+  "puerto rico": "PR",
+};
+
+const isUs = (country: string | null) => /^(us|usa|u\.s\.a?\.?|united states( of america)?)$/i.test((country ?? "").trim());
+
+// A state as its two-letter code. A two-letter value is upper-cased; a US state written out
+// ("California") becomes its code when the lead is in the US. Anything else is left as it is.
+export function usStateCode(region: string | null, country: string | null): string | null {
+  if (!region) return null;
+  if (/^[A-Za-z]{2}$/.test(region)) return region.toUpperCase();
+  if (!isUs(country)) return region;
+  return US_STATES[region.toLowerCase().replace(/\./g, "").replace(/\s+/g, " ").trim()] ?? region;
+}
+
+const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// The street part of a full address. "907 Dell Ave, Campbell, CA 95008" with city "Campbell"
+// gives "907 Dell Ave". The tail is cut only when it is the lead's own city followed by nothing
+// but its state, ZIP and country; an address that does not end that way is left whole.
+export function streetOnly(
+  address: string | null,
+  city: string | null,
+  regions: (string | null)[],
+  postalCode: string | null,
+): string | null {
+  if (!address || !city) return address;
+  const states = [...new Set(regions.filter((value): value is string => Boolean(value)))].map(escapeRegex);
+  const state = states.length ? `(?:[\\s,]+(?:${states.join("|")}))?` : "";
+  const zip = postalCode ? `(?:[\\s,]+${escapeRegex(postalCode)}(?:-\\d{4})?)?` : "";
+  const tail = new RegExp(`\\s*,\\s*${escapeRegex(city)}${state}${zip}(?:[\\s,]+(?:USA?|United States(?: of America)?))?\\s*$`, "i");
+  const street = address.replace(tail, "").trim();
+  return street.length > 0 ? street : address;
+}

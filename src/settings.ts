@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Db } from "./db/db.js";
 
-export const DEDUPE_KEYS = ["phone", "domain", "name_city"] as const;
+export const DEDUPE_KEYS = ["place_id", "phone", "domain", "name_city"] as const;
 export type DedupeKey = (typeof DEDUPE_KEYS)[number];
 
 export const REQUIRABLE_FIELDS = [
@@ -18,7 +18,8 @@ export const REQUIRABLE_FIELDS = [
 export type RequirableField = (typeof REQUIRABLE_FIELDS)[number];
 
 const settingsSchema = z.object({
-  // TODO (briefing question 3): confirm what makes two leads "the same".
+  // Decided 30 Nov 2026: the same Google place ID or the same phone number. Website and
+  // name-and-city stay available but are off, so two locations of one chain are separate leads.
   dedupeKeys: z.array(z.enum(DEDUPE_KEYS)),
   // Websites that many unrelated businesses share. A match on one of these is not a duplicate.
   sharedDomains: z.array(z.string()),
@@ -32,7 +33,7 @@ const settingsSchema = z.object({
 export type Settings = z.infer<typeof settingsSchema>;
 
 export const DEFAULT_SETTINGS: Settings = {
-  dedupeKeys: ["phone", "domain"],
+  dedupeKeys: ["place_id", "phone"],
   sharedDomains: [
     "facebook.com",
     "m.facebook.com",

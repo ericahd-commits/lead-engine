@@ -50,6 +50,7 @@ type LeadRow = {
   postal_code: string | null;
   country: string | null;
   category: string | null;
+  place_id: string | null;
   status: string;
   status_reason: string | null;
   dnc_checked_at: Date | null;
@@ -114,7 +115,7 @@ type Check = { label: string; tone: string; text: string; href?: string };
 function checksFor(detail: Detail, dnc: DncState, known: KnownState): Check[] {
   const { lead, matches } = detail;
   const passed = PASSED.includes(lead.status);
-  const rule = (value: string) => value.replace("name_city", "name and city").replace("domain", "website");
+  const rule = (value: string) => value.replace("name_city", "name and city").replace("domain", "website").replace("place_id", "Google place ID");
   const checks: Check[] = [];
 
   const internal = matches.filter((match) => match.match_type === "internal");
@@ -179,6 +180,7 @@ const Panel: FC<{ detail: Detail; session: Session; dnc: DncState; known: KnownS
     ["Email", lead.email],
     ["Address", [lead.address, lead.city, lead.region, lead.postal_code, lead.country].filter(Boolean).join(", ") || null],
     ["Category", lead.category],
+    ...(lead.place_id ? ([["Google place ID", lead.place_id]] as [string, string][]) : []),
   ];
   const reason = shown === "needs_info" ? `Needs info: ${lead.note ?? ""}` : lead.status_reason;
   return (

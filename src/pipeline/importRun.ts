@@ -4,7 +4,7 @@ import { loadSettings, type DedupeKey, type Settings } from "../settings.js";
 import { parseCsv } from "./csv.js";
 import { getKnownState, KNOWN_STATUS, knownReason, phonesKnown, type KnownHit } from "./known.js";
 import { cleanMapping, guessMapping, type ColumnMapping } from "./mapping.js";
-import { cleanText, nameCityKey, normalizeDomain, normalizeEmail, normalizePhone } from "./normalize.js";
+import { cleanText, nameCityKey, normalizeDomain, normalizeEmail, normalizePhone, streetOnly, usStateCode } from "./normalize.js";
 
 export class ImportError extends Error {}
 
@@ -34,6 +34,31 @@ function chunks<T>(items: T[], size: number): T[][] {
   return out;
 }
 
+// What the scraper was told to look for, read from the rows themselves. A Google Maps scrape
+// repeats its search on every row ("veterinarian in 95008 Campbell, California, USA").
+export type Searches = { column: string; distinct: number; values: { text: string; rows: number }[] };
+
+const SEARCH_COLUMNS = ["keyword", "keywords", "search keyword", "input item", "search term", "search query", "query", "searchstring", "search string"];
+const SEARCHES_KEPT = 500;
+
+export function findSearches(headers: string[], rows: Record<string, string>[]): Searches | null {
+  const simple = (value: string) => value.toLowerCase().replace(/[_\-.]+/g, " ").replace(/\s+/g, " ").trim();
+  let column: string | undefined;
+  for (const name of SEARCH_COLUMNS) {
+    column = headers.find((header) => simple(header) === name);
+    if (column) break;
+  }
+  if (!column) return null;
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    const text = cleanText(row[column]);
+    if (text) counts.set(text, (counts.get(text) ?? 0) + 1);
+  }
+  if (counts.size === 0) return null;
+  const values = [...counts].map(([text, n]) => ({ text, rows: n }));
+  return { column, distinct: values.length, values: values.slice(0, SEARCHES_KEPT) };
+}
+
 export async function createImport(
   db: Db,
   input: { user: { id: number; email: string }; sourceName: string; fileName: string; text: string; maxRows: number },
@@ -41,6 +66,7 @@ export async function createImport(
   const sourceName = input.sourceName.replace(/\s+/g, " ").trim();
   if (!sourceName) throw new ImportError("Give the source a name, for example the Octoparse task it came from.");
   const parsed = parseCsv(input.text, input.maxRows);
+  const searches = findSearches(parsed.headers, parsed.rows);
 
   return await db.tx(async (tx) => {
     let source = await one<{ id: number }>(tx, "SELECT id FROM sources WHERE lower(name) = lower($1)", [sourceName]);
@@ -54,7 +80,7 @@ export async function createImport(
       tx,
       `INSERT INTO runs (source_id, status, file_name, params_json, row_count, created_by)
        VALUES ($1, 'needs_mapping', $2, $3::jsonb, $4, $5) RETURNING id`,
-      [source!.id, input.fileName, JSON.stringify({ headers: parsed.headers }), parsed.rows.length, input.user.id],
+      [source!.id, input.fileName, JSON.stringify({ headers: parsed.headers, ...(searches ? { searches } : {}) }), parsed.rows.length, input.user.id],
     );
     const runId = run!.id;
 
@@ -102,6 +128,7 @@ type Candidate = {
   postal_code: string | null;
   country: string | null;
   category: string | null;
+  place_id: string | null;
   name_key: string | null;
   status: "in_review" | "duplicate" | "blocked_dnc" | "invalid" | "in_vici" | "in_close";
   status_reason: string | null;
@@ -133,7 +160,10 @@ function buildCandidate(rawId: number, payload: Record<string, string>, mapping:
   const businessName = cell("business_name");
   const city = cell("city");
   const rawRegion = cell("region");
-  const region = rawRegion && /^[A-Za-z]{2}$/.test(rawRegion) ? rawRegion.toUpperCase() : rawRegion;
+  // "California" becomes "CA": a dialer's state field holds two letters.
+  const region = usStateCode(rawRegion, country ?? settings.defaultCountry);
+  const postalCode = cell("postal_code");
+  const placeId = cell("place_id");
 
   return {
     rawId,
@@ -144,12 +174,14 @@ function buildCandidate(rawId: number, payload: Record<string, string>, mapping:
     website_domain: normalizeDomain(website),
     email: normalizeEmail(cell("email")),
     owner_name: cell("owner_name"),
-    address: cell("address"),
+    // Google Maps gives "907 Dell Ave, Campbell, CA 95008"; the city, state and ZIP have their own fields.
+    address: streetOnly(cell("address"), city, [rawRegion, region], postalCode),
     city,
     region,
-    postal_code: cell("postal_code"),
+    postal_code: postalCode,
     country,
     category: cell("category"),
+    place_id: placeId && !/^(null|none|n\/a)$/i.test(placeId) ? placeId : null,
     name_key: nameCityKey(businessName, city, region),
     status: "in_review",
     status_reason: null,
@@ -175,13 +207,14 @@ function missingRequired(candidate: Candidate, settings: Settings): string | nul
 }
 
 function dedupeValue(candidate: Candidate, key: DedupeKey, shared: Set<string>): string | null {
+  if (key === "place_id") return candidate.place_id;
   if (key === "phone") return candidate.phone_e164;
   if (key === "domain") return candidate.website_domain && !shared.has(candidate.website_domain) ? candidate.website_domain : null;
   return candidate.name_key;
 }
 
-const KEY_COLUMN: Record<DedupeKey, string> = { phone: "phone_e164", domain: "website_domain", name_city: "name_key" };
-const KEY_LABEL: Record<DedupeKey, string> = { phone: "phone", domain: "website", name_city: "name and city" };
+const KEY_COLUMN: Record<DedupeKey, string> = { place_id: "place_id", phone: "phone_e164", domain: "website_domain", name_city: "name_key" };
+export const KEY_LABEL: Record<DedupeKey, string> = { place_id: "Google place ID", phone: "phone", domain: "website", name_city: "name and city" };
 
 export async function processImport(
   db: Db,
@@ -305,15 +338,15 @@ export async function processImport(
         const rows = await many<{ id: number; source_record_id: number }>(
           tx,
           `INSERT INTO leads (run_id, source_record_id, business_name, phone_raw, phone_e164, website, website_domain,
-                              email, owner_name, address, city, region, postal_code, country, category, name_key,
+                              email, owner_name, address, city, region, postal_code, country, category, place_id, name_key,
                               status, status_reason, dnc_checked_at)
            SELECT $1, x."rawId", x.business_name, x.phone_raw, x.phone_e164, x.website, x.website_domain,
-                  x.email, x.owner_name, x.address, x.city, x.region, x.postal_code, x.country, x.category, x.name_key,
+                  x.email, x.owner_name, x.address, x.city, x.region, x.postal_code, x.country, x.category, x.place_id, x.name_key,
                   x.status, x.status_reason, CASE WHEN $3::boolean AND x.phone_e164 IS NOT NULL THEN now() END
            FROM jsonb_to_recordset($2::jsonb) AS x(
              "rawId" int, business_name text, phone_raw text, phone_e164 text, website text, website_domain text,
              email text, owner_name text, address text, city text, region text, postal_code text, country text,
-             category text, name_key text, status text, status_reason text)
+             category text, place_id text, name_key text, status text, status_reason text)
            RETURNING id, source_record_id`,
           [run.id, JSON.stringify(part), dncChecked],
         );

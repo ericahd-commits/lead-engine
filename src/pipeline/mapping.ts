@@ -10,6 +10,7 @@ export const LEAD_FIELDS = [
   "postal_code",
   "country",
   "category",
+  "place_id",
 ] as const;
 export type LeadField = (typeof LEAD_FIELDS)[number];
 
@@ -25,6 +26,7 @@ export const FIELD_LABELS: Record<LeadField, string> = {
   postal_code: "ZIP / postal code",
   country: "Country",
   category: "Category",
+  place_id: "Google place ID",
 };
 
 // Which file column feeds each lead field. An empty string means "not in this file".
@@ -42,6 +44,7 @@ const SYNONYMS: Record<LeadField, string[]> = {
   postal_code: ["zip", "zip code", "postal code", "postcode", "postal"],
   country: ["country", "country code"],
   category: ["category", "categories", "industry", "type", "vertical", "business type", "niche", "category name", "categoryname", "google categoryname"],
+  place_id: ["place id", "placeid", "google place id", "google placeid"],
 };
 
 const simplify = (value: string) => value.toLowerCase().replace(/[_\-.]+/g, " ").replace(/\s+/g, " ").trim();

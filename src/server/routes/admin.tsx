@@ -6,6 +6,7 @@ import { idParam, list, need, ok, str, type App, type Deps } from "../http.js";
 import { Avatar, count, Csrf, Page, Pager, render, when } from "../views.js";
 
 const KEY_HELP: Record<string, string> = {
+  place_id: "Same Google place ID (the exact business on Google Maps)",
   phone: "Same phone number",
   domain: "Same website (shared sites like facebook.com are ignored)",
   name_city: "Same business name in the same city",
