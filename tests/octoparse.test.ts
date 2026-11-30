@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { fetchTaskRows, listTasks, rowsToCsv, type FetchLike } from "../src/adapters/octoparse.js";
 import { testConfig } from "../src/config.js";
 import { parseCsv } from "../src/pipeline/csv.js";
+import { failInterruptedPulls, pullsIdle, startPull } from "../src/pulls.js";
 import { createApp } from "../src/server/app.js";
 import { addUser, freshDb } from "./helpers.js";
 
@@ -120,7 +121,8 @@ describe("pulling from Octoparse through the pages", () => {
     expect(await (await app.request(inputsUrl, { headers: { host: HOST, cookie: ann.cookie } })).text()).toContain("gyms in Dayton OH");
 
     const pulled = await pull(app, rita);
-    expect(pulled.headers.get("location")).toMatch(/^\/imports\/1\?ok=Pulled\+2\+rows/);
+    expect(decodeURIComponent(pulled.headers.get("location")!.replace(/\+/g, " "))).toContain("/scrape?ok=Pull started");
+    await pullsIdle();
     const run = await db.query<{ status: string; row_count: number; name: string }>(
       "SELECT r.status, r.row_count, s.name FROM runs r JOIN sources s ON s.id = r.source_id",
     );
@@ -135,6 +137,73 @@ describe("pulling from Octoparse through the pages", () => {
     expect(after).toContain('href="/imports/1"');
     expect(after).toContain("Pull again");
     expect(after).toContain("1 already pulled");
+    await db.close();
+  });
+
+  it("pulls in the background, shows progress, and refuses a second pull while one runs", async () => {
+    const db = await freshDb();
+    const rita = await addUser(db, "Rita", "reviewer");
+    const many = Array.from({ length: 1201 }, (_, index) => ({ Title: `Gym ${index}`, Phone: "937-555-0101" }));
+    const { fetchImpl } = fakeOctoparse(many);
+    // The second page waits until the test lets it through, so the pull can be seen half way.
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const slow: FetchLike = async (url, init) => {
+      if (url.includes("offset=500")) await gate;
+      return fetchImpl(url, init);
+    };
+    const config = testConfig({ octoparseApiKey: "op_sk_test" });
+    const app = createApp({ db, config, fetchImpl: slow });
+    const who = await signIn(app, "rita");
+
+    const { jobId } = await startPull(db, config, slow, { user: rita, taskId: "t1", taskName: "Google Maps gyms Dayton" });
+    await expect.poll(async () => (await db.query<{ rows_fetched: number }>("SELECT rows_fetched FROM pull_jobs WHERE id = $1", [jobId])).rows[0]!.rows_fetched).toBe(500);
+    const during = await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: who.cookie } })).text();
+    expect(during).toContain("500 of 1,201 rows");
+    expect(during).toContain("location.reload");
+    await expect(startPull(db, config, slow, { user: rita, taskId: "t1", taskName: "x" })).rejects.toThrow("already being pulled");
+    await expect(startPull(db, config, slow, { user: rita, taskId: "t2", taskName: "y" })).rejects.toThrow("Another pull is still running");
+    expect((await db.query("SELECT 1 FROM runs")).rows).toHaveLength(0);
+
+    release();
+    await pullsIdle();
+    const job = (await db.query<{ status: string; rows_fetched: number; run_id: number }>("SELECT status, rows_fetched, run_id FROM pull_jobs WHERE id = $1", [jobId])).rows[0];
+    expect(job).toEqual({ status: "done", rows_fetched: 1201, run_id: 1 });
+    const after = await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: who.cookie } })).text();
+    expect(after).toContain("1,201 rows");
+    expect(after).not.toContain("location.reload");
+    await db.close();
+  });
+
+  it("tries a failed page again, records a pull that fails, and marks a pull the restart cut off", async () => {
+    const db = await freshDb();
+    const rita = await addUser(db, "Rita", "reviewer");
+    const config = testConfig({ octoparseApiKey: "op_sk_test" });
+    const { fetchImpl } = fakeOctoparse(ROWS);
+    let failures = 2;
+    const flaky: FetchLike = async (url, init) => {
+      if (url.includes("/data/all") && failures-- > 0) return { ok: false, status: 502, text: async () => "bad gateway" };
+      return fetchImpl(url, init);
+    };
+    await startPull(db, config, flaky, { user: rita, taskId: "t1", taskName: "Flaky" }, { retryDelayMs: 0 });
+    await pullsIdle();
+    expect((await db.query<{ status: string }>("SELECT status FROM pull_jobs WHERE task_id = 't1'")).rows[0]!.status).toBe("done");
+
+    const down: FetchLike = async () => ({ ok: false, status: 502, text: async () => "bad gateway" });
+    await startPull(db, config, down, { user: rita, taskId: "t2", taskName: "Down" }, { retryDelayMs: 0 });
+    await pullsIdle();
+    const failed = (await db.query<{ status: string; error: string }>("SELECT status, error FROM pull_jobs WHERE task_id = 't2'")).rows[0]!;
+    expect(failed.status).toBe("failed");
+    expect(failed.error).toContain("HTTP 502");
+    const app = createApp({ db, config, fetchImpl });
+    const who = await signIn(app, "rita");
+    // The fake account only lists task t1, so the failure is checked on a pull of that task.
+    await db.query("UPDATE pull_jobs SET task_id = 't1' WHERE task_id = 't2'");
+    expect(await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: who.cookie } })).text()).toContain("Last pull failed");
+
+    await db.query("INSERT INTO pull_jobs (task_id, task_name, status, requested_by) VALUES ('t9', 'Cut off', 'running', $1)", [rita.id]);
+    expect(await failInterruptedPulls(db)).toBe(1);
+    expect((await db.query<{ error: string }>("SELECT error FROM pull_jobs WHERE task_id = 't9'")).rows[0]!.error).toContain("The app restarted");
     await db.close();
   });
 });

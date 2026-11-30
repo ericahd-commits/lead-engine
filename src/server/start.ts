@@ -4,6 +4,7 @@ import { bootstrapAdmin } from "../auth.js";
 import { loadConfig } from "../config.js";
 import { openDb } from "../db/db.js";
 import { migrate } from "../db/migrate.js";
+import { failInterruptedPulls } from "../pulls.js";
 import { createApp } from "./app.js";
 
 const config = loadConfig();
@@ -11,6 +12,9 @@ const db = await openDb(config.databaseUrl);
 
 const { applied } = await migrate(db);
 if (applied.length > 0) console.log(`[db] applied migrations: ${applied.join(", ")}`);
+
+const stopped = await failInterruptedPulls(db);
+if (stopped > 0) console.warn(`[pull] ${stopped} Octoparse pull(s) were running when the app last stopped and are marked as stopped.`);
 
 const admin = await bootstrapAdmin(db, config);
 if (admin === "created") console.log(`[auth] created the first admin account for ${config.adminEmail}`);

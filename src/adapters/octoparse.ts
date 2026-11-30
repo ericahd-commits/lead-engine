@@ -84,15 +84,28 @@ export async function fetchTaskRows(
   apiKey: string,
   taskId: string,
   maxRows: number,
+  options: { onProgress?: (fetched: number, total: number | null) => Promise<void> | void; retryDelayMs?: number } = {},
 ): Promise<Record<string, unknown>[]> {
   const rows: Record<string, unknown>[] = [];
+  // A big task is dozens of pages. One page that fails for a moment should not lose the rest,
+  // so a page is tried three times. A refused key is not tried again.
+  const page_ = async (path: string): Promise<unknown> => {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await call(fetchImpl, apiKey, path);
+      } catch (error) {
+        if (attempt >= 3 || !(error instanceof OctoparseError) || /refused the API key/.test(error.message)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, (options.retryDelayMs ?? 3000) * attempt));
+      }
+    }
+  };
   let offset = 0;
   const tooMany = (n: number) =>
     new OctoparseError(
       `This task holds ${n.toLocaleString("en-US")} rows or more; the import limit is ${maxRows.toLocaleString("en-US")}. Export it from Octoparse in parts and upload the files. Nothing was imported.`,
     );
   for (let page = 0; page < Math.ceil(maxRows / PAGE_SIZE) + 2; page += 1) {
-    const answer = await call(fetchImpl, apiKey, `/data/all?taskId=${encodeURIComponent(taskId)}&offset=${offset}&size=${PAGE_SIZE}`);
+    const answer = await page_(`/data/all?taskId=${encodeURIComponent(taskId)}&offset=${offset}&size=${PAGE_SIZE}`);
     const data = isRecord(answer) ? answer.data : null;
     if (!isRecord(data) || !Array.isArray(data.data)) throw new OctoparseError("Octoparse sent task data in a shape this app does not know. Nothing was imported.");
     if (typeof data.total === "number" && data.total > maxRows) throw tooMany(data.total);
@@ -100,6 +113,7 @@ export async function fetchTaskRows(
     if (batch.length === 0) return rows;
     rows.push(...batch);
     if (rows.length > maxRows) throw tooMany(rows.length);
+    await options.onProgress?.(rows.length, typeof data.total === "number" ? data.total : null);
     if (typeof data.total === "number" && rows.length >= data.total) return rows;
     offset = typeof data.offset === "number" && data.offset > offset ? data.offset : offset + batch.length;
   }
