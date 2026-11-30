@@ -69,8 +69,9 @@ export const DEFAULT_SETTINGS: Settings = {
   enrichMonthlyCapUsd: 25,
   enrichMaxPerLeadUsd: 0.01,
   // The lists Ericah pointed out on 1 Dec 2026: Z-DNC, Z-DNC-MATCH, DNCC, DC DISCONNECTED, CORP,
-  // DNC, DNCL, JAZZERCISE DNC. Admins change the set in Settings.
-  viciDncListIds: ["999901", "999905", "999912", "999913", "999914", "999915", "999916", "999917"],
+  // DNC, DNCL, JAZZERCISE DNC, and the C007 copies of DC DISCONNECTED, CORP, DNC and DNCL (999920 to
+  // 999923). Admins change the set in Settings.
+  viciDncListIds: ["999901", "999905", "999912", "999913", "999914", "999915", "999916", "999917", "999920", "999921", "999922", "999923"],
 };
 
 export async function loadSettings(db: Db): Promise<Settings> {
