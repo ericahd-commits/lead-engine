@@ -4,6 +4,7 @@ import { getDncState, type DncState } from "../../pipeline/dnc.js";
 import { getKnownState, KNOWN_LABEL, type KnownKind, type KnownState } from "../../pipeline/known.js";
 import { decideLeads, markNotDuplicate, ReviewError, type Decision } from "../../reviews.js";
 import type { Session } from "../../auth.js";
+import type { Enrichment } from "../../enrich.js";
 import { can, idParam, list, need, ok, refererPath, str, type App, type Deps } from "../http.js";
 import { Chip, count, Csrf, day, Page, Pager, phone, render, statusLabel, when } from "../views.js";
 
@@ -74,6 +75,7 @@ type Detail = {
   matches: Match[];
   decisions: { decision: string; reason: string | null; created_at: Date; name: string }[];
   batches: { id: number; name: string; status: string }[];
+  enrichment: Enrichment | null;
 };
 
 async function loadDetail(db: Db, leadId: number): Promise<Detail | null> {
@@ -105,7 +107,8 @@ async function loadDetail(db: Db, leadId: number): Promise<Detail | null> {
     `SELECT e.id, e.name, e.status FROM export_batch_leads b JOIN export_batches e ON e.id = b.batch_id WHERE b.lead_id = $1`,
     [leadId],
   );
-  return { lead, matches, decisions, batches };
+  const enrichment = await one<Enrichment>(db, "SELECT * FROM lead_enrichment WHERE lead_id = $1", [leadId]);
+  return { lead, matches, decisions, batches, enrichment };
 }
 
 type Check = { label: string; tone: string; text: string; href?: string };
@@ -169,7 +172,7 @@ const Panel: FC<{ detail: Detail; session: Session; dnc: DncState; known: KnownS
   prev,
   next,
 }) => {
-  const { lead, decisions, batches } = detail;
+  const { lead, decisions, batches, enrichment } = detail;
   const reviewer = can(session, "reviewer");
   const editable = PASSED.includes(lead.status);
   const shown = lead.status === "in_review" && lead.needs_info ? "needs_info" : lead.status;
@@ -182,6 +185,20 @@ const Panel: FC<{ detail: Detail; session: Session; dnc: DncState; known: KnownS
     ["Category", lead.category],
     ...(lead.place_id ? ([["Google place ID", lead.place_id]] as [string, string][]) : []),
   ];
+  // What enrichment found, kept apart from the scraped fields above.
+  const found: [string, string | null][] = !enrichment
+    ? []
+    : enrichment.outcome !== "matched"
+      ? [["Result", `${enrichment.outcome_reason ?? ""}${enrichment.returned_name ? ` Returned: ${enrichment.returned_name}${enrichment.returned_address ? `, ${enrichment.returned_address}` : ""}.` : ""}`]]
+      : [
+          ["Business email", enrichment.business_email],
+          ["Instagram", enrichment.instagram],
+          ["Facebook", enrichment.facebook],
+          ["Google rating", enrichment.rating === null ? null : `${enrichment.rating} from ${count(enrichment.reviews_count ?? 0)} reviews`],
+          ...(enrichment.permanently_closed ? ([["Google says", "Permanently closed"]] as [string, string][]) : []),
+          ["Contact", enrichment.contact_name ? [enrichment.contact_name, enrichment.contact_title, enrichment.contact_email, enrichment.contact_linkedin].filter(Boolean).join(" · ") : null],
+          ...(enrichment.contact_discarded ? ([["Contact not kept", enrichment.contact_discarded]] as [string, string][]) : []),
+        ];
   const reason = shown === "needs_info" ? `Needs info: ${lead.note ?? ""}` : lead.status_reason;
   return (
     <div class="card flush" id="panel" data-prev={prev} data-next={next}>
@@ -211,6 +228,16 @@ const Panel: FC<{ detail: Detail; session: Session; dnc: DncState; known: KnownS
 
       <div class="sec">
         {fields.map(([label, value]) => (
+          <div class="frow">
+            <span class="muted">{label}</span>
+            <span style="overflow-wrap:anywhere">{value ?? "—"}</span>
+          </div>
+        ))}
+        <div class="frow">
+          <span class="muted">Enrichment</span>
+          <span>{enrichment ? <Chip value={enrichment.outcome} /> : <span class="muted">Not enriched</span>}</span>
+        </div>
+        {found.map(([label, value]) => (
           <div class="frow">
             <span class="muted">{label}</span>
             <span style="overflow-wrap:anywhere">{value ?? "—"}</span>
@@ -429,7 +456,7 @@ export function registerLeadRoutes(app: App, { db }: Deps): void {
         c={c}
         title="Review"
         active="review"
-        step="Step 4"
+        step="Step 5"
         sub="Leads that passed the automatic checks. Approve, reject, or ask for more info."
         aside={
           reviewer ? (

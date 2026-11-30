@@ -119,7 +119,7 @@ a.chip:hover{filter:brightness(.97)}
 
 label{display:grid;gap:4px;font-size:12px;font-weight:600;color:var(--muted)}
 label.check{display:flex;gap:8px;align-items:center;font-size:13px;font-weight:400;color:var(--ink)}
-input[type=text],input[type=email],input[type=password],input[type=search],select,textarea{width:100%;height:38px;padding:0 12px;border:1px solid var(--line);
+input[type=text],input[type=number],input[type=email],input[type=password],input[type=search],select,textarea{width:100%;height:38px;padding:0 12px;border:1px solid var(--line);
 border-radius:8px;font-size:13px;color:var(--ink);background:#fff;outline:none}
 textarea{height:auto;min-height:120px;padding:10px 12px;line-height:20px}
 input:focus,select:focus,textarea:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(76,112,240,.18)}
@@ -328,8 +328,9 @@ export const Page: FC<{
     { href: "/scrape", label: "Scrape", key: "scrape", tag: "1", hint: "Octoparse tasks" },
     { href: "/imports", label: "Import", key: "imports", tag: "2", hint: "Upload and match columns", badge: nav.unmapped },
     { href: "/checks", label: "Checks", key: "checks", tag: "3", hint: "DNC, VICIdial, Close" },
-    { href: "/leads", label: "Review", key: "review", tag: "4", hint: "Approve or reject", badge: nav.inReview },
-    { href: "/exports", label: "Export", key: "exports", tag: "5", hint: "Batches and downloads" },
+    { href: "/enrich", label: "Enrich", key: "enrich", tag: "4", hint: "Emails, socials, owner" },
+    { href: "/leads", label: "Review", key: "review", tag: "5", hint: "Approve or reject", badge: nav.inReview },
+    { href: "/exports", label: "Export", key: "exports", tag: "6", hint: "Batches and downloads" },
   ];
   const more: NavItem[] = [
     { href: "/audit-log", label: "Audit log", key: "audit", tag: "Lg" },
@@ -360,8 +361,8 @@ export const Page: FC<{
           <div class="writes">
             <strong>External writes are {nav.externalWrites ? "on" : "off"}</strong>
             <span>
-              This build writes to nothing outside and spends nothing. Octoparse is only read. Close and VICIdial are known only
-              from uploaded files, and exports are CSV files.
+              This build writes to nothing outside. Octoparse is only read. Close and VICIdial are known only from uploaded
+              files, and exports are CSV files. Money is spent only on an enrichment run an admin approved.
             </span>
           </div>
         </aside>
@@ -432,6 +433,10 @@ const STATUS: Record<string, [label: string, tone: string]> = {
   used: ["Approved", "ok"],
   void: ["No longer applies", ""],
   loaded: ["Loaded", "ok"],
+  cancelled: ["Cancelled", ""],
+  matched: ["Enriched", "ok"],
+  mismatch: ["Different business, discarded", "warn"],
+  not_found: ["Nothing found", ""],
 };
 
 export const statusLabel = (value: string) => STATUS[value]?.[0] ?? value.replace(/_/g, " ");
@@ -503,6 +508,8 @@ const ESTIMATE_LABELS: Record<string, string> = {
   dncLists: "DNC lists loaded",
   dncNeverLoaded: "DNC scrub",
   cost: "Cost",
+  service: "Service",
+  monthlyCap: "Monthly limit",
   source: "Source",
   fileName: "File",
   rawRecords: "Raw rows",

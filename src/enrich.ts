@@ -1,0 +1,407 @@
+import { getEnrichmentItems, getEnrichmentRun, startEnrichment, type EnrichTarget } from "./adapters/apify.js";
+import type { FetchLike } from "./adapters/octoparse.js";
+import { logAudit } from "./audit.js";
+import type { Config } from "./config.js";
+import { many, one, type Db } from "./db/db.js";
+import { assertApproved, snapshotHash } from "./gate.js";
+import { normalizeDomain, normalizeEmail, normalizePhone } from "./pipeline/normalize.js";
+import { loadSettings } from "./settings.js";
+
+export class EnrichError extends Error {}
+
+type User = { id: number; email: string };
+
+export type EnrichRun = {
+  id: number;
+  status: "awaiting_approval" | "approved" | "running" | "done" | "failed" | "cancelled";
+  lead_count: number;
+  max_cost_usd: number;
+  actual_cost_usd: number | null;
+  external_run_id: string | null;
+  dataset_id: string | null;
+  summary_json: EnrichSummary | null;
+  error: string | null;
+  requested_by: number;
+  created_at: Date;
+  started_at: Date | null;
+  finished_at: Date | null;
+};
+
+export type EnrichSummary = {
+  matched: number;
+  mismatch: number;
+  notFound: number;
+  // Leads the run never reached (it was stopped early). They can go into another run.
+  notReached: number;
+  withEmail: number;
+  withSocial: number;
+  withContact: number;
+  contactsDiscarded: number;
+  closed: number;
+};
+
+// Leads that passed the duplicate and DNC checks and were not held back. Duplicates, invalid
+// rows and leads already in VICIdial or Close are never paid for.
+const ELIGIBLE = `l.status IN ('in_review', 'approved')
+  AND NOT EXISTS (SELECT 1 FROM lead_enrichment e WHERE e.lead_id = l.id)
+  AND NOT EXISTS (SELECT 1 FROM enrich_run_leads x JOIN enrich_runs r ON r.id = x.run_id
+                  WHERE x.lead_id = l.id AND r.status IN ('awaiting_approval', 'approved', 'running'))`;
+
+export async function countEligible(db: Db, importId: number | null): Promise<number> {
+  const row = await one<{ n: number }>(db, `SELECT count(*)::int AS n FROM leads l WHERE ${ELIGIBLE} AND ($1::int IS NULL OR l.run_id = $1::int)`, [importId]);
+  return row?.n ?? 0;
+}
+
+export async function eligibleByImport(db: Db): Promise<{ id: number; name: string; n: number }[]> {
+  return await many(
+    db,
+    `SELECT r.id, s.name, count(*)::int AS n FROM leads l JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
+     WHERE ${ELIGIBLE} GROUP BY r.id, s.name ORDER BY r.id DESC LIMIT 100`,
+  );
+}
+
+// What this month's runs cost, counting a run that has not finished at its full limit.
+export async function monthSpend(db: Db): Promise<number> {
+  const row = await one<{ usd: number | null }>(
+    db,
+    `SELECT sum(CASE WHEN status IN ('done', 'failed') THEN coalesce(actual_cost_usd, max_cost_usd) ELSE max_cost_usd END)::float8 AS usd
+     FROM enrich_runs
+     WHERE status <> 'cancelled' AND NOT (status = 'failed' AND external_run_id IS NULL)
+       AND created_at >= date_trunc('month', now())`,
+  );
+  return row?.usd ?? 0;
+}
+
+export const usd = (value: number) => `$${value.toFixed(2)}`;
+
+export async function getEnrichRun(db: Db, runId: number): Promise<EnrichRun> {
+  const run = await one<EnrichRun>(db, "SELECT * FROM enrich_runs WHERE id = $1", [runId]);
+  if (!run) throw new EnrichError("That enrichment run does not exist.");
+  return run;
+}
+
+async function runLeadIds(db: Db, runId: number): Promise<number[]> {
+  return (await many<{ lead_id: number }>(db, "SELECT lead_id FROM enrich_run_leads WHERE run_id = $1 ORDER BY lead_id", [runId])).map((row) => row.lead_id);
+}
+
+// What an approval of a run covers: these leads, and no more than this much money.
+export async function describeEnrichRun(db: Db, runId: number): Promise<{ hash: string; estimate: Record<string, unknown> }> {
+  const run = await getEnrichRun(db, runId);
+  const ids = await runLeadIds(db, runId);
+  const settings = await loadSettings(db);
+  return {
+    hash: snapshotHash({ run: runId, leads: ids, max: run.max_cost_usd }),
+    estimate: {
+      leads: ids.length,
+      service: "Apify, Google Maps Scraper",
+      cost: `Up to ${usd(run.max_cost_usd)}. Apify is told to stop the run at that amount; runs so far cost about half of the limit.`,
+      monthlyCap: `${usd(await monthSpend(db))} of ${usd(settings.enrichMonthlyCapUsd)} set aside this month, this run included`,
+    },
+  };
+}
+
+// Puts eligible leads into a run that waits for an admin. Nothing is sent or spent here.
+export async function createEnrichRun(
+  db: Db,
+  input: { user: User; importId: number | null; limit: number | null },
+): Promise<{ runId: number; leads: number; maxCostUsd: number }> {
+  const settings = await loadSettings(db);
+  const limit = input.limit && input.limit > 0 ? Math.min(input.limit, 5000) : 5000;
+  return await db.tx(async (tx) => {
+    const leads = await many<{ id: number }>(
+      tx,
+      `SELECT l.id FROM leads l WHERE ${ELIGIBLE} AND ($1::int IS NULL OR l.run_id = $1::int) ORDER BY l.id LIMIT ${limit}`,
+      [input.importId],
+    );
+    if (leads.length === 0) throw new EnrichError("There are no leads waiting to be enriched.");
+    const maxCostUsd = Math.max(0.05, Math.ceil(leads.length * settings.enrichMaxPerLeadUsd * 100) / 100 + 0.01);
+    const spent = await monthSpend(tx);
+    if (spent + maxCostUsd > settings.enrichMonthlyCapUsd + 1e-9) {
+      throw new EnrichError(
+        `This run could cost up to ${usd(maxCostUsd)}, and ${usd(spent)} of this month's ${usd(settings.enrichMonthlyCapUsd)} limit is already set aside. Enrich fewer leads, or have an admin raise the limit in Settings.`,
+      );
+    }
+    const run = await one<{ id: number }>(
+      tx,
+      "INSERT INTO enrich_runs (status, lead_count, max_cost_usd, requested_by) VALUES ('awaiting_approval', $1, $2, $3) RETURNING id",
+      [leads.length, maxCostUsd, input.user.id],
+    );
+    await tx.query("INSERT INTO enrich_run_leads (run_id, lead_id) SELECT $1, x::int FROM jsonb_array_elements_text($2::jsonb) AS x", [
+      run!.id,
+      JSON.stringify(leads.map((lead) => lead.id)),
+    ]);
+    await logAudit(tx, input.user, "enrich.requested", `enrich_run:${run!.id}`, { leads: leads.length, maxCostUsd });
+    return { runId: run!.id, leads: leads.length, maxCostUsd };
+  });
+}
+
+export async function cancelEnrichRun(db: Db, input: { user: User; runId: number }): Promise<void> {
+  await db.tx(async (tx) => {
+    const run = await getEnrichRun(tx, input.runId);
+    if (run.status !== "awaiting_approval" && run.status !== "approved") throw new EnrichError("Only a run that has not started can be cancelled.");
+    await tx.query("UPDATE enrich_runs SET status = 'cancelled', finished_at = now() WHERE id = $1", [run.id]);
+    await tx.query(
+      "UPDATE approvals SET status = 'void', decision_note = 'The run was cancelled.' WHERE subject_type = 'enrich_run' AND subject_id = $1 AND status IN ('pending', 'approved')",
+      [run.id],
+    );
+    await logAudit(tx, input.user, "enrich.cancelled", `enrich_run:${run.id}`, {});
+  });
+}
+
+type RunLead = {
+  id: number;
+  business_name: string | null;
+  phone_e164: string | null;
+  website_domain: string | null;
+  address: string | null;
+  city: string | null;
+  region: string | null;
+  postal_code: string | null;
+  place_id: string | null;
+};
+
+async function runLeads(db: Db, runId: number): Promise<RunLead[]> {
+  return await many<RunLead>(
+    db,
+    `SELECT l.id, l.business_name, l.phone_e164, l.website_domain, l.address, l.city, l.region, l.postal_code, l.place_id
+     FROM enrich_run_leads x JOIN leads l ON l.id = x.lead_id WHERE x.run_id = $1 ORDER BY l.id`,
+    [runId],
+  );
+}
+
+const PLACE_ID = /^(ChIJ|GhIJ)[\w-]{23}$/;
+const searchFor = (lead: RunLead) => [lead.business_name, lead.address, lead.city, lead.region].filter(Boolean).join(", ");
+
+function targetOf(leads: RunLead[]): EnrichTarget {
+  return {
+    placeIds: leads.filter((lead) => lead.place_id && PLACE_ID.test(lead.place_id)).map((lead) => lead.place_id!),
+    searches: leads.filter((lead) => !(lead.place_id && PLACE_ID.test(lead.place_id))).map(searchFor),
+  };
+}
+
+// Starts the paid run. It passes only with an admin's approval of exactly these leads and this
+// limit, and a run can be started once.
+export async function startEnrichRun(
+  db: Db,
+  config: Pick<Config, "requireSecondApprover" | "apifyApiToken">,
+  fetchImpl: FetchLike,
+  input: { user: User; runId: number },
+): Promise<void> {
+  if (!config.apifyApiToken) throw new EnrichError("Apify is not connected (APIFY_API_TOKEN is not set). Nothing was started.");
+  const run = await getEnrichRun(db, input.runId);
+  if (run.status !== "approved") throw new EnrichError("This run is not waiting to be started.");
+  const described = await describeEnrichRun(db, run.id);
+  const approval = await assertApproved(db, config, { actionType: "spend", subjectType: "enrich_run", subjectId: run.id, snapshotHash: described.hash });
+
+  // Claimed first, so a second click cannot start a second paid run.
+  const claimed = await one<{ id: number }>(
+    db,
+    "UPDATE enrich_runs SET status = 'running', started_at = now(), error = NULL WHERE id = $1 AND status = 'approved' RETURNING id",
+    [run.id],
+  );
+  if (!claimed) throw new EnrichError("This run has already been started.");
+  try {
+    const started = await startEnrichment(fetchImpl, config.apifyApiToken, targetOf(await runLeads(db, run.id)), run.max_cost_usd);
+    await db.query("UPDATE enrich_runs SET external_run_id = $2, dataset_id = $3 WHERE id = $1", [run.id, started.runId, started.datasetId]);
+    await db.query("UPDATE approvals SET status = 'used' WHERE id = $1", [approval.id]);
+    await logAudit(db, input.user, "enrich.started", `enrich_run:${run.id}`, { apifyRun: started.runId, leads: run.lead_count, maxCostUsd: run.max_cost_usd, approvalId: approval.id });
+  } catch (error) {
+    await db.query("UPDATE enrich_runs SET status = 'approved', started_at = NULL, error = $2 WHERE id = $1", [run.id, (error as Error).message]);
+    throw error;
+  }
+}
+
+const WORDS_TO_SKIP = new Set(["the", "and", "of", "at", "llc", "inc", "co", "corp", "ltd", "pllc", "pc", "pa"]);
+const words = (value: string | null | undefined) =>
+  (value ?? "")
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(" ")
+    .filter((word) => word && !WORDS_TO_SKIP.has(word));
+
+// Two names are the same business when one holds the other ("Elm Vet" / "Elm Vet Hospital - Main St")
+// or most of the shorter name's words are in the longer one.
+export function sameName(a: string | null, b: string | null): boolean {
+  const first = words(a);
+  const second = words(b);
+  if (first.length === 0 || second.length === 0) return false;
+  const [short, long] = first.length <= second.length ? [first, second] : [second, first];
+  if (long.join("").includes(short.join(""))) return true;
+  const shared = short.filter((word) => long.includes(word)).length;
+  return shared / short.length >= 0.6 && shared >= Math.min(2, short.length);
+}
+
+const streetNumber = (value: string | null | undefined) => (value ?? "").match(/\b(\d{1,6})\b/)?.[1] ?? null;
+const zip5 = (value: string | null | undefined) => (value ?? "").match(/\b(\d{5})\b/)?.[1] ?? null;
+const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : null);
+const texts = (value: unknown) => (Array.isArray(value) ? value.map(text).filter((item): item is string => item !== null) : []);
+
+export function sameAddress(lead: Pick<RunLead, "address" | "city" | "postal_code">, item: Record<string, unknown>): boolean {
+  const street = text(item.street) ?? text(item.address);
+  const sameCity = Boolean(lead.city && text(item.city) && lead.city.toLowerCase() === text(item.city)!.toLowerCase());
+  const sameZip = Boolean(lead.postal_code && zip5(lead.postal_code) === zip5(text(item.postalCode)));
+  if (!lead.address) return sameCity || sameZip;
+  const number = streetNumber(lead.address);
+  if (number && number !== streetNumber(street)) return false;
+  return sameCity || sameZip;
+}
+
+export type Enrichment = {
+  outcome: "matched" | "mismatch" | "not_found";
+  outcome_reason: string | null;
+  returned_name: string | null;
+  returned_address: string | null;
+  business_email: string | null;
+  instagram: string | null;
+  facebook: string | null;
+  rating: number | null;
+  reviews_count: number | null;
+  permanently_closed: boolean | null;
+  contact_name: string | null;
+  contact_title: string | null;
+  contact_email: string | null;
+  contact_linkedin: string | null;
+  contact_discarded: string | null;
+};
+
+const EMPTY: Enrichment = {
+  outcome: "not_found",
+  outcome_reason: null,
+  returned_name: null,
+  returned_address: null,
+  business_email: null,
+  instagram: null,
+  facebook: null,
+  rating: null,
+  reviews_count: null,
+  permanently_closed: null,
+  contact_name: null,
+  contact_title: null,
+  contact_email: null,
+  contact_linkedin: null,
+  contact_discarded: null,
+};
+
+// Addresses that web pages carry but nobody reads: error trackers, site builders, image names.
+const JUNK_EMAIL = /(sentry|wixpress|example|domain)\.|\.(png|jpe?g|gif|webp|svg)$|^(noreply|no-reply|donotreply)@/i;
+const emailDomain = (email: string | null) => (email ? (email.split("@")[1] ?? null) : null);
+
+// Turns what Apify returned for a lead into what is kept. The rule from the lead team: when the
+// business that came back is not the lead's own (by name and address), nothing it returned is kept.
+export function judge(lead: RunLead, item: Record<string, unknown> | undefined): Enrichment {
+  if (!item) return { ...EMPTY, outcome_reason: "Google Maps returned nothing for this lead." };
+  const name = text(item.title);
+  const address = text(item.address);
+  const samePlace = Boolean(lead.place_id && text(item.placeId) === lead.place_id);
+  const samePhone = Boolean(lead.phone_e164 && normalizePhone(text(item.phoneUnformatted), "US") === lead.phone_e164);
+  const nameOk = sameName(lead.business_name, name);
+  const addressOk = sameAddress(lead, item);
+  if (!samePlace && !(nameOk && (addressOk || samePhone))) {
+    const why = !nameOk ? "the name is different" : "the address and phone are different";
+    return { ...EMPTY, outcome: "mismatch", outcome_reason: `A different business came back (${why}), so nothing from it was kept.`, returned_name: name, returned_address: address };
+  }
+
+  const site = normalizeDomain(text(item.website)) ?? text(item.domain) ?? lead.website_domain;
+  const emails = texts(item.emails).map((email) => normalizeEmail(email)).filter((email): email is string => Boolean(email) && !JUNK_EMAIL.test(email!));
+  const person = Array.isArray(item.leadsEnrichment) ? (item.leadsEnrichment.find((entry) => typeof entry === "object" && entry !== null) as Record<string, unknown> | undefined) : undefined;
+  const contact = { name: null as string | null, title: null as string | null, email: null as string | null, linkedin: null as string | null, discarded: null as string | null };
+  if (person && text(person.fullName)) {
+    const personEmail = normalizeEmail(text(person.email));
+    const company = normalizeDomain(text(person.companyWebsite));
+    // The person must belong to this business's own website. A web agency's founder is not the owner.
+    const theirs = Boolean(site && (company === site || emailDomain(personEmail) === site));
+    if (theirs) Object.assign(contact, { name: text(person.fullName), title: text(person.jobTitle), email: personEmail, linkedin: text(person.linkedinProfile) });
+    else contact.discarded = `${text(person.fullName)}${text(person.jobTitle) ? `, ${text(person.jobTitle)}` : ""} works for ${text(person.companyName) ?? company ?? "another company"}, not this business.`;
+  }
+  return {
+    outcome: "matched",
+    outcome_reason: samePlace ? "Same Google place ID." : `Same name and ${addressOk ? "address" : "phone"}.`,
+    returned_name: name,
+    returned_address: address,
+    business_email: emails.find((email) => emailDomain(email) === site) ?? emails[0] ?? null,
+    instagram: texts(item.instagrams)[0] ?? null,
+    facebook: texts(item.facebooks)[0] ?? null,
+    rating: typeof item.totalScore === "number" ? item.totalScore : null,
+    reviews_count: typeof item.reviewsCount === "number" ? item.reviewsCount : null,
+    permanently_closed: typeof item.permanentlyClosed === "boolean" ? item.permanentlyClosed : null,
+    contact_name: contact.name,
+    contact_title: contact.title,
+    contact_email: contact.email,
+    contact_linkedin: contact.linkedin,
+    contact_discarded: contact.discarded,
+  };
+}
+
+const COLUMNS = Object.keys(EMPTY) as (keyof Enrichment)[];
+
+// Asks Apify how a running run is doing and, once it has ended, stores what came back. Reading
+// results costs nothing. Safe to call on every page view.
+export async function collectEnrichRun(db: Db, config: Pick<Config, "apifyApiToken">, fetchImpl: FetchLike, runId: number): Promise<EnrichRun> {
+  const run = await getEnrichRun(db, runId);
+  if (run.status !== "running" || !run.external_run_id || !run.dataset_id || !config.apifyApiToken) return run;
+  const state = await getEnrichmentRun(fetchImpl, config.apifyApiToken, run.external_run_id);
+  if (!state.finished) return run;
+
+  const items = await getEnrichmentItems(fetchImpl, config.apifyApiToken, run.dataset_id, run.lead_count);
+  const byPlace = new Map<string, Record<string, unknown>>();
+  const bySearch = new Map<string, Record<string, unknown>>();
+  for (const item of items) {
+    if (text(item.placeId) && !byPlace.has(text(item.placeId)!)) byPlace.set(text(item.placeId)!, item);
+    if (text(item.searchString) && !bySearch.has(text(item.searchString)!)) bySearch.set(text(item.searchString)!, item);
+  }
+  const leads = await runLeads(db, run.id);
+  const summary: EnrichSummary = { matched: 0, mismatch: 0, notFound: 0, notReached: 0, withEmail: 0, withSocial: 0, withContact: 0, contactsDiscarded: 0, closed: 0 };
+  const rows: (Enrichment & { lead_id: number })[] = [];
+  for (const lead of leads) {
+    const item = (lead.place_id ? byPlace.get(lead.place_id) : undefined) ?? bySearch.get(searchFor(lead));
+    // A run that was stopped early says nothing about the leads it never got to.
+    if (!item && !state.succeeded) {
+      summary.notReached += 1;
+      continue;
+    }
+    const result = judge(lead, item);
+    rows.push({ ...result, lead_id: lead.id });
+    if (result.outcome === "matched") summary.matched += 1;
+    else if (result.outcome === "mismatch") summary.mismatch += 1;
+    else summary.notFound += 1;
+    if (result.business_email) summary.withEmail += 1;
+    if (result.instagram || result.facebook) summary.withSocial += 1;
+    if (result.contact_name) summary.withContact += 1;
+    if (result.contact_discarded) summary.contactsDiscarded += 1;
+    if (result.permanently_closed) summary.closed += 1;
+  }
+
+  const failed = !state.succeeded && rows.length === 0;
+  return await db.tx(async (tx) => {
+    const still = await one<{ id: number }>(tx, "SELECT id FROM enrich_runs WHERE id = $1 AND status = 'running' FOR UPDATE", [run.id]);
+    if (!still) return await getEnrichRun(tx, run.id);
+    for (let start = 0; start < rows.length; start += 500) {
+      await tx.query(
+        `INSERT INTO lead_enrichment (lead_id, run_id, ${COLUMNS.join(", ")})
+         SELECT x.lead_id, $1, ${COLUMNS.map((column) => `x.${column}`).join(", ")}
+         FROM jsonb_to_recordset($2::jsonb) AS x(lead_id int, outcome text, outcome_reason text, returned_name text, returned_address text,
+              business_email text, instagram text, facebook text, rating float8, reviews_count int, permanently_closed boolean,
+              contact_name text, contact_title text, contact_email text, contact_linkedin text, contact_discarded text)
+         ON CONFLICT (lead_id) DO NOTHING`,
+        [run.id, JSON.stringify(rows.slice(start, start + 500))],
+      );
+    }
+    await tx.query(
+      "UPDATE enrich_runs SET status = $2, finished_at = now(), actual_cost_usd = $3, summary_json = $4::jsonb, error = $5 WHERE id = $1",
+      [
+        run.id,
+        failed ? "failed" : "done",
+        state.costUsd,
+        JSON.stringify(summary),
+        state.succeeded ? null : `Apify ended the run early (${state.status}). ${summary.notReached} lead(s) were not reached and can go into another run.`,
+      ],
+    );
+    await logAudit(tx, "system", "enrich.finished", `enrich_run:${run.id}`, { apifyStatus: state.status, costUsd: state.costUsd, ...summary });
+    return await getEnrichRun(tx, run.id);
+  });
+}
+
+export async function listEnrichRuns(db: Db): Promise<(EnrichRun & { requester: string })[]> {
+  return await many(db, "SELECT r.*, u.name AS requester FROM enrich_runs r JOIN users u ON u.id = r.requested_by ORDER BY r.id DESC LIMIT 50");
+}

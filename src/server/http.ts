@@ -1,7 +1,9 @@
 import type { Context, Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { FetchLike } from "../adapters/octoparse.js";
+import { ApifyError } from "../adapters/apify.js";
 import { OctoparseError } from "../adapters/octoparse.js";
+import { EnrichError } from "../enrich.js";
 import { ApprovalError } from "../approvals.js";
 import { AuthError, type Role, type Session } from "../auth.js";
 import type { Config } from "../config.js";
@@ -93,7 +95,7 @@ export function ok(c: Ctx, path: string, message: string): Response {
 // Mistakes a person can fix (a bad file, a missing reason, an action that is not allowed yet).
 // They go back to the page they came from with the message; anything else is a real error.
 export function isUserError(error: unknown): boolean {
-  return [ApprovalError, AuthError, DeleteError, ExportError, GateError, CsvError, DncError, ImportError, KnownError, OctoparseError, ReviewError].some(
+  return [ApifyError, EnrichError, ApprovalError, AuthError, DeleteError, ExportError, GateError, CsvError, DncError, ImportError, KnownError, OctoparseError, ReviewError].some(
     (type) => error instanceof type,
   );
 }

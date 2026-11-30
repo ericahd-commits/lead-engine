@@ -96,6 +96,16 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
               Country for numbers with no country code
               <input id="country" type="text" name="defaultCountry" value={settings.defaultCountry} maxlength={2} required />
             </label>
+            <div class="row">
+              <label>
+                Enrichment: most to spend per month (USD)
+                <input id="cap" type="number" name="enrichMonthlyCapUsd" value={String(settings.enrichMonthlyCapUsd)} min="0" max="5000" step="1" required />
+              </label>
+              <label>
+                Enrichment: most one lead can cost (USD)
+                <input id="perlead" type="number" name="enrichMaxPerLeadUsd" value={String(settings.enrichMaxPerLeadUsd)} min="0.001" max="1" step="0.001" required />
+              </label>
+            </div>
             <label>
               Shared websites (one per line). A match on these never counts as a duplicate.
               <textarea id="shared" name="sharedDomains" rows={8}>
@@ -140,17 +150,21 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
   app.post("/settings", async (c) => {
     const session = need(c, "admin");
     const form = c.get("form");
+    const current = await loadSettings(db);
     const next = {
       dedupeKeys: list(form, "dedupeKeys"),
       requiredFields: list(form, "requiredFields"),
       defaultCountry: str(form, "defaultCountry"),
       sharedDomains: str(form, "sharedDomains").split(/\r?\n/),
+      // A form without these fields leaves the limits as they are.
+      enrichMonthlyCapUsd: str(form, "enrichMonthlyCapUsd") ? Number(str(form, "enrichMonthlyCapUsd")) : current.enrichMonthlyCapUsd,
+      enrichMaxPerLeadUsd: str(form, "enrichMaxPerLeadUsd") ? Number(str(form, "enrichMaxPerLeadUsd")) : current.enrichMaxPerLeadUsd,
     } as unknown as Settings;
     let saved: Settings;
     try {
       saved = await saveSettings(db, next, session.user.id);
     } catch {
-      return c.redirect("/settings?err=Those+settings+are+not+valid.+The+country+must+be+a+two-letter+code+such+as+US.", 303);
+      return c.redirect("/settings?err=Those+settings+are+not+valid.+The+country+must+be+a+two-letter+code+such+as+US,+and+the+enrichment+limits+must+be+numbers.", 303);
     }
     await logAudit(db, session.user, "settings.changed", null, saved);
     return ok(c, "/settings", "Settings saved. They apply to the next import.");

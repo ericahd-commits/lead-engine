@@ -25,6 +25,8 @@ const envSchema = z.object({
   MAX_IMPORT_ROWS: z.coerce.number().int().positive().default(100_000),
   // Read-only access to Octoparse: list tasks and read the rows they collected.
   OCTOPARSE_API_KEY: z.string().optional(),
+  // Apify, for enrichment. A run spends money, and only starts after an admin approved it.
+  APIFY_API_TOKEN: z.string().optional(),
 });
 
 export type Config = {
@@ -39,6 +41,7 @@ export type Config = {
   maxUploadBytes: number;
   maxImportRows: number;
   octoparseApiKey: string | null;
+  apifyApiToken: string | null;
 };
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
@@ -62,6 +65,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     maxUploadBytes: Math.floor(parsed.MAX_UPLOAD_MB * 1024 * 1024),
     maxImportRows: parsed.MAX_IMPORT_ROWS,
     octoparseApiKey: parsed.OCTOPARSE_API_KEY?.trim() || null,
+    apifyApiToken: parsed.APIFY_API_TOKEN?.trim() || null,
   };
 }
 
@@ -78,6 +82,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     maxUploadBytes: 25 * 1024 * 1024,
     maxImportRows: 100_000,
     octoparseApiKey: null,
+    apifyApiToken: null,
     ...overrides,
   };
 }

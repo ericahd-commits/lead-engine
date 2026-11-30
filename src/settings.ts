@@ -28,6 +28,10 @@ const settingsSchema = z.object({
   requiredFields: z.array(z.enum(REQUIRABLE_FIELDS)),
   // Country assumed for phone numbers written without a country code.
   defaultCountry: z.string().length(2),
+  // Enrichment spending. A run is refused when it could take the month over the cap.
+  enrichMonthlyCapUsd: z.number().min(0).max(5000),
+  // The most one lead can cost on Apify's price list: place + website contacts + one named person.
+  enrichMaxPerLeadUsd: z.number().min(0.001).max(1),
 });
 
 export type Settings = z.infer<typeof settingsSchema>;
@@ -58,6 +62,9 @@ export const DEFAULT_SETTINGS: Settings = {
   ],
   requiredFields: ["business_name", "phone_e164"],
   defaultCountry: "US",
+  // TODO: starting value, not yet confirmed by the team. Admins change it in Settings.
+  enrichMonthlyCapUsd: 25,
+  enrichMaxPerLeadUsd: 0.01,
 };
 
 export async function loadSettings(db: Db): Promise<Settings> {

@@ -9,15 +9,16 @@ import {
   executeKnownListDelete,
   executeRunDelete,
 } from "./deletes.js";
+import { describeEnrichRun, getEnrichRun } from "./enrich.js";
 import { batchSnapshot, checkBatch, getBatch } from "./exports.js";
 import { assertApproved, GateError, snapshotHash, type ActionType } from "./gate.js";
 
 export class ApprovalError extends Error {}
 
-export type SubjectType = "export_batch" | "run" | "dnc_list" | "known_list";
+export type SubjectType = "export_batch" | "run" | "dnc_list" | "known_list" | "enrich_run";
 type User = { id: number; email: string; role: string; active?: boolean };
 
-const ACTION_FOR: Record<SubjectType, ActionType> = { export_batch: "import", run: "delete", dnc_list: "delete", known_list: "delete" };
+const ACTION_FOR: Record<SubjectType, ActionType> = { export_batch: "import", run: "delete", dnc_list: "delete", known_list: "delete", enrich_run: "spend" };
 
 // What a request covers, as shown to the approver, and the hash that pins it.
 async function describeSubject(
@@ -41,6 +42,7 @@ async function describeSubject(
       },
     };
   }
+  if (subjectType === "enrich_run") return await describeEnrichRun(db, subjectId);
   if (subjectType === "run") {
     const info = await describeRunDelete(db, subjectId);
     return { hash: snapshotHash(info), estimate: info };
@@ -70,6 +72,10 @@ export async function requestApproval(
       if (check.ineligible.length > 0) {
         throw new ApprovalError(`Remove the ${check.ineligible.length} lead(s) that can no longer be exported first.`);
       }
+    }
+    if (input.subjectType === "enrich_run") {
+      const run = await getEnrichRun(tx, input.subjectId);
+      if (run.status !== "awaiting_approval") throw new ApprovalError("This enrichment run is not waiting for approval.");
     }
     if (input.subjectType === "run") {
       const info = await describeRunDelete(tx, input.subjectId);
@@ -129,7 +135,7 @@ export async function decideApproval(
   db: Db,
   config: Pick<Config, "requireSecondApprover">,
   input: { user: User; approvalId: number; approve: boolean; note?: string | null },
-): Promise<{ outcome: "approved" | "rejected" | "void"; message: string }> {
+): Promise<{ outcome: "approved" | "rejected" | "void"; message: string; subjectType?: SubjectType; subjectId?: number }> {
   // TODO (briefing question 12): confirm who may approve. Until then: admins only.
   if (input.user.role !== "admin") throw new ApprovalError("Only an admin can approve or reject.");
 
@@ -154,6 +160,9 @@ export async function decideApproval(
       if (approval.subject_type === "export_batch") {
         await tx.query("UPDATE export_batches SET status = 'draft', requested_by = NULL WHERE id = $1", [approval.subject_id]);
       }
+      if (approval.subject_type === "enrich_run") {
+        await tx.query("UPDATE enrich_runs SET status = 'cancelled', finished_at = now() WHERE id = $1 AND status = 'awaiting_approval'", [approval.subject_id]);
+      }
       await logAudit(tx, input.user, "approval.rejected", subject, { approvalId: approval.id, note });
       return { outcome: "rejected" as const, message: "Request rejected. Nothing was changed." };
     }
@@ -177,6 +186,9 @@ export async function decideApproval(
       );
       if (approval.subject_type === "export_batch" && current) {
         await tx.query("UPDATE export_batches SET status = 'draft', requested_by = NULL WHERE id = $1", [approval.subject_id]);
+      }
+      if (approval.subject_type === "enrich_run") {
+        await tx.query("UPDATE enrich_runs SET status = 'cancelled', finished_at = now() WHERE id = $1 AND status = 'awaiting_approval'", [approval.subject_id]);
       }
       await logAudit(tx, input.user, "approval.void", subject, { approvalId: approval.id });
       return {
@@ -207,6 +219,11 @@ export async function decideApproval(
         input.user.id,
       ]);
       return { outcome: "approved" as const, message: "Batch approved. The file can now be downloaded." };
+    }
+    if (approval.subject_type === "enrich_run") {
+      // The paid run is started by the caller, outside this transaction, through startEnrichRun.
+      await tx.query("UPDATE enrich_runs SET status = 'approved' WHERE id = $1 AND status = 'awaiting_approval'", [approval.subject_id]);
+      return { outcome: "approved" as const, message: "Enrichment approved.", subjectType: approval.subject_type, subjectId: approval.subject_id };
     }
 
     // Deletes run straight away, and still go through the same gate check as everything else.

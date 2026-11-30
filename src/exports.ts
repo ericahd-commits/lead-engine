@@ -41,6 +41,18 @@ export type BatchLead = {
   status: string;
   dnc_checked_at: Date | null;
   source_name: string;
+  // Filled when an enrichment run looked the lead up.
+  enrich_outcome?: string | null;
+  business_email?: string | null;
+  instagram?: string | null;
+  facebook?: string | null;
+  rating?: number | null;
+  reviews_count?: number | null;
+  permanently_closed?: boolean | null;
+  contact_name?: string | null;
+  contact_title?: string | null;
+  contact_email?: string | null;
+  contact_linkedin?: string | null;
 };
 
 export async function getBatch(db: Db, batchId: number): Promise<BatchRow> {
@@ -53,11 +65,14 @@ export async function getBatchLeads(db: Db, batchId: number): Promise<BatchLead[
   return await many<BatchLead>(
     db,
     `SELECT l.id, l.business_name, l.phone_e164, l.website, l.website_domain, l.email, l.owner_name, l.address,
-            l.city, l.region, l.postal_code, l.country, l.category, l.status, l.dnc_checked_at, s.name AS source_name
+            l.city, l.region, l.postal_code, l.country, l.category, l.status, l.dnc_checked_at, s.name AS source_name,
+            e.outcome AS enrich_outcome, e.business_email, e.instagram, e.facebook, e.rating, e.reviews_count,
+            e.permanently_closed, e.contact_name, e.contact_title, e.contact_email, e.contact_linkedin
      FROM export_batch_leads b
      JOIN leads l ON l.id = b.lead_id
      JOIN runs r ON r.id = l.run_id
      JOIN sources s ON s.id = r.source_id
+     LEFT JOIN lead_enrichment e ON e.lead_id = l.id
      WHERE b.batch_id = $1 ORDER BY l.id`,
     [batchId],
   );
@@ -207,6 +222,22 @@ const HEADERS = [
   "source",
 ];
 
+// Added to the file only when at least one lead in the batch went through enrichment.
+const ENRICH_HEADERS = [
+  "enrichment",
+  "business_email",
+  "instagram",
+  "facebook",
+  "google_rating",
+  "google_reviews",
+  "permanently_closed",
+  "contact_name",
+  "contact_title",
+  "contact_email",
+  "contact_linkedin",
+];
+const ENRICH_TEXT: Record<string, string> = { matched: "enriched", mismatch: "different business returned, discarded", not_found: "nothing found" };
+
 // Scraped text that starts with = + - @ would run as a formula when the file is opened in a
 // spreadsheet. A leading apostrophe makes it plain text. Phone columns are digits we produced.
 function safeCell(value: string | null): string {
@@ -234,7 +265,8 @@ export async function getBatchOriginals(db: Db, batchId: number): Promise<Origin
 // Original values are scraped text too, so they get the same formula guard. A value made only
 // of phone characters (such as +1 714 951 0945) is left alone.
 function safeOriginal(value: string | undefined): string {
-  if (!value) return "";
+  // Octoparse writes the word "null" for an empty cell.
+  if (!value || /^(null|undefined)$/i.test(value.trim())) return "";
   return /^[+\-]?[\d\s().\-]+$/.test(value) ? value : safeCell(value);
 }
 
@@ -246,7 +278,9 @@ export function batchCsv(leads: BatchLead[], originals: Originals = new Map()): 
   for (const lead of leads) {
     for (const header of originals.get(lead.id)?.headers ?? []) if (!extra.includes(header)) extra.push(header);
   }
-  const extraNames = extra.map((header) => (HEADERS.includes(header) ? `original_${header}` : header));
+  const enriched = leads.some((lead) => lead.enrich_outcome);
+  const own = enriched ? [...HEADERS, ...ENRICH_HEADERS] : HEADERS;
+  const extraNames = extra.map((header) => (own.includes(header) ? `original_${header}` : header));
 
   const rows = leads.map((lead) => {
     const phone = splitPhone(lead.phone_e164);
@@ -267,10 +301,25 @@ export function batchCsv(leads: BatchLead[], originals: Originals = new Map()): 
       safeCell(lead.country),
       safeCell(lead.category),
       safeCell(lead.source_name),
+      ...(enriched
+        ? [
+            lead.enrich_outcome ? (ENRICH_TEXT[lead.enrich_outcome] ?? lead.enrich_outcome) : "not enriched",
+            safeCell(lead.business_email ?? null),
+            safeCell(lead.instagram ?? null),
+            safeCell(lead.facebook ?? null),
+            lead.rating === null || lead.rating === undefined ? "" : String(lead.rating),
+            lead.reviews_count === null || lead.reviews_count === undefined ? "" : String(lead.reviews_count),
+            lead.permanently_closed === true ? "yes" : lead.permanently_closed === false ? "no" : "",
+            safeCell(lead.contact_name ?? null),
+            safeCell(lead.contact_title ?? null),
+            safeCell(lead.contact_email ?? null),
+            safeCell(lead.contact_linkedin ?? null),
+          ]
+        : []),
       ...extra.map((header) => safeOriginal(original[header])),
     ];
   });
-  return stringify([[...HEADERS, ...extraNames], ...rows]);
+  return stringify([[...own, ...extraNames], ...rows]);
 }
 
 // Produces the export file. This is the gated action: it runs only with a human approval that

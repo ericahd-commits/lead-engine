@@ -1,0 +1,283 @@
+import { describe, expect, it } from "vitest";
+import type { FetchLike } from "../src/adapters/octoparse.js";
+import { decideApproval, requestApproval } from "../src/approvals.js";
+import { testConfig } from "../src/config.js";
+import { collectEnrichRun, countEligible, createEnrichRun, getEnrichRun, judge, monthSpend, sameName, startEnrichRun } from "../src/enrich.js";
+import { batchCsv, createBatch, getBatchLeads } from "../src/exports.js";
+import { decideLeads } from "../src/reviews.js";
+import { createApp } from "../src/server/app.js";
+import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
+import { addUser, freshDb, importCsv } from "./helpers.js";
+
+const ID = (letter: string) => `ChIJ${letter.repeat(23)}`;
+
+type Call = { url: string; method: string; body: Record<string, unknown> | null; auth: string | undefined };
+
+// A stand-in for Apify. No test reaches the real service or spends anything.
+function fakeApify(items: Record<string, unknown>[], options: { status?: string; refuse?: boolean } = {}): { fetchImpl: FetchLike; calls: Call[] } {
+  const calls: Call[] = [];
+  const fetchImpl: FetchLike = async (url, init) => {
+    calls.push({ url, method: init?.method ?? "GET", body: init?.body ? JSON.parse(init.body) : null, auth: init?.headers?.authorization });
+    const answer = (data: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+    if (options.refuse) return { ok: false, status: 401, text: async () => "no" };
+    const path = new URL(url).pathname;
+    if (path.endsWith("/runs")) return answer({ data: { id: "R1", status: "READY", defaultDatasetId: "D1" } });
+    if (path === "/v2/actor-runs/R1") return answer({ data: { status: options.status ?? "SUCCEEDED", usageTotalUsd: 0.03 } });
+    if (path === "/v2/datasets/D1/items") return answer(items);
+    return { ok: false, status: 404, text: async () => "" };
+  };
+  return { fetchImpl, calls };
+}
+
+const CSV =
+  "Title,Phone,Website,Address,City,State,Postal_Code,Place_id\n" +
+  `Alpha Vet,(937) 555-0101,alphavet.com,"12 Main St, Dayton, OH 45402",Dayton,Ohio,45402,${ID("A")}\n` +
+  `Beta Animal Hospital,(937) 555-0102,betavet.com,"40 Oak Ave, Dayton, OH 45402",Dayton,Ohio,45402,${ID("B")}\n` +
+  `Alpha Vet Dr Smith,(937) 555-0101,alphavet.com,"12 Main St, Dayton, OH 45402",Dayton,Ohio,45402,${ID("C")}\n` +
+  `Delta Pets,(937) 555-0104,,"9 Elm St, Dayton, OH 45402",Dayton,Ohio,45402,${ID("D")}\n` +
+  'Echo Clinic,(937) 555-0105,echoclinic.com,"7 Pine Rd, Dayton, OH 45402",Dayton,Ohio,45402,\n';
+
+const ITEMS = [
+  {
+    title: "Alpha Vet",
+    address: "12 Main St, Dayton, OH 45402",
+    placeId: ID("A"),
+    website: "https://alphavet.com/",
+    totalScore: 4.7,
+    reviewsCount: 212,
+    permanentlyClosed: false,
+    emails: ["abc123@sentry.io", "Info@AlphaVet.com"],
+    instagrams: ["https://instagram.com/alphavet"],
+    facebooks: [],
+    // The founder of the agency that built the website: not this business's person.
+    leadsEnrichment: [{ fullName: "Ashish Verma", jobTitle: "Founder & CEO", email: "ashish@zoca.com", companyName: "Zoca", companyWebsite: "zoca.com" }],
+  },
+  {
+    title: "Beta Animal Hospital",
+    address: "40 Oak Ave, Dayton, OH 45402",
+    placeId: ID("B"),
+    website: "http://www.betavet.com",
+    emails: [],
+    leadsEnrichment: [{ fullName: "Dana Reyes", jobTitle: "Owner", email: "dana@betavet.com", linkedinProfile: "http://linkedin.com/in/dana", companyWebsite: "betavet.com" }],
+  },
+  // Searched by name and address, and Google answered with some other business.
+  { title: "Totally Other Place", address: "500 Far Rd, Columbus, OH 43004", street: "500 Far Rd", city: "Columbus", postalCode: "43004", placeId: ID("Z"), searchString: "Echo Clinic, 7 Pine Rd, Dayton, OH", emails: ["x@other.com"] },
+];
+
+async function setup() {
+  const db = await freshDb();
+  const reviewer = await addUser(db, "Rita", "reviewer");
+  const admin = await addUser(db, "Ann", "admin");
+  await importCsv(db, reviewer, CSV);
+  return { db, reviewer, admin };
+}
+
+async function approve(db: Awaited<ReturnType<typeof freshDb>>, reviewer: { id: number; email: string; role: string }, admin: { id: number; email: string; role: string }, runId: number) {
+  const { approvalId } = await requestApproval(db, { user: reviewer, subjectType: "enrich_run", subjectId: runId });
+  return await decideApproval(db, testConfig(), { user: admin, approvalId, approve: true });
+}
+
+describe("matching what came back to the lead", () => {
+  it("treats a longer or shorter form of a name as the same business", () => {
+    expect(sameName("Elm Vet", "Elm Vet Hospital - Main St")).toBe(true);
+    expect(sameName("Salon Naava,LLC", "Salon Naava")).toBe(true);
+    expect(sameName("The Farm Sports Performance & Fitness", "Farm Sports Performance and Fitness")).toBe(true);
+    expect(sameName("Echo Clinic", "Totally Other Place")).toBe(false);
+    expect(sameName(null, "Anything")).toBe(false);
+  });
+
+  it("keeps nothing from a different business, and no person from another company", () => {
+    const lead = { id: 1, business_name: "Echo Clinic", phone_e164: "+19375550105", website_domain: "echoclinic.com", address: "7 Pine Rd", city: "Dayton", region: "OH", postal_code: "45402", place_id: null };
+    const other = judge(lead, ITEMS[2]);
+    expect(other).toMatchObject({ outcome: "mismatch", business_email: null, returned_name: "Totally Other Place" });
+    // Same name and same phone is enough when the address is written differently.
+    const moved = judge(lead, { title: "Echo Clinic", address: "Suite 2, Pine Plaza", phoneUnformatted: "+19375550105", emails: ["hi@echoclinic.com"] });
+    expect(moved).toMatchObject({ outcome: "matched", business_email: "hi@echoclinic.com" });
+    expect(judge(lead, undefined).outcome).toBe("not_found");
+  });
+});
+
+describe("an enrichment run", () => {
+  it("takes only leads that passed the duplicate check, and starts only with an admin's approval", async () => {
+    const { db, reviewer, admin } = await setup();
+    const { fetchImpl, calls } = fakeApify(ITEMS);
+    const config = testConfig({ apifyApiToken: "apify_test" });
+
+    expect(await countEligible(db, null)).toBe(4);
+    const { runId, leads, maxCostUsd } = await createEnrichRun(db, { user: reviewer, importId: null, limit: null });
+    expect(leads).toBe(4);
+    expect(maxCostUsd).toBe(0.05);
+    // In a run already, so not offered to a second one.
+    expect(await countEligible(db, null)).toBe(0);
+
+    await expect(startEnrichRun(db, config, fetchImpl, { user: admin, runId })).rejects.toThrow("not waiting to be started");
+    expect(calls).toHaveLength(0);
+
+    expect((await approve(db, reviewer, admin, runId)).outcome).toBe("approved");
+    await expect(startEnrichRun(db, testConfig(), fetchImpl, { user: admin, runId })).rejects.toThrow("Apify is not connected");
+    expect(calls).toHaveLength(0);
+
+    await startEnrichRun(db, config, fetchImpl, { user: admin, runId });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ method: "POST", auth: "Bearer apify_test" });
+    expect(calls[0]!.url).toContain("/acts/compass~crawler-google-places/runs?maxTotalChargeUsd=0.05");
+    // The duplicate (place C) is not sent. The lead with no place ID is searched by name and address.
+    expect(calls[0]!.body).toMatchObject({
+      placeIds: [ID("A"), ID("B"), ID("D")],
+      searchStringsArray: ["Echo Clinic, 7 Pine Rd, Dayton, OH"],
+      maxCrawledPlacesPerSearch: 1,
+      scrapeContacts: true,
+      maximumLeadsEnrichmentRecords: 1,
+      maxReviews: 0,
+    });
+    // A run is paid for once.
+    await expect(startEnrichRun(db, config, fetchImpl, { user: admin, runId })).rejects.toThrow("not waiting to be started");
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
+
+    const done = await collectEnrichRun(db, config, fetchImpl, runId);
+    expect(done).toMatchObject({ status: "done", actual_cost_usd: 0.03 });
+    expect(done.summary_json).toMatchObject({ matched: 2, mismatch: 1, notFound: 1, withEmail: 1, withSocial: 1, withContact: 1, contactsDiscarded: 1 });
+
+    const rows = (await db.query<Record<string, unknown>>("SELECT l.business_name AS name, e.* FROM lead_enrichment e JOIN leads l ON l.id = e.lead_id ORDER BY l.id")).rows;
+    expect(rows.map((row) => [row.name, row.outcome])).toEqual([
+      ["Alpha Vet", "matched"],
+      ["Beta Animal Hospital", "matched"],
+      ["Delta Pets", "not_found"],
+      ["Echo Clinic", "mismatch"],
+    ]);
+    expect(rows[0]).toMatchObject({ business_email: "info@alphavet.com", instagram: "https://instagram.com/alphavet", rating: 4.7, reviews_count: 212, contact_name: null });
+    expect(String(rows[0]!.contact_discarded)).toContain("works for Zoca");
+    expect(rows[1]).toMatchObject({ contact_name: "Dana Reyes", contact_title: "Owner", contact_email: "dana@betavet.com" });
+    expect(rows[3]).toMatchObject({ business_email: null, returned_name: "Totally Other Place" });
+
+    // The scraped fields are untouched, and the lead is not enriched twice.
+    expect((await db.query<{ email: string | null }>("SELECT email FROM leads WHERE business_name = 'Alpha Vet'")).rows[0]!.email).toBeNull();
+    expect(await countEligible(db, null)).toBe(0);
+    expect(await monthSpend(db)).toBeCloseTo(0.03);
+
+    // The export carries what was found.
+    const ids = (await db.query<{ id: number }>("SELECT id FROM leads WHERE status = 'in_review'")).rows.map((row) => row.id);
+    await decideLeads(db, { user: reviewer, leadIds: ids, decision: "approve", reason: null });
+    const { batchId } = await createBatch(db, { user: reviewer, name: "Enriched", targetRef: null, runId: null });
+    const csv = batchCsv(await getBatchLeads(db, batchId));
+    expect(csv.split("\n")[0]).toContain("source,enrichment,business_email,instagram,facebook,google_rating,google_reviews,permanently_closed,contact_name");
+    expect(csv).toContain("enriched,info@alphavet.com,https://instagram.com/alphavet,,4.7,212,no");
+    expect(csv).toContain('"different business returned, discarded"');
+    await db.close();
+  });
+
+  it("refuses a run that would go over the monthly limit, and frees the leads when a request is rejected", async () => {
+    const { db, reviewer, admin } = await setup();
+    await saveSettings(db, { ...DEFAULT_SETTINGS, enrichMonthlyCapUsd: 0.04 }, admin.id);
+    await expect(createEnrichRun(db, { user: reviewer, importId: null, limit: null })).rejects.toThrow("this month's $0.04 limit");
+
+    await saveSettings(db, { ...DEFAULT_SETTINGS, enrichMonthlyCapUsd: 25 }, admin.id);
+    const { runId, leads } = await createEnrichRun(db, { user: reviewer, importId: null, limit: 2 });
+    expect(leads).toBe(2);
+    expect(await countEligible(db, null)).toBe(2);
+    const { approvalId } = await requestApproval(db, { user: reviewer, subjectType: "enrich_run", subjectId: runId });
+    await decideApproval(db, testConfig(), { user: admin, approvalId, approve: false, note: "not now" });
+    expect((await getEnrichRun(db, runId)).status).toBe("cancelled");
+    expect(await countEligible(db, null)).toBe(4);
+    expect(await monthSpend(db)).toBe(0);
+    await db.close();
+  });
+
+  it("leaves leads a stopped run never reached free for another run, and survives Apify refusing the token", async () => {
+    const { db, reviewer, admin } = await setup();
+    const config = testConfig({ apifyApiToken: "apify_test" });
+    const first = await createEnrichRun(db, { user: reviewer, importId: null, limit: null });
+    await approve(db, reviewer, admin, first.runId);
+
+    const refused = fakeApify([], { refuse: true });
+    await expect(startEnrichRun(db, config, refused.fetchImpl, { user: admin, runId: first.runId })).rejects.toThrow("refused the API token");
+    // Still approved, with the reason kept, so it can be started again without a new approval.
+    expect(await getEnrichRun(db, first.runId)).toMatchObject({ status: "approved", error: "Apify refused the API token (APIFY_API_TOKEN)." });
+
+    const stopped = fakeApify([ITEMS[0]!], { status: "ABORTED" });
+    await startEnrichRun(db, config, stopped.fetchImpl, { user: admin, runId: first.runId });
+    const done = await collectEnrichRun(db, config, stopped.fetchImpl, first.runId);
+    expect(done.status).toBe("done");
+    expect(done.summary_json).toMatchObject({ matched: 1, notFound: 0, notReached: 3 });
+    expect(done.error).toContain("3 lead(s) were not reached");
+    expect(await countEligible(db, null)).toBe(3);
+    await db.close();
+  });
+});
+
+describe("enrichment through the pages", () => {
+  const HOST = "leads.test";
+  type App = ReturnType<typeof createApp>;
+  async function signIn(app: App, name: string): Promise<{ cookie: string; csrf: string }> {
+    const body = new FormData();
+    body.set("email", `${name}@example.test`);
+    body.set("password", "correct horse battery");
+    const response = await app.request(`http://${HOST}/login`, { method: "POST", body, headers: { host: HOST, origin: `https://${HOST}` } });
+    const cookie = response.headers.get("set-cookie")!.split(";")[0]!;
+    const page = await (await app.request(`http://${HOST}/imports`, { headers: { host: HOST, cookie } })).text();
+    return { cookie, csrf: page.match(/name="_csrf" value="([^"]+)"/)?.[1] ?? "" };
+  }
+  const post = (app: App, who: { cookie: string; csrf: string }, path: string, fields: Record<string, string> = {}) => {
+    const body = new FormData();
+    body.set("_csrf", who.csrf);
+    for (const [key, value] of Object.entries(fields)) body.set(key, value);
+    return app.request(`http://${HOST}${path}`, { method: "POST", body, headers: { host: HOST, cookie: who.cookie, origin: `https://${HOST}`, referer: `https://${HOST}/enrich` } });
+  };
+  const get = async (app: App, who: { cookie: string }, path: string) => await (await app.request(`http://${HOST}${path}`, { headers: { host: HOST, cookie: who.cookie } })).text();
+  const message = (response: Response) => decodeURIComponent((response.headers.get("location") ?? "").replace(/\+/g, " "));
+
+  it("asks, shows the cost to the admin, starts on approval and shows the results", async () => {
+    const { db } = await setup();
+    await addUser(db, "Vic", "viewer");
+    const { fetchImpl, calls } = fakeApify(ITEMS);
+    const app = createApp({ db, config: testConfig({ apifyApiToken: "apify_test" }), fetchImpl });
+    const rita = await signIn(app, "rita");
+    const ann = await signIn(app, "ann");
+    const vic = await signIn(app, "vic");
+
+    const before = await get(app, rita, "/enrich");
+    expect(before).toContain("New enrichment run");
+    expect(before).toContain("All 4 waiting leads");
+    expect(before).not.toContain("apify_test");
+    expect((await post(app, vic, "/enrich")).status).toBe(403);
+
+    expect(message(await post(app, rita, "/enrich", { limit: "" }))).toContain("Asked for approval to enrich 4 lead(s), up to $0.05");
+    expect(calls).toHaveLength(0);
+    const approvals = await get(app, ann, "/approvals");
+    expect(approvals).toContain("Enrich leads on Apify (costs money) #1");
+    expect(approvals).toContain("Up to $0.05");
+    expect(approvals).toContain("Approve and start the run");
+    // A reviewer cannot approve the spend.
+    expect((await post(app, rita, "/approvals/1/decide", { decision: "approve" })).status).toBe(403);
+    expect(calls).toHaveLength(0);
+
+    expect(message(await post(app, ann, "/approvals/1/decide", { decision: "approve" }))).toContain("The enrichment run has started");
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
+
+    // Opening the page collects the finished run.
+    const after = await get(app, rita, "/enrich");
+    expect(after).toContain("2 enriched");
+    expect(after).toContain("1 different business, discarded");
+    expect(after).toContain("Totally Other Place");
+    expect(after).toContain("$0.03");
+    const lead = await get(app, rita, "/leads?tab=all&lead=1");
+    expect(lead).toContain("info@alphavet.com");
+    expect(lead).toContain("works for Zoca");
+    expect(await get(app, ann, "/settings")).toContain("enrichMonthlyCapUsd");
+    await db.close();
+  });
+
+  it("says Apify is not connected when there is no token, and an approved run then does not start", async () => {
+    const { db } = await setup();
+    const { fetchImpl, calls } = fakeApify(ITEMS);
+    const app = createApp({ db, config: testConfig(), fetchImpl });
+    const ann = await signIn(app, "ann");
+    expect(await get(app, ann, "/enrich")).toContain("Apify is not connected");
+    await post(app, ann, "/enrich", { limit: "2" });
+    expect(message(await post(app, ann, "/approvals/1/decide", { decision: "approve" }))).toContain("Approved, but the run did not start: Apify is not connected");
+    expect(calls).toHaveLength(0);
+    expect(await get(app, ann, "/enrich")).toContain("Approved, not started");
+    expect(message(await post(app, ann, "/enrich/1/cancel"))).toContain("Run cancelled");
+    await db.close();
+  });
+});

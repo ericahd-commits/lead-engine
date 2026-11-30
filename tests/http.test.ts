@@ -193,6 +193,8 @@ describe("the whole path through the pages", () => {
     expect(Object.fromEntries(stored.rows.map((row) => [row.key, row.value]))).toEqual({
       dedupeKeys: ["phone"],
       defaultCountry: "US",
+      enrichMaxPerLeadUsd: 0.01,
+      enrichMonthlyCapUsd: 25,
       requiredFields: ["business_name", "phone_e164", "city"],
       sharedDomains: ["facebook.com", "yelp.com"],
     });

@@ -1,0 +1,109 @@
+import type { FetchLike } from "./octoparse.js";
+
+// Apify, for enrichment only. One actor is used: the Google Maps Scraper (compass/crawler-google-places),
+// the same one the lead team ran by hand. Checked against the live account on 30 Nov 2026 (reads only):
+//   POST /v2/acts/{actor}/runs?maxTotalChargeUsd=  body = actor input -> { data: { id, status, defaultDatasetId } }
+//   GET  /v2/actor-runs/{id}                        -> { data: { status, usageTotalUsd, defaultDatasetId } }
+//   GET  /v2/datasets/{id}/items?clean=1&offset=&limit=&fields= -> [item]
+// The actor is paid per event. On this account's plan a place costs $0.003, website contacts
+// $0.002 and each named person found $0.005, so one lead costs at most $0.010.
+// TODO: looking places up by "placeIds" is in the actor's input schema but has not been run from
+// this app yet; the first real run should be a small one.
+
+export class ApifyError extends Error {}
+
+export const ENRICH_ACTOR = "compass~crawler-google-places";
+const BASE = "https://api.apify.com/v2";
+const TIMEOUT_MS = 60_000;
+const PAGE = 500;
+const FIELDS = [
+  "title", "address", "street", "city", "state", "postalCode", "phoneUnformatted", "website", "domain", "placeId",
+  "totalScore", "reviewsCount", "permanentlyClosed", "searchString", "emails", "instagrams", "facebooks", "leadsEnrichment",
+].join(",");
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+async function call(fetchImpl: FetchLike, token: string, path: string, post?: unknown): Promise<unknown> {
+  let response: Awaited<ReturnType<FetchLike>>;
+  try {
+    response = await fetchImpl(`${BASE}${path}`, {
+      method: post === undefined ? "GET" : "POST",
+      headers: { authorization: `Bearer ${token}`, accept: "application/json", ...(post === undefined ? {} : { "content-type": "application/json" }) },
+      ...(post === undefined ? {} : { body: JSON.stringify(post) }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch {
+    throw new ApifyError("Apify could not be reached. Nothing was changed; try again in a minute.");
+  }
+  const text = await response.text();
+  if (response.status === 401 || response.status === 403) throw new ApifyError("Apify refused the API token (APIFY_API_TOKEN).");
+  if (response.status === 402) throw new ApifyError("Apify refused the run: the account's spending limit or balance does not cover it.");
+  if (!response.ok) throw new ApifyError(`Apify answered with an error (HTTP ${response.status}).`);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ApifyError("Apify sent an answer this app could not read.");
+  }
+}
+
+export type EnrichTarget = { placeIds: string[]; searches: string[] };
+
+// The only call in this app that spends money. Callers must have checked the approval first.
+export async function startEnrichment(
+  fetchImpl: FetchLike,
+  token: string,
+  target: EnrichTarget,
+  maxChargeUsd: number,
+): Promise<{ runId: string; datasetId: string }> {
+  const input = {
+    ...(target.placeIds.length ? { placeIds: target.placeIds } : {}),
+    ...(target.searches.length ? { searchStringsArray: target.searches } : {}),
+    maxCrawledPlacesPerSearch: 1,
+    language: "en",
+    // Business email and social links, read from the business's own website.
+    scrapeContacts: true,
+    // One named person per business, owners and executives only.
+    maximumLeadsEnrichmentRecords: 1,
+    leadsEnrichmentDepartments: ["c_suite"],
+    verifyLeadsEnrichmentEmails: false,
+    skipClosedPlaces: false,
+    scrapePlaceDetailPage: false,
+    includeWebResults: false,
+    scrapeDirectories: false,
+    maxReviews: 0,
+    maxImages: 0,
+    maxQuestions: 0,
+  };
+  const answer = await call(fetchImpl, token, `/acts/${ENRICH_ACTOR}/runs?maxTotalChargeUsd=${maxChargeUsd.toFixed(2)}`, input);
+  const data = isRecord(answer) && isRecord(answer.data) ? answer.data : null;
+  if (!data || typeof data.id !== "string" || typeof data.defaultDatasetId !== "string") {
+    throw new ApifyError("Apify did not confirm that the run started.");
+  }
+  return { runId: data.id, datasetId: data.defaultDatasetId };
+}
+
+export type EnrichRunState = { status: string; finished: boolean; succeeded: boolean; costUsd: number | null };
+
+export async function getEnrichmentRun(fetchImpl: FetchLike, token: string, runId: string): Promise<EnrichRunState> {
+  const answer = await call(fetchImpl, token, `/actor-runs/${encodeURIComponent(runId)}`);
+  const data = isRecord(answer) && isRecord(answer.data) ? answer.data : null;
+  if (!data || typeof data.status !== "string") throw new ApifyError("Apify sent a run status this app does not know.");
+  const status = data.status;
+  return {
+    status,
+    finished: ["SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"].includes(status),
+    succeeded: status === "SUCCEEDED",
+    costUsd: typeof data.usageTotalUsd === "number" ? data.usageTotalUsd : null,
+  };
+}
+
+export async function getEnrichmentItems(fetchImpl: FetchLike, token: string, datasetId: string, max: number): Promise<Record<string, unknown>[]> {
+  const items: Record<string, unknown>[] = [];
+  for (let offset = 0; offset < max + PAGE; offset += PAGE) {
+    const page = await call(fetchImpl, token, `/datasets/${encodeURIComponent(datasetId)}/items?clean=1&offset=${offset}&limit=${PAGE}&fields=${FIELDS}`);
+    if (!Array.isArray(page)) throw new ApifyError("Apify sent results in a shape this app does not know.");
+    items.push(...page.filter(isRecord));
+    if (page.length < PAGE) break;
+  }
+  return items;
+}

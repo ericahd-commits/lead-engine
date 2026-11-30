@@ -14,6 +14,7 @@ import { registerAdminRoutes } from "./routes/admin.js";
 import { approvalTitle, registerApprovalRoutes } from "./routes/approvals.js";
 import { registerCheckRoutes } from "./routes/checks.js";
 import { registerDncRoutes } from "./routes/dnc.js";
+import { registerEnrichRoutes } from "./routes/enrich.js";
 import { registerExportRoutes } from "./routes/exports.js";
 import { registerImportRoutes } from "./routes/imports.js";
 import { registerKnownRoutes } from "./routes/known.js";
@@ -236,8 +237,8 @@ export function createApp(deps: Deps): Hono<Env> {
     const stages: { step: string; n: number; label: string; sub: string; href: string }[] = [
       { step: "Imported", n: total, label: "All leads", sub: `From ${count(files?.count ?? 0)} file(s)`, href: "/leads?tab=all" },
       { step: "Held back", n: held, label: "Not sent to review", sub: "Duplicates, already in VICIdial or Close, DNC, invalid", href: "/leads?tab=held" },
-      { step: "Step 4", n: by("in_review"), label: "In review", sub: `${count(needsInfo)} need info · ${count(by("rejected"))} rejected so far`, href: "/leads" },
-      { step: "Step 5", n: by("approved"), label: "Approved", sub: "Not exported yet", href: "/exports" },
+      { step: "Step 5", n: by("in_review"), label: "In review", sub: `${count(needsInfo)} need info · ${count(by("rejected"))} rejected so far`, href: "/leads" },
+      { step: "Step 6", n: by("approved"), label: "Approved", sub: "Not exported yet", href: "/exports" },
       { step: "Done", n: by("exported"), label: "Exported", sub: "Downloaded as CSV", href: "/leads?status=exported" },
     ];
 
@@ -368,6 +369,7 @@ export function createApp(deps: Deps): Hono<Env> {
   registerCheckRoutes(app, deps);
   registerDncRoutes(app, deps);
   registerKnownRoutes(app, deps);
+  registerEnrichRoutes(app, deps);
   registerExportRoutes(app, deps);
   registerApprovalRoutes(app, deps);
   registerAdminRoutes(app, deps);

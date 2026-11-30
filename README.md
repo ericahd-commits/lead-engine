@@ -101,8 +101,27 @@ tests/                   pipeline, gates, and a full run through the pages
 
 ## Not built yet
 
-Phases 2–6 of the briefing: a live read-only Close and VICIdial cross-reference (today it works from uploaded export files), enrichment with spend gates (Apify), scoring, direct export to Close / VICIdial, and starting a scrape from the app (running an Octoparse task or changing its keywords needs the Professional plan and writes to Octoparse). Each of those needs answers from the briefing's open questions first, and anything that writes to Close or VICIdial or spends money needs sign-off before it is built.
+Phases 2–6 of the briefing: a live read-only Close and VICIdial cross-reference (today it works from uploaded export files), scoring, direct export to Close / VICIdial, and starting a scrape from the app (running an Octoparse task or changing its keywords needs the Professional plan and writes to Octoparse). Each of those needs answers from the briefing's open questions first, and anything that writes to Close or VICIdial or spends money needs sign-off before it is built.
 
 Google Places is not used as a lead source: Google's Places API policies say not to export or store its content (business names, addresses, phone numbers) for use outside its services, apart from place IDs. Someone who owns that decision has to confirm before it is built.
 
 Also not handled: Excel (.xlsx) uploads (save as CSV first), email notifications (invite and reset links are copied and sent by hand).
+
+## Enrichment (step 4)
+
+Leads that passed the duplicate check (in review or approved) can be looked up on Apify's Google Maps Scraper
+(`compass/crawler-google-places`), by Google place ID, or by name and address when a lead has none. It adds a
+business email, Instagram and Facebook, Google rating and review count, whether Google marks the place as
+permanently closed, and one owner or executive. The scraped fields are never changed; results are kept next to
+them and added to the export file as extra columns.
+
+- It costs money, so a run starts only after an admin approves it on Approvals ("spend"). The approval covers
+  exactly those leads and a cost limit, and Apify is told to stop the run at that limit.
+- Settings holds the monthly cap (default $25, not yet confirmed by the team) and the most one lead can cost
+  (default $0.01: place $0.003 + website contacts $0.002 + one named person $0.005 on the current plan).
+- If the business that comes back is not the lead's own (same place ID, or same name with the same address or
+  phone), everything it returned is discarded. A named person is kept only when their email or company website
+  is the business's own website.
+- Set `APIFY_API_TOKEN` to connect. Without it no run can start.
+- Not yet run against the live service from this app: the first real run should be a small one (the form has
+  an "only the first N" box).

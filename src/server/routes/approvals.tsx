@@ -1,5 +1,6 @@
 import { decideApproval, listApprovals, type ApprovalListItem } from "../../approvals.js";
-import { can, idParam, need, ok, str, withMessage, type App, type Deps } from "../http.js";
+import { startEnrichRun } from "../../enrich.js";
+import { can, idParam, isUserError, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { Chip, Csrf, Estimate, Page, render, when } from "../views.js";
 
 const WHAT: Record<string, string> = {
@@ -7,6 +8,7 @@ const WHAT: Record<string, string> = {
   run: "Delete an import and its leads",
   dnc_list: "Delete a do-not-call list",
   known_list: "Delete a VICIdial / Close file",
+  enrich_run: "Enrich leads on Apify (costs money)",
 };
 
 const KIND: Record<string, string> = {
@@ -14,6 +16,7 @@ const KIND: Record<string, string> = {
   run: "Delete an import",
   dnc_list: "Delete a DNC list",
   known_list: "Delete a VICIdial / Close file",
+  enrich_run: "Spend",
 };
 
 /** One line naming what is being asked for, e.g. "Export a batch of leads #3". */
@@ -23,12 +26,13 @@ export function approvalTitle(item: ApprovalListItem): string {
 
 function subjectLink(item: ApprovalListItem): string | null {
   if (item.subject_type === "export_batch") return `/exports/${item.subject_id}`;
+  if (item.subject_type === "enrich_run") return "/enrich";
   if (item.subject_type === "run" && item.status === "pending") return `/imports/${item.subject_id}`;
   if ((item.subject_type === "dnc_list" || item.subject_type === "known_list") && item.status === "pending") return "/checks";
   return null;
 }
 
-export function registerApprovalRoutes(app: App, { db, config }: Deps): void {
+export function registerApprovalRoutes(app: App, { db, config, fetchImpl }: Deps): void {
   app.get("/approvals", async (c) => {
     const session = c.get("session");
     const all = await listApprovals(db, 200);
@@ -42,7 +46,7 @@ export function registerApprovalRoutes(app: App, { db, config }: Deps): void {
         c={c}
         title="Approvals"
         active="approvals"
-        sub="Exports and deletes happen only after an admin approves them here. Nothing else counts as approval."
+        sub="Exports, deletes and paid enrichment runs happen only after an admin approves them here. Nothing else counts as approval."
       >
         {config.requireSecondApprover ? (
           <div class="note warn">Two-person rule is on: the person who asked cannot be the one who approves.</div>
@@ -103,7 +107,7 @@ export function registerApprovalRoutes(app: App, { db, config }: Deps): void {
                       Reject
                     </button>
                     <button class="primary lift" type="submit" name="decision" value="approve">
-                      {item.action_type === "delete" ? "Approve and delete now" : "Approve"}
+                      {item.action_type === "delete" ? "Approve and delete now" : item.action_type === "spend" ? "Approve and start the run" : "Approve"}
                     </button>
                   </>
                 ) : (
@@ -177,6 +181,16 @@ export function registerApprovalRoutes(app: App, { db, config }: Deps): void {
       note: str(form, "note"),
     });
     if (result.outcome === "void") return c.redirect(withMessage("/approvals", "err", result.message), 303);
+    if (result.outcome === "approved" && result.subjectType === "enrich_run" && result.subjectId) {
+      try {
+        await startEnrichRun(db, config, fetchImpl ?? ((url, init) => fetch(url, init)), { user: session.user, runId: result.subjectId });
+      } catch (error) {
+        if (!isUserError(error)) throw error;
+        // The approval stands; the run can be started again from the Enrich page.
+        return c.redirect(withMessage("/enrich", "err", `Approved, but the run did not start: ${(error as Error).message}`), 303);
+      }
+      return ok(c, "/enrich", "Approved. The enrichment run has started; results appear on this page when it finishes.");
+    }
     return ok(c, "/approvals", result.message);
   });
 }

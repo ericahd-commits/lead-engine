@@ -1,0 +1,282 @@
+import type { FetchLike } from "../../adapters/octoparse.js";
+import { ApifyError } from "../../adapters/apify.js";
+import { requestApproval } from "../../approvals.js";
+import {
+  cancelEnrichRun,
+  collectEnrichRun,
+  countEligible,
+  createEnrichRun,
+  eligibleByImport,
+  listEnrichRuns,
+  monthSpend,
+  startEnrichRun,
+  usd,
+} from "../../enrich.js";
+import { many } from "../../db/db.js";
+import { loadSettings } from "../../settings.js";
+import { can, idParam, need, ok, str, type App, type Deps } from "../http.js";
+import { Chip, count, Csrf, Page, render, when } from "../views.js";
+
+// A running run is checked again every 20 seconds while the page is open.
+const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 20000);";
+
+type Discarded = { lead_id: number; business_name: string | null; outcome: string; outcome_reason: string | null; returned_name: string | null; returned_address: string | null };
+
+// Enrichment: a paid lookup on Apify of leads that passed the duplicate check. Asking is free;
+// the run starts, and money is spent, only when an admin approves it.
+export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps): void {
+  const http: FetchLike = fetchImpl ?? ((url, init) => fetch(url, init));
+
+  app.get("/enrich", async (c) => {
+    const session = c.get("session");
+    let failure: string | null = null;
+    // Results are collected here, when someone looks: reading them costs nothing.
+    for (const run of (await listEnrichRuns(db)).filter((item) => item.status === "running")) {
+      try {
+        await collectEnrichRun(db, config, http, run.id);
+      } catch (error) {
+        if (!(error instanceof ApifyError)) throw error;
+        failure = error.message;
+      }
+    }
+    const runs = await listEnrichRuns(db);
+    const settings = await loadSettings(db);
+    const spent = await monthSpend(db);
+    const eligible = await countEligible(db, null);
+    const imports = await eligibleByImport(db);
+    const running = runs.some((run) => run.status === "running");
+    const perLead = settings.enrichMaxPerLeadUsd;
+    const discarded = await many<Discarded>(
+      db,
+      `SELECT e.lead_id, l.business_name, e.outcome, e.outcome_reason, e.returned_name, e.returned_address
+       FROM lead_enrichment e JOIN leads l ON l.id = e.lead_id WHERE e.outcome <> 'matched' ORDER BY e.enriched_at DESC, e.lead_id LIMIT 100`,
+    );
+
+    return render(
+      c,
+      <Page
+        c={c}
+        title="Enrich"
+        active="enrich"
+        step="Step 4"
+        crumb="Enrich"
+        sub="Adds a business email, Instagram and Facebook, Google rating, and an owner or executive where one is found. Only leads that passed the duplicate check are looked up."
+      >
+        <div class="note">
+          Each lead is looked up on Google Maps by its place ID, through Apify. This costs money: up to {usd(perLead)} a lead, and
+          usually about half of that. A run starts only after an admin approves it. If the business that comes back is not the
+          lead's own, by name and address, everything it returned is thrown away. A named person is kept only when they belong to
+          the business's own website.
+        </div>
+        {failure ? <div class="note err">{failure}</div> : null}
+        {!config.apifyApiToken ? (
+          <div class="card" style="display:grid;gap:6px">
+            <strong>Apify is not connected</strong>
+            <span class="small">
+              An admin of the server has to add the variable <code>APIFY_API_TOKEN</code> (in Railway, or in the local .env file) and
+              restart. Until then no run can start and nothing is spent.
+            </span>
+          </div>
+        ) : null}
+
+        <div class="tiles">
+          <div>
+            <span>Waiting to be enriched</span>
+            <strong>{count(eligible)}</strong>
+          </div>
+          <div>
+            <span>Set aside this month</span>
+            <strong>
+              {usd(spent)} of {usd(settings.enrichMonthlyCapUsd)}
+            </strong>
+          </div>
+          <div>
+            <span>All of them would cost at most</span>
+            <strong>{usd(eligible * perLead)}</strong>
+          </div>
+        </div>
+
+        {can(session, "reviewer") && eligible > 0 ? (
+          <form method="post" action="/enrich" class="card flush">
+            <Csrf session={session} />
+            <div class="pad" style="display:grid;gap:14px">
+              <div style="display:grid;gap:2px">
+                <h2 style="margin:0">New enrichment run</h2>
+                <span class="muted small">
+                  Duplicates, invalid rows, DNC numbers and leads already in VICIdial or Close are never included. A lead is enriched once.
+                </span>
+              </div>
+              <div class="row">
+                <label>
+                  Which leads
+                  <select id="import" name="import_id">
+                    <option value="">All {count(eligible)} waiting leads</option>
+                    {imports.map((item) => (
+                      <option value={String(item.id)}>
+                        Import #{item.id}: {item.name} ({count(item.n)})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Only the first (leave empty for all)
+                  <input id="limit" type="number" name="limit" min="1" max="5000" step="1" placeholder="e.g. 20 for a test" />
+                </label>
+              </div>
+            </div>
+            <div class="card-f">
+              <span class="fill muted small">Asking costs nothing. The cost limit is shown to the admin who approves.</span>
+              <button class="primary lift" type="submit">
+                Ask for approval
+              </button>
+            </div>
+          </form>
+        ) : null}
+
+        <div class="card flush">
+          <div class="card-h">
+            <h2>Runs</h2>
+            {running ? <span class="muted small">A run is in progress. This page checks again every 20 seconds.</span> : null}
+          </div>
+          {running ? <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} /> : null}
+          {runs.length === 0 ? (
+            <div class="empty">No enrichment runs yet.</div>
+          ) : (
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Run</th>
+                    <th>Status</th>
+                    <th>Leads</th>
+                    <th>Cost</th>
+                    <th>Result</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {runs.map((run) => {
+                    const sum = run.summary_json;
+                    return (
+                      <tr>
+                        <td>
+                          <strong>#{run.id}</strong>
+                          <div class="tiny muted">
+                            {when(run.created_at)} by {run.requester}
+                          </div>
+                        </td>
+                        <td>
+                          <Chip value={run.status} label={run.status === "approved" ? "Approved, not started" : undefined} />
+                        </td>
+                        <td>{count(run.lead_count)}</td>
+                        <td>
+                          {run.actual_cost_usd !== null ? usd(run.actual_cost_usd) : <span class="muted">—</span>}
+                          <div class="tiny muted">limit {usd(run.max_cost_usd)}</div>
+                        </td>
+                        <td class="small">
+                          {sum ? (
+                            <>
+                              {count(sum.matched)} enriched · {count(sum.mismatch)} different business, discarded · {count(sum.notFound)} nothing found
+                              {sum.notReached ? ` · ${count(sum.notReached)} not reached` : ""}
+                              <div class="tiny muted">
+                                {count(sum.withEmail)} with an email · {count(sum.withSocial)} with social links · {count(sum.withContact)} with a named
+                                contact ({count(sum.contactsDiscarded)} contact(s) from another company not kept)
+                                {sum.closed ? ` · ${count(sum.closed)} permanently closed` : ""}
+                              </div>
+                            </>
+                          ) : run.status === "running" ? (
+                            "Apify is working on it"
+                          ) : run.status === "awaiting_approval" ? (
+                            <a href="/approvals">Waiting for an admin</a>
+                          ) : (
+                            <span class="muted">—</span>
+                          )}
+                          {run.error ? <div class="tiny" style="color:var(--bad, #b42318)">{run.error}</div> : null}
+                        </td>
+                        <td class="num">
+                          {can(session, "admin") && run.status === "approved" ? (
+                            <form method="post" action={`/enrich/${run.id}/start`} style="display:inline">
+                              <Csrf session={session} />
+                              <button class="primary sm" type="submit">
+                                Start the run
+                              </button>
+                            </form>
+                          ) : null}
+                          {can(session, "reviewer") && (run.status === "approved" || run.status === "awaiting_approval") ? (
+                            <form method="post" action={`/enrich/${run.id}/cancel`} style="display:inline;margin-left:8px">
+                              <Csrf session={session} />
+                              <button class="sm" type="submit">
+                                Cancel
+                              </button>
+                            </form>
+                          ) : null}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {discarded.length > 0 ? (
+          <div class="card flush">
+            <div class="card-h">
+              <h2>Not enriched</h2>
+              <span class="muted small">The latest {count(discarded.length)} leads where nothing was kept. The leads themselves stay as they were.</span>
+            </div>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Lead</th>
+                    <th>What came back</th>
+                    <th>Why</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {discarded.map((row) => (
+                    <tr>
+                      <td>
+                        <a href={`/leads/${row.lead_id}`}>{row.business_name ?? `Lead #${row.lead_id}`}</a>
+                      </td>
+                      <td class="small">{row.returned_name ? `${row.returned_name}${row.returned_address ? `, ${row.returned_address}` : ""}` : "—"}</td>
+                      <td class="small">{row.outcome_reason}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : null}
+      </Page>,
+    );
+  });
+
+  app.post("/enrich", async (c) => {
+    const session = need(c, "reviewer");
+    const form = c.get("form");
+    const importId = Number(str(form, "import_id")) || null;
+    const limit = Number(str(form, "limit")) || null;
+    const made = await db.tx(async (tx) => {
+      const run = await createEnrichRun(tx, { user: session.user, importId, limit });
+      await requestApproval(tx, { user: session.user, subjectType: "enrich_run", subjectId: run.runId });
+      return run;
+    });
+    return ok(c, "/enrich", `Asked for approval to enrich ${count(made.leads)} lead(s), up to ${usd(made.maxCostUsd)}. Nothing is spent until an admin approves it.`);
+  });
+
+  // For a run that was approved but could not be started (Apify was unreachable, for example).
+  app.post("/enrich/:id/start", async (c) => {
+    const session = need(c, "admin");
+    await startEnrichRun(db, config, http, { user: session.user, runId: idParam(c) });
+    return ok(c, "/enrich", "The enrichment run has started.");
+  });
+
+  app.post("/enrich/:id/cancel", async (c) => {
+    const session = need(c, "reviewer");
+    await cancelEnrichRun(db, { user: session.user, runId: idParam(c) });
+    return ok(c, "/enrich", "Run cancelled. Nothing was spent, and its leads can go into another run.");
+  });
+}
