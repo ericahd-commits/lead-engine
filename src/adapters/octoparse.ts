@@ -11,9 +11,10 @@ import { stringify } from "csv-stringify/sync";
 //   POST /task/getActions { taskIds, actionTypes } -> { data: [{ taskId, actions: [...] }] }
 //     ("Get Action Parameters": a read sent as POST. Professional or Enterprise plan only.
 //      TODO: the spec does not describe the items of "actions", so they are shown as received.)
-// TODO: the spec does not say what the largest page size is, or what the returned "offset"
-// means. PAGE_SIZE is a cautious choice, and the next offset is the returned one only when it
-// moves forward; otherwise the rows received are counted.
+// Checked against the live service on 30 Nov 2026: a page holds at most 1,000 rows (a larger
+// size is refused with HTTP 400 "InvalidSize"), and the returned "offset" is where the next page
+// starts. 500 rows took about 5 seconds and 1,000 about 16, so PAGE_SIZE stays at 500. The next
+// offset is still only trusted when it moves forward; otherwise the rows received are counted.
 
 export class OctoparseError extends Error {}
 

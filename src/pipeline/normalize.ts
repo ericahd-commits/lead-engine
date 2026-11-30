@@ -125,8 +125,19 @@ export function streetOnly(
   if (!address || !city) return address;
   const states = [...new Set(regions.filter((value): value is string => Boolean(value)))].map(escapeRegex);
   const state = states.length ? `(?:[\\s,]+(?:${states.join("|")}))?` : "";
-  const zip = postalCode ? `(?:[\\s,]+${escapeRegex(postalCode)}(?:-\\d{4})?)?` : "";
-  const tail = new RegExp(`\\s*,\\s*${escapeRegex(city)}${state}${zip}(?:[\\s,]+(?:USA?|United States(?: of America)?))?\\s*$`, "i");
+  // The ZIP is the lead's own, or any US ZIP: Google writes ZIP+4 with or without the hyphen ("070872425").
+  const zips = [postalCode ? escapeRegex(postalCode) : null, "\\d{5}"].filter(Boolean).join("|");
+  const zip = `(?:[\\s,]+(?:${zips})(?:-?\\d{4})?)?`;
+  const tail = new RegExp(`(?:^|\\s*,)\\s*${escapeRegex(city)}${state}${zip}(?:[\\s,]+(?:USA?|United States(?: of America)?))?\\s*$`, "i");
   const street = address.replace(tail, "").trim();
-  return street.length > 0 ? street : address;
+  // "Redwood City, CA 94063" has no street at all: better blank than the city in the street field.
+  return street.length > 0 ? street : null;
+}
+
+// The US ZIP an address ends with, for rows whose postal code cell is empty.
+// "3130 Summit Ave, Union City, NJ 070872425" gives "07087-2425".
+export function zipFromAddress(address: string | null): string | null {
+  const match = address?.match(/[A-Za-z][\s,]+(\d{5})(?:-?(\d{4}))?(?:[\s,]+(?:USA?|United States(?: of America)?))?\s*$/i);
+  if (!match) return null;
+  return match[2] ? `${match[1]}-${match[2]}` : match[1]!;
 }

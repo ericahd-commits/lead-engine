@@ -4,7 +4,7 @@ import { loadSettings, type DedupeKey, type Settings } from "../settings.js";
 import { parseCsv } from "./csv.js";
 import { getKnownState, KNOWN_STATUS, knownReason, phonesKnown, type KnownHit } from "./known.js";
 import { cleanMapping, guessMapping, type ColumnMapping } from "./mapping.js";
-import { cleanText, nameCityKey, normalizeDomain, normalizeEmail, normalizePhone, streetOnly, usStateCode } from "./normalize.js";
+import { cleanText, nameCityKey, normalizeDomain, normalizeEmail, normalizePhone, streetOnly, usStateCode, zipFromAddress } from "./normalize.js";
 
 export class ImportError extends Error {}
 
@@ -150,8 +150,14 @@ const FIELD_NAMES: Record<string, string> = {
   category: "category",
 };
 
+const EMPTY_MARKER = /^(null|undefined|none|n\/a|nan)$/i;
+
 function buildCandidate(rawId: number, payload: Record<string, string>, mapping: ColumnMapping, settings: Settings): Candidate {
-  const cell = (field: keyof ColumnMapping) => (mapping[field] ? cleanText(payload[mapping[field]]) : null);
+  // Octoparse writes the word "null" where Google Maps had nothing. That is an empty cell, not a value.
+  const cell = (field: keyof ColumnMapping) => {
+    const text = mapping[field] ? cleanText(payload[mapping[field]]) : null;
+    return text && !EMPTY_MARKER.test(text) ? text : null;
+  };
 
   const country = cell("country");
   const phoneCountry = country && /^[A-Za-z]{2}$/.test(country) ? country : settings.defaultCountry;
@@ -162,8 +168,9 @@ function buildCandidate(rawId: number, payload: Record<string, string>, mapping:
   const rawRegion = cell("region");
   // "California" becomes "CA": a dialer's state field holds two letters.
   const region = usStateCode(rawRegion, country ?? settings.defaultCountry);
-  const postalCode = cell("postal_code");
-  const placeId = cell("place_id");
+  const fullAddress = cell("address");
+  const isUs = (country ?? settings.defaultCountry).toUpperCase() === "US";
+  const postalCode = cell("postal_code") ?? (isUs ? zipFromAddress(fullAddress) : null);
 
   return {
     rawId,
@@ -175,13 +182,13 @@ function buildCandidate(rawId: number, payload: Record<string, string>, mapping:
     email: normalizeEmail(cell("email")),
     owner_name: cell("owner_name"),
     // Google Maps gives "907 Dell Ave, Campbell, CA 95008"; the city, state and ZIP have their own fields.
-    address: streetOnly(cell("address"), city, [rawRegion, region], postalCode),
+    address: streetOnly(fullAddress, city, [rawRegion, region], postalCode),
     city,
     region,
     postal_code: postalCode,
     country,
     category: cell("category"),
-    place_id: placeId && !/^(null|none|n\/a)$/i.test(placeId) ? placeId : null,
+    place_id: cell("place_id"),
     name_key: nameCityKey(businessName, city, region),
     status: "in_review",
     status_reason: null,

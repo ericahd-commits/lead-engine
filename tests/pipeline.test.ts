@@ -3,7 +3,7 @@ import { CsvError, parseCsv } from "../src/pipeline/csv.js";
 import { extractDncNumbers, uploadDncList } from "../src/pipeline/dnc.js";
 import { guessMapping } from "../src/pipeline/mapping.js";
 import { findSearches } from "../src/pipeline/importRun.js";
-import { nameCityKey, normalizeDomain, normalizeEmail, normalizePhone, streetOnly, usStateCode } from "../src/pipeline/normalize.js";
+import { nameCityKey, normalizeDomain, normalizeEmail, normalizePhone, streetOnly, usStateCode, zipFromAddress } from "../src/pipeline/normalize.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
 import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
 
@@ -48,6 +48,35 @@ describe("normalizing", () => {
     expect(streetOnly("907 Dell Ave", "Campbell", ["CA"], "95008")).toBe("907 Dell Ave");
     expect(streetOnly("5 Campbell Rd, San Jose, CA 95128", "Campbell", ["CA"], "95008")).toBe("5 Campbell Rd, San Jose, CA 95128");
     expect(streetOnly("907 Dell Ave, Campbell, CA 95008", null, ["CA"], "95008")).toBe("907 Dell Ave, Campbell, CA 95008");
+  });
+
+  it("handles an address with no street, and a ZIP+4 written without the hyphen", () => {
+    expect(streetOnly("Redwood City, CA 94063", "Redwood City", ["California", "CA"], "94063")).toBeNull();
+    expect(streetOnly("3130 Summit Ave, Union City, NJ 070872425", "Union City", ["New Jersey", "NJ"], null)).toBe("3130 Summit Ave");
+    expect(streetOnly("1676 1st Ave, New York, NY 101284854", "New York", ["NY"], null)).toBe("1676 1st Ave");
+    expect(zipFromAddress("3130 Summit Ave, Union City, NJ 070872425")).toBe("07087-2425");
+    expect(zipFromAddress("907 Dell Ave, Campbell, CA 95008, United States")).toBe("95008");
+    expect(zipFromAddress("12345 Main St")).toBeNull();
+    expect(zipFromAddress(null)).toBeNull();
+  });
+
+  it("reads the word null in a cell as an empty cell", async () => {
+    const db = await freshDb();
+    const user = await addUser(db, "nulls", "reviewer");
+    await importCsv(
+      db,
+      user,
+      "Title,Phone,Website,Address,City,State,Postal_Code,Country,Category,Place_id\n" +
+        'Null Vet,(937) 555-0142,null,"3130 Summit Ave, Union City, NJ 070872425",Union City,New Jersey,null,US,null,null\n' +
+        "No Phone Vet,null,novet.com,null,null,null,null,null,Vet,ChIJabc\n",
+    );
+    const leads = (
+      await db.query<Record<string, string | null>>(
+        "SELECT business_name, website, address, city, region, postal_code, category, place_id, status FROM leads ORDER BY id",
+      )
+    ).rows;
+    expect(leads[0]).toMatchObject({ website: null, address: "3130 Summit Ave", city: "Union City", region: "NJ", postal_code: "07087-2425", category: null, place_id: null });
+    expect(leads[1]).toMatchObject({ address: null, city: null, region: null, postal_code: null, status: "invalid" });
   });
 
   it("pulls an email out of surrounding text", () => {
