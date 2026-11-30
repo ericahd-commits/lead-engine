@@ -55,6 +55,7 @@ type LeadRow = {
   status: string;
   status_reason: string | null;
   dnc_checked_at: Date | null;
+  vici_checked_at?: Date | null;
   created_at: Date;
   source: string;
   needs_info: boolean;
@@ -141,8 +142,10 @@ function checksFor(detail: Detail, dnc: DncState, known: KnownState): Check[] {
     const hit = matches.find((match) => match.match_type === kind);
     if (lead.status === (kind === "vici" ? "in_vici" : "in_close")) {
       checks.push({ label, tone: "bad", text: hit?.list_name ? `Found in the file "${hit.list_name}"` : (lead.status_reason ?? `Found in a ${label} file`) });
+    } else if (kind === "vici" && lead.vici_checked_at) {
+      checks.push({ label, tone: passed ? "ok" : "", text: `Not in VICIdial when looked up live, ${when(lead.vici_checked_at)}` });
     } else if (known[kind].lists === 0) {
-      checks.push({ label, tone: "warn", text: "Not compared. No export loaded" });
+      checks.push({ label, tone: "warn", text: kind === "vici" ? "Not looked up in VICIdial yet, and no export loaded" : "Not compared. No export loaded" });
     } else if (!lead.phone_e164) {
       checks.push({ label, tone: "", text: "No valid phone number to compare" });
     } else if (passed) {

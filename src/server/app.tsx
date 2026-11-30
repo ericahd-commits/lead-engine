@@ -165,7 +165,7 @@ export function createApp(deps: Deps): Hono<Env> {
       (await one<{ count: number }>(db, `SELECT count(*)::int AS count FROM leads l WHERE l.status = 'in_review' AND ${NEEDS_INFO}`))?.count ?? 0;
     const dnc = await getDncState(db);
     const known = await getKnownState(db);
-    const notCompared = [known.vici.lists === 0 ? "VICIdial" : "", known.close.lists === 0 ? "Close" : ""].filter(Boolean);
+    const notCompared = [known.vici.lists === 0 && !config.viciApi ? "VICIdial" : "", known.close.lists === 0 ? "Close" : ""].filter(Boolean);
     const pending = (await listApprovals(db, 200)).filter((item) => item.status === "pending");
     const unmapped = await many<{ id: number; file_name: string | null; row_count: number }>(
       db,

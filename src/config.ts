@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ViciApi } from "./adapters/vicidial.js";
 
 const flag = (fallback: boolean) =>
   z
@@ -27,6 +28,11 @@ const envSchema = z.object({
   OCTOPARSE_API_KEY: z.string().optional(),
   // Apify, for enrichment. A run spends money, and only starts after an admin approved it.
   APIFY_API_TOKEN: z.string().optional(),
+  // VICIdial's Non-Agent API (the address ends in non_agent_api.php) and an API user. Used to look
+  // up whether a phone number is already in VICIdial. All three are needed, or the check is off.
+  VICI_API_URL: z.string().optional(),
+  VICI_API_USER: z.string().optional(),
+  VICI_API_PASS: z.string().optional(),
 });
 
 export type Config = {
@@ -42,6 +48,7 @@ export type Config = {
   maxImportRows: number;
   octoparseApiKey: string | null;
   apifyApiToken: string | null;
+  viciApi: ViciApi | null;
 };
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
@@ -52,6 +59,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (production && !databaseUrl) {
     throw new Error("DATABASE_URL is required in production. The file database is for local work only.");
   }
+
+  const viciUrl = parsed.VICI_API_URL?.trim() || "";
+  const viciUser = parsed.VICI_API_USER?.trim() || "";
+  const viciPass = parsed.VICI_API_PASS || "";
 
   return {
     databaseUrl,
@@ -66,6 +77,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     maxImportRows: parsed.MAX_IMPORT_ROWS,
     octoparseApiKey: parsed.OCTOPARSE_API_KEY?.trim() || null,
     apifyApiToken: parsed.APIFY_API_TOKEN?.trim() || null,
+    viciApi: /^https?:\/\//i.test(viciUrl) && viciUser && viciPass ? { url: viciUrl, user: viciUser, pass: viciPass } : null,
   };
 }
 
@@ -83,6 +95,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     maxImportRows: 100_000,
     octoparseApiKey: null,
     apifyApiToken: null,
+    viciApi: null,
     ...overrides,
   };
 }

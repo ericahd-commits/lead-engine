@@ -361,8 +361,8 @@ export const Page: FC<{
           <div class="writes">
             <strong>External writes are {nav.externalWrites ? "on" : "off"}</strong>
             <span>
-              This build writes to nothing outside. Octoparse is only read. Close and VICIdial are known only from uploaded
-              files, and exports are CSV files. Money is spent only on an enrichment run an admin approved.
+              This build writes to nothing outside. Octoparse is only read. VICIdial is only read, to look up phone numbers. Close is
+              known only from uploaded files, and exports are CSV files. Money is spent only on an enrichment run an admin approved.
             </span>
           </div>
         </aside>

@@ -4,7 +4,7 @@ A web app that takes scraped business leads from a CSV file to an approved expor
 
 **upload CSV → match columns → normalize → dedupe → already in VICIdial / Close? → DNC check → human review → export batch → admin approval → CSV download**
 
-This is Phase 0–1 of the Lead Engine briefing dated 24 Nov 2026. It writes to no outside system and spends nothing: no Close, no VICIdial, no Apify, no Google Places, no email finders. The one outside connection is optional and read-only: with `OCTOPARSE_API_KEY` set, it lists Octoparse tasks and reads the rows a task has already collected. What is already in VICIdial and Close is known only from export files uploaded to the app. Exports are CSV files that a person loads into Close or VICIdial by hand.
+This is Phase 0–1 of the Lead Engine briefing dated 24 Nov 2026. It writes to no outside system and spends nothing: no Close, no VICIdial, no Apify, no Google Places, no email finders. The one outside connection is optional and read-only: with `OCTOPARSE_API_KEY` set, it lists Octoparse tasks and reads the rows a task has already collected. With `VICI_API_URL`, `VICI_API_USER` and `VICI_API_PASS` set, each lead's phone number is also looked up in VICIdial (read-only, see below). What is already in Close is known only from export files uploaded to the app. Exports are CSV files that a person loads into Close or VICIdial by hand.
 
 ## What it does
 
@@ -101,11 +101,25 @@ tests/                   pipeline, gates, and a full run through the pages
 
 ## Not built yet
 
-Phases 2–6 of the briefing: a live read-only Close and VICIdial cross-reference (today it works from uploaded export files), scoring, direct export to Close / VICIdial, and starting a scrape from the app (running an Octoparse task or changing its keywords needs the Professional plan and writes to Octoparse). Each of those needs answers from the briefing's open questions first, and anything that writes to Close or VICIdial or spends money needs sign-off before it is built.
+Phases 2–6 of the briefing: a live read-only Close cross-reference (today it works from uploaded export files), a page of VICIdial campaigns and lists, scoring, direct export to Close / VICIdial, and starting a scrape from the app (running an Octoparse task or changing its keywords needs the Professional plan and writes to Octoparse). Each of those needs answers from the briefing's open questions first, and anything that writes to Close or VICIdial or spends money needs sign-off before it is built.
 
 Google Places is not used as a lead source: Google's Places API policies say not to export or store its content (business names, addresses, phone numbers) for use outside its services, apart from place IDs. Someone who owns that decision has to confirm before it is built.
 
 Also not handled: Excel (.xlsx) uploads (save as CSV first), email notifications (invite and reset links are copied and sent by hand).
+
+## VICIdial, checked live (step 3)
+
+With `VICI_API_URL` (VICIdial's Non-Agent API, ending in `non_agent_api.php`), `VICI_API_USER` and `VICI_API_PASS`
+set, every lead in review or approved has its phone number looked up in VICIdial with `lead_search`. A number
+found there, in any list, holds the lead back as "already in VICIdial", with the VICIdial lead id as the reason.
+
+- It starts by itself after an import is processed, and from the Checks page. It runs in the background, about
+  10 leads a second. A restart of the app stops it; the leads it had not reached stay waiting for the next check.
+- A lead is "clear" only once it was actually looked up (`leads.vici_checked_at`). If VICIdial refuses or cannot
+  be reached, the check stops and says why; no lead is marked clear because of an error.
+- It is a snapshot at lookup time. An admin can send every lead through the lookup again from the Checks page.
+- Read-only. Nothing is added to or changed in VICIdial; loading leads into a VICIdial list is not built.
+- The API user needs "Modify Leads" set to 1 in VICIdial for `lead_search` to be allowed.
 
 ## Enrichment (step 4)
 

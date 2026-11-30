@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { testConfig } from "../src/config.js";
 import type { Db } from "../src/db/db.js";
 import { createApp } from "../src/server/app.js";
-import { addUser, freshDb } from "./helpers.js";
+import { viciChecksIdle } from "../src/viciCheck.js";
+import { addUser, freshDb, importCsv } from "./helpers.js";
 
 const HOST = "leads.test";
 
@@ -289,6 +290,65 @@ describe("the whole path through the pages", () => {
       "user.updated",
       "user.updated",
     ]);
+    await db.close();
+  });
+});
+
+describe("the live VICIdial check on the pages", () => {
+  it("starts from the Checks page, holds back what VICIdial has, and says so on each page", async () => {
+    const db = await freshDb();
+    await addUser(db, "Ann", "admin");
+    const rita = await addUser(db, "Rita", "reviewer");
+    const asked: string[] = [];
+    const app = createApp({
+      db,
+      config: testConfig({ viciApi: { url: "https://dialer.example.test/vicidial/non_agent_api.php", user: "leadengine", pass: "s3cret-pass" } }),
+      fetchImpl: async (url) => {
+        const phone = new URL(String(url)).searchParams.get("phone_number") ?? "";
+        asked.push(phone);
+        return new Response(
+          phone === "9375550102" ? `search_key|records_found|lead_ids\n${phone}|1|1291199` : `ERROR: lead_search NO MATCHES FOUND IN THE SYSTEM: |leadengine|||${phone}`,
+          { status: 200 },
+        );
+      },
+    });
+    const { runId } = await importCsv(db, rita, "Name,Phone\nAlpha Gym,937-555-0101\nBeta Spa,937-555-0102\n");
+    const browser = new Browser(app);
+    await browser.login("rita");
+
+    const before = await browser.get("/checks");
+    expect(before.text).toContain("VICIdial, checked live");
+    expect(before.text).toContain("Check 2 lead(s) now");
+    expect(before.text).not.toContain("s3cret-pass");
+    expect((await browser.get("/enrich")).text).toContain("have not been looked up in VICIdial yet");
+    expect((await browser.get("/")).text).not.toContain("not compared with VICIdial");
+
+    const started = await browser.post("/checks/vici", {});
+    expect(message(started.location, "ok")).toContain("The VICIdial check has started on 2 lead(s)");
+    await viciChecksIdle();
+    expect(asked.sort()).toEqual(["9375550101", "9375550102"]);
+
+    const after = await browser.get("/checks");
+    expect(after.text).toContain("Last check finished");
+    expect(after.text).not.toContain("lead(s) now");
+    expect((await browser.get(`/imports/${runId}`)).text).toContain("Looked up live in VICIdial");
+    expect((await browser.get("/leads?tab=all&lead=1")).text).toContain("Not in VICIdial when looked up live");
+    expect((await browser.get("/leads?tab=all&lead=2")).text).toContain("VICIdial lead 1291199");
+    expect((await browser.get("/enrich")).text).not.toContain("have not been looked up in VICIdial yet");
+
+    // Only an admin can send every lead through the lookup again.
+    expect((await browser.post("/checks/vici/again", {})).status).toBe(403);
+    await db.close();
+  });
+
+  it("says VICIdial is not connected when the variables are missing", async () => {
+    const { db, app } = await setup();
+    const browser = new Browser(app);
+    await browser.login("rita");
+    const page = await browser.get("/checks");
+    expect(page.text).toContain("Not connected");
+    expect(page.text).toContain("VICI_API_URL");
+    expect(message((await browser.post("/checks/vici", {})).location, "ok")).toBe("VICIdial is not connected, so nothing was checked.");
     await db.close();
   });
 });

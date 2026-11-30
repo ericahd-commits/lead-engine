@@ -1,6 +1,7 @@
 import { HTTPException } from "hono/http-exception";
 import { requestApproval } from "../../approvals.js";
 import { many, one } from "../../db/db.js";
+import { startViciCheck } from "../../viciCheck.js";
 import { describeRunDelete } from "../../deletes.js";
 import { createImport, getSuggestedMapping, ImportError, KEY_LABEL, processImport, type RunSummary, type Searches } from "../../pipeline/importRun.js";
 import { getKnownState } from "../../pipeline/known.js";
@@ -31,7 +32,7 @@ var s=document.getElementById('source'),f=document.getElementById('file'),t=docu
 if(f&&t){f.addEventListener('change',function(){if(f.files&&f.files[0]){t.textContent=f.files[0].name+' is ready. Press Upload.'}})}
 })();`;
 
-export function registerImportRoutes(app: App, { db, config }: Deps): void {
+export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps): void {
   app.get("/imports", async (c) => {
     const session = c.get("session");
     const runs = await many<RunRow>(
@@ -311,7 +312,16 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
     const summary = run.summary_json;
     // A file uploaded after this import re-checked its leads, so "not compared" only holds while none is loaded.
     const known = await getKnownState(db);
-    const viciCompared = Boolean(summary?.viciChecked) || known.vici.lists > 0;
+    const viciLive = config.viciApi
+      ? await one<{ waiting: number; held: number }>(
+          db,
+          `SELECT (count(*) FILTER (WHERE vici_checked_at IS NULL AND phone_e164 IS NOT NULL AND status IN ('in_review', 'approved')))::int AS waiting,
+                  (count(*) FILTER (WHERE status = 'in_vici'))::int AS held
+           FROM leads WHERE run_id = $1`,
+          [run.id],
+        )
+      : null;
+    const viciCompared = Boolean(summary?.viciChecked) || known.vici.lists > 0 || Boolean(viciLive);
     const closeCompared = Boolean(summary?.closeChecked) || known.close.lists > 0;
     return render(
       c,
@@ -334,6 +344,12 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
                 are compared.
               </div>
             ) : null}
+            {viciLive && viciLive.waiting > 0 ? (
+              <div class="note">
+                <b>{count(viciLive.waiting)} of these leads are still being looked up in VICIdial.</b> Any that are found there
+                leave the review list. Progress is on the <a href="/checks">Checks page</a>.
+              </div>
+            ) : null}
             <div class="grid">
               {(
                 [
@@ -346,9 +362,15 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
                 ] as const
               ).map(([status, label, caveat]) => (
                 <a class="stat" href={`/leads?run=${run.id}&status=${status}`}>
-                  <b>{count(summary[status] ?? 0)}</b>
+                  <b>{count(status === "in_vici" && viciLive ? viciLive.held : (summary[status] ?? 0))}</b>
                   <strong>{label}</strong>
-                  <span>{caveat || "As counted when the file was imported"}</span>
+                  <span>
+                    {status === "in_vici" && viciLive
+                      ? viciLive.waiting > 0
+                        ? "So far; the live lookup is still running"
+                        : "Looked up live in VICIdial"
+                      : caveat || "As counted when the file was imported"}
+                  </span>
                 </a>
               ))}
             </div>
@@ -371,6 +393,12 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
     const mapping: Record<string, unknown> = {};
     for (const field of LEAD_FIELDS) mapping[field] = str(form, field);
     const summary = await processImport(db, { runId, mapping, user: session.user });
+    // The new leads are looked up in VICIdial straight away, in the background. A failure to start
+    // must not fail the import; the Checks page shows what is still waiting.
+    const viciStarted = await startViciCheck(db, config, fetchImpl ?? ((url, init) => fetch(url, init)), { user: session.user }).catch((error) => {
+      console.error("[vici] could not start the check after an import", error);
+      return null;
+    });
     return ok(
       c,
       `/imports/${runId}`,
@@ -381,7 +409,7 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
         ...(summary.in_close ? [`${count(summary.in_close)} already in Close`] : []),
         `${count(summary.blocked_dnc)} blocked by DNC`,
         `${count(summary.invalid)} invalid`,
-      ].join(", ")}.`,
+      ].join(", ")}.${viciStarted ? " The leads sent to review are now being looked up in VICIdial." : ""}`,
     );
   });
 

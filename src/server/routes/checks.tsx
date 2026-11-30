@@ -3,9 +3,14 @@ import type { Session } from "../../auth.js";
 import { many } from "../../db/db.js";
 import { getDncState } from "../../pipeline/dnc.js";
 import { getKnownState, KNOWN_KINDS, KNOWN_LABEL, type KnownKind } from "../../pipeline/known.js";
+import type { FetchLike } from "../../adapters/octoparse.js";
 import { loadSettings } from "../../settings.js";
-import { can, type App, type Deps } from "../http.js";
+import { getViciState, startViciCheck } from "../../viciCheck.js";
+import { can, need, ok, type App, type Deps } from "../http.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
+
+// While the live check is running the page looks again every 6 seconds.
+const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 6000);";
 
 type FileRow = {
   id: number;
@@ -90,12 +95,41 @@ const CheckCard: FC<{
   );
 };
 
-export function registerCheckRoutes(app: App, { db, config }: Deps): void {
+export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): void {
+  const http: FetchLike = fetchImpl ?? ((url, init) => fetch(url, init));
+
+  app.post("/checks/vici", async (c) => {
+    const session = need(c, "reviewer");
+    if (!config.viciApi) return ok(c, "/checks", "VICIdial is not connected, so nothing was checked.");
+    const started = await startViciCheck(db, config, http, { user: session.user });
+    const state = await getViciState(db, config);
+    return ok(
+      c,
+      "/checks",
+      started
+        ? `The VICIdial check has started on ${count(state.waiting)} lead(s). It runs in the background.`
+        : state.running
+          ? "A VICIdial check is already running."
+          : "Every lead that can be exported has already been looked up in VICIdial.",
+    );
+  });
+
+  app.post("/checks/vici/again", async (c) => {
+    const session = need(c, "admin");
+    if (!config.viciApi) return ok(c, "/checks", "VICIdial is not connected, so nothing was checked.");
+    if ((await getViciState(db, config)).running) return ok(c, "/checks", "A VICIdial check is already running.");
+    // Leads that passed an earlier lookup are looked up again; a lead added to VICIdial since then is caught.
+    await db.query("UPDATE leads SET vici_checked_at = NULL WHERE vici_checked_at IS NOT NULL AND status IN ('in_review', 'approved')");
+    await startViciCheck(db, config, http, { user: session.user });
+    return ok(c, "/checks", "Looking up every lead in review or approved again. It runs in the background.");
+  });
+
   app.get("/checks", async (c) => {
     const session = c.get("session");
     const dnc = await getDncState(db);
     const known = await getKnownState(db);
     const settings = await loadSettings(db);
+    const vici = await getViciState(db, config);
     const dncLists = await many<FileRow>(
       db,
       `SELECT d.id, d.name, d.file_name, d.number_count, d.uploaded_at, u.name AS uploader,
@@ -123,8 +157,86 @@ export function registerCheckRoutes(app: App, { db, config }: Deps): void {
         title="Checks"
         active="checks"
         step="Step 3"
-        sub="Leads are matched against the files you upload here, by phone number only. Each file is a snapshot as of the day it was exported. Uploading a new one re-checks every lead that can still be exported."
+        sub="Leads are checked by phone number only: looked up live in VICIdial, and matched against the files you upload here. Each file is a snapshot as of the day it was exported."
       >
+        <div class="card" style="display:grid;gap:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+            <h2 style="margin:0">VICIdial, checked live</h2>
+            {vici.connected ? <Chip value="loaded" label="Connected" /> : <Chip value="missing" label="Not connected" tone="warn" />}
+          </div>
+          {vici.connected ? (
+            <>
+              <span class="muted small" style="text-wrap:pretty;max-width:none">
+                Each lead's phone number is looked up in VICIdial itself. A number found there, in any list, holds the lead back as
+                "already in VICIdial". This starts by itself after every import, and only reads: nothing is added or changed in
+                VICIdial. About 10 leads are looked up a second.
+              </span>
+              <div class="tiles">
+                <div>
+                  <span>Looked up</span>
+                  <strong>{count(vici.checked)}</strong>
+                </div>
+                <div>
+                  <span>Found in VICIdial, held back</span>
+                  <strong>{count(vici.held)}</strong>
+                </div>
+                <div>
+                  <span>Still to look up</span>
+                  <strong>{count(vici.waiting)}</strong>
+                </div>
+              </div>
+              {vici.running && vici.latest ? (
+                <div class="note">
+                  <b>
+                    Checking now: {count(vici.latest.checked)} looked up, {count(vici.latest.found)} found, {count(vici.waiting)} to go.
+                  </b>{" "}
+                  You can leave this page.
+                  <div style="margin-top:8px;height:6px;border-radius:999px;background:rgba(0,0,0,.08);overflow:hidden">
+                    <div
+                      style={`height:100%;width:${Math.round((vici.latest.checked / Math.max(1, vici.latest.checked + vici.waiting)) * 100)}%;background:var(--ok, #1A9E5C)`}
+                    ></div>
+                  </div>
+                  <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} />
+                </div>
+              ) : vici.latest?.status === "failed" ? (
+                <div class="note err">The last check stopped: {vici.latest.error}</div>
+              ) : vici.latest ? (
+                <span class="muted small">
+                  Last check finished {when(vici.latest.finished_at ?? vici.latest.created_at)}: {count(vici.latest.checked)} looked up,{" "}
+                  {count(vici.latest.found)} found. A lead added to VICIdial after its lookup is not known here until it is looked up again.
+                </span>
+              ) : (
+                <span class="muted small">No check has run yet.</span>
+              )}
+              {can(session, "reviewer") && !vici.running ? (
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  {vici.waiting > 0 ? (
+                    <form method="post" action="/checks/vici" class="inline">
+                      <Csrf session={session} />
+                      <button class="primary sm" type="submit">
+                        Check {count(vici.waiting)} lead(s) now
+                      </button>
+                    </form>
+                  ) : null}
+                  {can(session, "admin") && vici.checked > 0 ? (
+                    <form method="post" action="/checks/vici/again" class="inline">
+                      <Csrf session={session} />
+                      <button class="sm" type="submit">
+                        Look up every lead again
+                      </button>
+                    </form>
+                  ) : null}
+                </div>
+              ) : null}
+            </>
+          ) : (
+            <span class="small" style="text-wrap:pretty;max-width:none">
+              An admin of the server has to add the variables <code>VICI_API_URL</code>, <code>VICI_API_USER</code> and{" "}
+              <code>VICI_API_PASS</code> (in Railway, or in the local .env file) and restart. Until then leads are compared with
+              VICIdial only through an export file uploaded below.
+            </span>
+          )}
+        </div>
         <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;align-items:start">
           <CheckCard
             session={session}
@@ -167,7 +279,9 @@ export function registerCheckRoutes(app: App, { db, config }: Deps): void {
                 body={
                   state.lists > 0
                     ? `${count(state.numbers)} number(s) from ${count(state.lists)} file(s), newest uploaded ${when(state.latest)}. Leads already in ${label} are held back: ${count(held(kind === "vici" ? "in_vici" : "in_close"))} now. A record added to ${label} after the export is not known here.`
-                    : `Leads are not compared with what is already in ${label}. Upload an export from ${label} and matching leads are held back.`
+                    : kind === "vici" && vici.connected
+                      ? "Not needed while the live check above is connected. An export uploaded here is used as well, for example to cover numbers on a list that was removed from VICIdial."
+                      : `Leads are not compared with what is already in ${label}. Upload an export from ${label} and matching leads are held back.`
                 }
                 files={knownLists.filter((file) => file.kind === kind)}
                 fileMeta={(file) => `${meta(file)} · read from ${file.phone_columns ?? "every column (no phone header found)"}`}
@@ -185,7 +299,7 @@ export function registerCheckRoutes(app: App, { db, config }: Deps): void {
           Files: CSV or text, up to {Math.round(config.maxUploadBytes / 1024 / 1024)} MB. Numbers with no country code are read as{" "}
           {settings.defaultCountry}. A DNC file is scanned in every column. For a VICIdial or Close export with a header row, only
           columns whose name contains "phone", "mobile", "cell" or "tel" are read; with no header row every column is scanned, and
-          each file above says which was done. The app does not connect to VICIdial or Close. Deleting a file needs an admin's
+          each file above says which was done. The app does not connect to Close, and it only reads from VICIdial. Deleting a file needs an admin's
           approval, and the file stays in force until then.
         </p>
       </Page>,

@@ -15,6 +15,7 @@ import {
 import { many } from "../../db/db.js";
 import { loadSettings } from "../../settings.js";
 import { can, idParam, need, ok, str, type App, type Deps } from "../http.js";
+import { getViciState } from "../../viciCheck.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
 // A running run is checked again every 20 seconds while the page is open.
@@ -45,6 +46,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     const eligible = await countEligible(db, null);
     const imports = await eligibleByImport(db);
     const running = runs.some((run) => run.status === "running");
+    const vici = await getViciState(db, config);
     const perLead = settings.enrichMaxPerLeadUsd;
     const discarded = await many<Discarded>(
       db,
@@ -69,6 +71,13 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
           the business's own website.
         </div>
         {failure ? <div class="note err">{failure}</div> : null}
+        {vici.connected && vici.waiting > 0 ? (
+          <div class="note warn">
+            <b>{count(vici.waiting)} lead(s) have not been looked up in VICIdial yet.</b> Wait for that check to finish before
+            starting a run, so no money is spent on a lead that is already in VICIdial. Progress is on the{" "}
+            <a href="/checks">Checks page</a>.
+          </div>
+        ) : null}
         {!config.apifyApiToken ? (
           <div class="card" style="display:grid;gap:6px">
             <strong>Apify is not connected</strong>
