@@ -38,7 +38,7 @@ These came from the old bot team and nobody has written them down. They are sett
 | Rule | Starting value | Briefing question |
 |---|---|---|
 | Required fields for a valid lead | business name, valid phone | 1 |
-| Duplicate keys | same phone, or same website | 3 |
+| Duplicate keys | same Google place ID, or same phone (decided 30 Nov 2026) | 3 |
 | Shared websites ignored for dedupe | facebook.com, yelp.com and similar | 3 |
 | Country for numbers with no country code | US | n/a |
 | Who can approve | admins only (in code, `src/approvals.ts`) | 12 |
@@ -57,7 +57,7 @@ npm run dev
 With no `DATABASE_URL`, the app uses a file database in `./.data` (PGlite, Postgres compiled to run in-process). That is for local work only; production refuses to start without `DATABASE_URL`.
 
 ```
-npm test         # 45 tests, in-memory database, no network
+npm test         # in-memory database, no network
 npm run build    # type check
 ```
 
@@ -68,7 +68,7 @@ One service plus the Postgres plugin. No Redis, no worker, no cron yet: imports 
 1. Create a Railway project from this repo and add Postgres.
 2. Set the service variables: `DATABASE_URL` (reference the Postgres one), `NODE_ENV=production`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and optionally `APPROVALS_REQUIRE_SECOND_PERSON=true`.
 3. Deploy. `railway.json` runs `npm run start`, which applies migrations, creates the first admin if there are no users, and serves on `PORT`. Health check: `/health`.
-4. Sign in, then add the team under Users. The app sends no email; pass starting passwords on yourself.
+4. Sign in, then invite the team on the Users page. Each invite gives a signup link to pass on yourself (the app sends no email); the person sets their own password.
 
 `ADMIN_PASSWORD` is only read while the users table is empty. Remove it from the variables after the first sign-in.
 
@@ -79,6 +79,8 @@ One service plus the Postgres plugin. No Redis, no worker, no cron yet: imports 
 | viewer | See everything |
 | reviewer | Upload, match columns, review leads, upload DNC lists, build batches, request approval, download an approved batch |
 | admin | All of that, plus approve or reject requests, change settings, manage users |
+
+Accounts are managed on the Users page (admins only): invite by one-time signup link (7 days), change a role, make a password reset link (24 hours), deactivate or reactivate. Accounts are never deleted, so the audit log keeps who did what. Only a hash of a link is stored.
 
 ## Layout
 
@@ -103,4 +105,4 @@ Phases 2–6 of the briefing: a live read-only Close and VICIdial cross-referenc
 
 Google Places is not used as a lead source: Google's Places API policies say not to export or store its content (business names, addresses, phone numbers) for use outside its services, apart from place IDs. Someone who owns that decision has to confirm before it is built.
 
-Also not handled: Excel (.xlsx) uploads (save as CSV first), email notifications, password reset by email.
+Also not handled: Excel (.xlsx) uploads (save as CSV first), email notifications (invite and reset links are copied and sent by hand).

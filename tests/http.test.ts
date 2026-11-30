@@ -198,12 +198,95 @@ describe("the whole path through the pages", () => {
     });
     expect(message((await ann.post("/settings", { defaultCountry: "USA" })).location, "err")).toContain("not valid");
 
-    const added = await ann.post("/users", { name: "New Person", email: "new@example.test", role: "reviewer", password: "short" });
-    expect(message(added.location, "err")).toBe("Passwords need at least 10 characters.");
-    expect(message((await ann.post("/users", { name: "New Person", email: "new@example.test", role: "reviewer", password: "long enough pw" })).location, "ok")).toBe("Account created.");
-
-    const demote = await ann.post("/users/1", { role: "reviewer", active: "yes" }, { referer: "/users" });
+    const demote = await ann.post("/users/1/role", { role: "reviewer" }, { referer: "/users" });
     expect(message(demote.location, "err")).toBe("This is the only active admin. Make someone else an admin first.");
+    const off = await ann.post("/users/1/deactivate", {}, { referer: "/users" });
+    expect(message(off.location, "err")).toBe("This is the only active admin. Make someone else an admin first.");
+    await db.close();
+  });
+
+  it("invites a person by signup link, and lets an admin change roles, reset and deactivate", async () => {
+    const { db, app } = await setup();
+    const ann = new Browser(app);
+    const rita = new Browser(app);
+    await ann.login("ann");
+    await rita.login("rita");
+    const link = (text: string) => text.match(/setup-password\?token=([a-f0-9]{64})/)?.[1] ?? "";
+
+    // Only admins reach the page or its actions.
+    expect((await rita.get("/users")).status).toBe(403);
+    expect((await rita.post("/users/invites", { name: "X", email: "x@example.test", role: "admin" })).status).toBe(403);
+
+    const page = await ann.get("/users");
+    expect(page.text).toContain("Team members");
+    expect(page.text).toContain("ann@example.test");
+
+    const dupe = await ann.post("/users/invites", { name: "Rita Two", email: "RITA@example.test", role: "viewer" }, { referer: "/users" });
+    expect(message(dupe.location, "err")).toBe("That email already has an account.");
+
+    // The invite answers with the signup link, on the page itself and not in an address.
+    const invited = await ann.post("/users/invites", { name: "New Person", email: "New@Example.test", role: "reviewer" });
+    expect(invited.status).toBe(200);
+    expect(invited.text).toContain("Invite created for New Person.");
+    expect(invited.text).toContain("http://leads.test/setup-password?token=");
+    const token = link(invited.text);
+    expect(token).toHaveLength(64);
+    const stored = await db.query<{ password_hash: string | null; setup_token_hash: string; invited_by: number }>(
+      "SELECT password_hash, setup_token_hash, invited_by FROM users WHERE email = 'new@example.test'",
+    );
+    expect(stored.rows[0]).toMatchObject({ password_hash: null, invited_by: 1 });
+    expect(stored.rows[0]!.setup_token_hash).not.toBe(token);
+    expect((await ann.get("/users?status=pending")).text).toContain("Pending invite");
+
+    // Until the link is used, the account cannot sign in with any password.
+    const fresh = new Browser(app);
+    const early = await fresh.post("/login", { email: "new@example.test", password: "" });
+    expect(message(early.location, "err")).toBe("That email and password do not match an active account.");
+
+    // A second link replaces the first.
+    const again = await ann.post("/users/4/password-link", {});
+    const token2 = link(again.text);
+    expect(token2).not.toBe(token);
+    expect((await fresh.get(`/setup-password?token=${token}`)).text).toContain("This link is no longer valid");
+    const form = await fresh.get(`/setup-password?token=${token2}`);
+    expect(form.text).toContain("Welcome, New Person");
+
+    const mismatch = await fresh.post("/setup-password", { token: token2, password: "a long password", confirm: "another password" }, { referer: `/setup-password?token=${token2}` });
+    expect(message(mismatch.location, "err")).toBe("The two passwords do not match.");
+    const short = await fresh.post("/setup-password", { token: token2, password: "short", confirm: "short" }, { referer: `/setup-password?token=${token2}` });
+    expect(message(short.location, "err")).toBe("Passwords need at least 10 characters.");
+    const saved = await fresh.post("/setup-password", { token: token2, password: "a long password", confirm: "a long password" });
+    expect(message(saved.location, "ok")).toBe("Password saved. You can sign in now.");
+
+    // The link works once.
+    expect((await fresh.get(`/setup-password?token=${token2}`)).text).toContain("This link is no longer valid");
+    const reuse = await fresh.post("/setup-password", { token: token2, password: "yet another one", confirm: "yet another one" });
+    expect(message(reuse.location, "err")).toBe("This link is no longer valid. Ask an admin for a new one.");
+    expect((await fresh.post("/login", { email: "new@example.test", password: "a long password" })).location).toBe("/");
+
+    // Role change, then a reset link that leaves the current password working until it is used.
+    expect(message((await ann.post("/users/4/role", { role: "viewer" })).location, "ok")).toBe("Role changed to Viewer.");
+    const reset = await ann.post("/users/4/password-link", {});
+    expect(reset.text).toContain("Password reset link created for New Person.");
+    expect((await new Browser(app).post("/login", { email: "new@example.test", password: "a long password" })).location).toBe("/");
+
+    // Deactivating signs the person out, blocks sign-in and kills the unused link.
+    expect(message((await ann.post("/users/4/deactivate", {})).location, "ok")).toContain("Account deactivated");
+    expect((await fresh.get("/")).location).toBe("/login");
+    expect((await fresh.get(`/setup-password?token=${link(reset.text)}`)).text).toContain("This link is no longer valid");
+    expect(message((await ann.post("/users/4/password-link", {}, { referer: "/users" })).location, "err")).toBe("That account is inactive. Reactivate it first.");
+    expect(message((await ann.post("/users/4/reactivate", {})).location, "ok")).toBe("Account reactivated.");
+
+    const log = await db.query<{ action: string }>("SELECT action FROM audit_log WHERE action LIKE 'user.%' ORDER BY id");
+    expect(log.rows.map((row) => row.action)).toEqual([
+      "user.invited",
+      "user.password_link_created",
+      "user.password_set",
+      "user.updated",
+      "user.password_link_created",
+      "user.updated",
+      "user.updated",
+    ]);
     await db.close();
   });
 });

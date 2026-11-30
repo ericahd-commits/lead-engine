@@ -68,12 +68,13 @@ export async function login(db: Db, input: { email: string; password: string; ip
     throw new AuthError("Too many attempts. Wait 15 minutes and try again.");
   }
 
-  const user = await one<{ id: number; password_hash: string; active: boolean }>(
+  const user = await one<{ id: number; password_hash: string | null; active: boolean }>(
     db,
     "SELECT id, password_hash, active FROM users WHERE email = $1",
     [email],
   );
-  const ok = user ? await verifyPassword(input.password, user.password_hash) : false;
+  // An invited account has no password until its signup link is used.
+  const ok = user?.password_hash ? await verifyPassword(input.password, user.password_hash) : false;
   if (!user || !ok || !user.active) {
     const base = record && now - record.first < WINDOW_MS ? record : { count: 0, first: now };
     attempts.set(key, { count: base.count + 1, first: base.first });
@@ -112,70 +113,152 @@ export async function logout(db: Db, session: Session): Promise<void> {
   await db.query("DELETE FROM sessions WHERE token_hash = $1", [session.tokenHash]);
 }
 
-export async function listUsers(db: Db): Promise<(User & { created_at: Date })[]> {
-  return await many(db, "SELECT id, email, name, role, active, created_at FROM users ORDER BY active DESC, name");
+// Recorded at most every few minutes, so reading a page does not mean a write on every request.
+export async function touchActive(db: Db, userId: number): Promise<void> {
+  await db.query(
+    "UPDATE users SET last_active_at = now() WHERE id = $1 AND (last_active_at IS NULL OR last_active_at < now() - interval '5 minutes')",
+    [userId],
+  );
 }
 
-export async function createUser(
-  db: Db,
-  actor: User,
-  input: { email: string; name: string; role: string; password: string },
-): Promise<void> {
+export type TeamUser = User & {
+  created_at: Date;
+  last_active_at: Date | null;
+  invited_by_name: string | null;
+  // Invited, and has not set a password yet.
+  pending: boolean;
+};
+
+export async function listUsers(db: Db): Promise<TeamUser[]> {
+  return await many(
+    db,
+    `SELECT u.id, u.email, u.name, u.role, u.active, u.created_at, u.last_active_at, i.name AS invited_by_name,
+            (u.password_hash IS NULL) AS pending
+     FROM users u LEFT JOIN users i ON i.id = u.invited_by
+     ORDER BY u.active DESC, lower(u.name), u.id`,
+  );
+}
+
+export const INVITE_DAYS = 7;
+export const RESET_HOURS = 24;
+
+// A one-time link. Only its hash is stored, so the link cannot be read back out of the database.
+async function newSetupToken(db: Db, userId: number, hours: number): Promise<string> {
+  const token = randomBytes(32).toString("hex");
+  await db.query(
+    "UPDATE users SET setup_token_hash = $2, setup_expires_at = now() + ($3 || ' hours')::interval WHERE id = $1",
+    [userId, hashToken(token), String(hours)],
+  );
+  return token;
+}
+
+export type SetupLink = { token: string; email: string; name: string; kind: "invite" | "reset" };
+
+// Creates an account with no password and returns the signup link for an admin to pass on.
+export async function inviteUser(db: Db, actor: User, input: { email: string; name: string; role: string }): Promise<SetupLink> {
   const email = input.email.trim().toLowerCase();
   const name = input.name.replace(/\s+/g, " ").trim();
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new AuthError("Enter a valid email address.");
   if (!name) throw new AuthError("Enter the person's name.");
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new AuthError("Enter a valid email address.");
   if (!ROLES.includes(input.role as Role)) throw new AuthError("Choose a role.");
-  checkPassword(input.password);
-  if (await one(db, "SELECT 1 FROM users WHERE email = $1", [email])) throw new AuthError("That email already has an account.");
-  await db.query("INSERT INTO users (email, name, role, password_hash) VALUES ($1, $2, $3, $4)", [
-    email,
-    name,
-    input.role,
-    await hashPassword(input.password),
-  ]);
-  await logAudit(db, actor, "user.created", null, { email, role: input.role });
+  return await db.tx(async (tx) => {
+    if (await one(tx, "SELECT 1 FROM users WHERE email = $1", [email])) throw new AuthError("That email already has an account.");
+    const row = await one<{ id: number }>(
+      tx,
+      "INSERT INTO users (email, name, role, invited_by) VALUES ($1, $2, $3, $4) RETURNING id",
+      [email, name, input.role, actor.id],
+    );
+    const token = await newSetupToken(tx, row!.id, INVITE_DAYS * 24);
+    await logAudit(tx, actor, "user.invited", null, { email, role: input.role });
+    return { token, email, name, kind: "invite" as const };
+  });
 }
 
-export async function updateUser(
-  db: Db,
-  actor: User,
-  input: { userId: number; role: string; active: boolean; password: string | null },
-): Promise<void> {
-  if (!ROLES.includes(input.role as Role)) throw new AuthError("Choose a role.");
+// A fresh link for an existing account: a new signup link for a pending invite, or a password
+// reset. An earlier link stops working. The current password keeps working until the link is used.
+export async function createPasswordLink(db: Db, actor: User, userId: number): Promise<SetupLink> {
+  return await db.tx(async (tx) => {
+    const target = await one<{ id: number; email: string; name: string; active: boolean; pending: boolean }>(
+      tx,
+      "SELECT id, email, name, active, (password_hash IS NULL) AS pending FROM users WHERE id = $1",
+      [userId],
+    );
+    if (!target) throw new AuthError("That account does not exist.");
+    if (!target.active) throw new AuthError("That account is inactive. Reactivate it first.");
+    const kind = target.pending ? ("invite" as const) : ("reset" as const);
+    const token = await newSetupToken(tx, target.id, target.pending ? INVITE_DAYS * 24 : RESET_HOURS);
+    await logAudit(tx, actor, "user.password_link_created", null, { email: target.email, kind });
+    return { token, email: target.email, name: target.name, kind };
+  });
+}
+
+const tokenShape = (token: string) => /^[a-f0-9]{64}$/.test(token);
+
+// Who a signup or reset link belongs to, or null when it is unknown, used, expired or inactive.
+export async function getSetup(db: Db, token: string): Promise<{ email: string; name: string; pending: boolean } | null> {
+  if (!tokenShape(token)) return null;
+  return await one(
+    db,
+    `SELECT email, name, (password_hash IS NULL) AS pending FROM users
+     WHERE setup_token_hash = $1 AND setup_expires_at > now() AND active`,
+    [hashToken(token)],
+  );
+}
+
+export async function completeSetup(db: Db, input: { token: string; password: string; confirm: string }): Promise<void> {
+  await db.tx(async (tx) => {
+    const user = tokenShape(input.token)
+      ? await one<{ id: number; email: string }>(
+          tx,
+          "SELECT id, email FROM users WHERE setup_token_hash = $1 AND setup_expires_at > now() AND active FOR UPDATE",
+          [hashToken(input.token)],
+        )
+      : null;
+    if (!user) throw new AuthError("This link is no longer valid. Ask an admin for a new one.");
+    if (input.password !== input.confirm) throw new AuthError("The two passwords do not match.");
+    checkPassword(input.password);
+    await tx.query("UPDATE users SET password_hash = $2, setup_token_hash = NULL, setup_expires_at = NULL WHERE id = $1", [
+      user.id,
+      await hashPassword(input.password),
+    ]);
+    await tx.query("DELETE FROM sessions WHERE user_id = $1", [user.id]);
+    await logAudit(tx, user, "user.password_set", null, {});
+  });
+}
+
+// Changes a role, or deactivates / reactivates an account. Whatever is left out stays as it is.
+export async function updateUser(db: Db, actor: User, input: { userId: number; role?: string; active?: boolean }): Promise<void> {
+  if (input.role !== undefined && !ROLES.includes(input.role as Role)) throw new AuthError("Choose a role.");
   await db.tx(async (tx) => {
     const target = await one<User>(tx, "SELECT id, email, name, role, active FROM users WHERE id = $1", [input.userId]);
     if (!target) throw new AuthError("That account does not exist.");
+    const role = input.role ?? target.role;
+    const active = input.active ?? target.active;
 
     // The app must never be left with nobody able to approve or manage accounts.
-    const losingAdmin = target.role === "admin" && target.active && (input.role !== "admin" || !input.active);
+    const losingAdmin = target.role === "admin" && target.active && (role !== "admin" || !active);
     if (losingAdmin) {
       const others = await one<{ count: number }>(
         tx,
-        "SELECT count(*)::int AS count FROM users WHERE role = 'admin' AND active AND id <> $1",
+        "SELECT count(*)::int AS count FROM users WHERE role = 'admin' AND active AND password_hash IS NOT NULL AND id <> $1",
         [target.id],
       );
       if ((others?.count ?? 0) === 0) throw new AuthError("This is the only active admin. Make someone else an admin first.");
     }
 
-    await tx.query("UPDATE users SET role = $2, active = $3 WHERE id = $1", [target.id, input.role, input.active]);
-    if (input.password) {
-      checkPassword(input.password);
-      await tx.query("UPDATE users SET password_hash = $2 WHERE id = $1", [target.id, await hashPassword(input.password)]);
+    await tx.query("UPDATE users SET role = $2, active = $3 WHERE id = $1", [target.id, role, active]);
+    if (!active) {
+      // A deactivated account is signed out everywhere, and an unused link to it stops working.
+      await tx.query("DELETE FROM sessions WHERE user_id = $1", [target.id]);
+      await tx.query("UPDATE users SET setup_token_hash = NULL, setup_expires_at = NULL WHERE id = $1", [target.id]);
     }
-    if (!input.active || input.password) await tx.query("DELETE FROM sessions WHERE user_id = $1", [target.id]);
-    await logAudit(tx, actor, "user.updated", null, {
-      email: target.email,
-      role: input.role,
-      active: input.active,
-      passwordReset: Boolean(input.password),
-    });
+    await logAudit(tx, actor, "user.updated", null, { email: target.email, role, active });
   });
 }
 
 export async function changeOwnPassword(db: Db, session: Session, current: string, next: string): Promise<void> {
-  const row = await one<{ password_hash: string }>(db, "SELECT password_hash FROM users WHERE id = $1", [session.user.id]);
-  if (!row || !(await verifyPassword(current, row.password_hash))) throw new AuthError("The current password is wrong.");
+  const row = await one<{ password_hash: string | null }>(db, "SELECT password_hash FROM users WHERE id = $1", [session.user.id]);
+  if (!row?.password_hash || !(await verifyPassword(current, row.password_hash))) throw new AuthError("The current password is wrong.");
   checkPassword(next);
   await db.query("UPDATE users SET password_hash = $2 WHERE id = $1", [session.user.id, await hashPassword(next)]);
   // Every other signed-in browser for this account is signed out.

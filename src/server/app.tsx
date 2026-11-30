@@ -5,7 +5,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 import { secureHeaders } from "hono/secure-headers";
 import { listApprovals } from "../approvals.js";
-import { getSession, login, logout, SESSION_COOKIE } from "../auth.js";
+import { getSession, login, logout, SESSION_COOKIE, touchActive } from "../auth.js";
 import { many, one } from "../db/db.js";
 import { getDncState } from "../pipeline/dnc.js";
 import { getKnownState } from "../pipeline/known.js";
@@ -19,6 +19,7 @@ import { registerImportRoutes } from "./routes/imports.js";
 import { registerKnownRoutes } from "./routes/known.js";
 import { registerOctoparseRoutes } from "./routes/octoparse.js";
 import { HELD, NEEDS_INFO, registerLeadRoutes } from "./routes/leads.js";
+import { registerSetupRoutes, registerUserRoutes } from "./routes/users.js";
 import { Brand, Chip, count, day, Flash, Page, render, Shell, when } from "./views.js";
 
 const LOGO = new Uint8Array(readFileSync(new URL("./assets/logo.png", import.meta.url)));
@@ -75,7 +76,7 @@ export function createApp(deps: Deps): Hono<Env> {
             <form method="post" action="/login">
               <div>
                 <h2 style="margin:0">Sign in</h2>
-                <span class="muted small">Use the account an admin gave you.</span>
+                <span class="muted small">Use the account an admin invited you to.</span>
               </div>
               <Flash c={c} inline />
               {(users?.count ?? 0) === 0 ? (
@@ -115,11 +116,15 @@ export function createApp(deps: Deps): Hono<Env> {
     return c.redirect("/", 303);
   });
 
+  // Signup and password reset links: the last pages that work without being signed in.
+  registerSetupRoutes(app, deps);
+
   // Everything below needs a signed-in person. POSTs also need that session's form token.
   app.use(async (c, next) => {
     const session = await getSession(db, getCookie(c, SESSION_COOKIE));
     if (!session) return c.redirect("/login", 303);
     c.set("session", session);
+    await touchActive(db, session.user.id);
     const reading = c.req.method === "GET" || c.req.method === "HEAD";
     if (!reading && str(c.get("form"), "_csrf") !== session.csrfToken) {
       throw new HTTPException(403, { message: "This form has expired. Go back, reload the page and try again." });
@@ -357,7 +362,7 @@ export function createApp(deps: Deps): Hono<Env> {
     );
   });
 
-    registerOctoparseRoutes(app, deps);
+  registerOctoparseRoutes(app, deps);
   registerImportRoutes(app, deps);
   registerLeadRoutes(app, deps);
   registerCheckRoutes(app, deps);
@@ -366,6 +371,7 @@ export function createApp(deps: Deps): Hono<Env> {
   registerExportRoutes(app, deps);
   registerApprovalRoutes(app, deps);
   registerAdminRoutes(app, deps);
+  registerUserRoutes(app, deps);
 
   app.notFound((c) => c.text("Not found.", 404));
 

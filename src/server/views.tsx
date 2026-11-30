@@ -200,6 +200,45 @@ button.pick{height:26px;padding:0 10px;border-radius:999px;font-size:12px;backgr
 .login{max-width:400px;margin:9vh auto;padding:0 16px;display:grid;gap:20px}
 .login .brand{padding:0;color:var(--ink);justify-content:center}.login .brand b{color:var(--ink);font-size:18px}.login .brand small{color:var(--muted)}
 .login form{display:grid;gap:14px}
+.utool{display:flex;gap:12px 16px;align-items:center;flex-wrap:wrap;padding:16px 24px}
+.utool form{display:flex;gap:8px;flex:0 1 400px;min-width:240px}
+.utool input[type=search]{height:34px}
+.fchips{display:flex;gap:8px;flex-wrap:wrap}
+.fchips a{display:inline-flex;gap:6px;align-items:center;padding:4px 12px;border-radius:999px;border:1px solid var(--line);background:var(--soft);color:var(--ink);font-size:13px;font-weight:600}
+.fchips a b{font-weight:700;color:var(--softink)}
+.fchips a.on{background:var(--primary-100);border-color:#BAC6FF;color:var(--primary-700)}.fchips a.on b{color:var(--primary-700)}
+table.users td{vertical-align:middle;padding-top:14px;padding-bottom:14px}
+.member{display:grid;grid-template-columns:40px minmax(0,1fr);gap:12px;align-items:center}
+.member .avatar{width:40px;height:40px;flex-basis:40px;border-radius:11px;color:#fff;font-size:13px}
+.avatar.t0{background:#F0A35E}.avatar.t1{background:#8B74E8}.avatar.t2{background:#E77DAA}.avatar.t3{background:#54B996}.avatar.t4{background:#D9A441}.avatar.t5{background:#6E86EA}
+.member .em{font-family:var(--mono);font-size:12px;color:var(--muted)}
+.rb{display:inline-flex;padding:2px 8px;border-radius:5px;font-size:11px;line-height:18px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;border:1px solid var(--line);background:var(--chip);color:var(--softink)}
+.rb.admin{background:#EEF2FF;border-color:#BAC6FF;color:#2F4FB9}
+.rb.reviewer{background:#EAF8F3;border-color:#9CE0CC;color:#08785C}
+.rb.pending{background:#FFF2DF;border-color:#FFD39A;color:#945500}
+details.rowmenu{position:relative;display:inline-block;text-align:left}
+details.rowmenu>summary{list-style:none;cursor:pointer;width:32px;height:32px;border-radius:8px;display:grid;place-items:center;font-size:11px;letter-spacing:1px;color:var(--muted)}
+details.rowmenu>summary::-webkit-details-marker{display:none}
+details.rowmenu>summary:hover,details.rowmenu[open]>summary{background:var(--chip);color:var(--ink)}
+.rowmenu .menu{position:absolute;right:0;top:36px;z-index:10;min-width:220px;padding:6px;display:grid;background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow-md)}
+.rowmenu .menu button{height:auto;width:100%;justify-content:flex-start;border:0;border-radius:7px;padding:9px 10px;font-size:13px;font-weight:600;background:transparent}
+.rowmenu .menu button:hover{background:var(--soft);color:var(--ink);transform:none}
+.rowmenu .menu button.bad,.rowmenu .menu button.bad:hover{color:var(--bad)}
+.ufoot{display:flex;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;padding:14px 24px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+.backdrop{position:fixed;inset:0;z-index:30;display:flex;align-items:center;justify-content:center;background:rgba(35,40,60,.48);padding:16px}
+.modal{width:min(540px,100%);max-height:calc(100vh - 32px);overflow-y:auto;background:#fff;border:1px solid var(--line);border-radius:16px;box-shadow:0 24px 80px rgba(23,31,56,.24)}
+.modal header{padding:22px 24px 18px;border-bottom:1px solid var(--line);display:grid;gap:4px}
+.modal header h2{margin:0;font-size:20px;line-height:28px}
+.modal .body{padding:20px 24px;display:grid;gap:14px}
+.modal footer{padding:14px 24px;border-top:1px solid var(--line);background:var(--soft);display:flex;justify-content:flex-end;gap:10px}
+.rolegrid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.rolecard{border:1px solid var(--line);border-radius:10px;padding:12px;display:grid;gap:4px;align-content:start;cursor:pointer;font-weight:400;color:var(--ink);font-size:13px}
+.rolecard .t{display:flex;gap:8px;align-items:center;font-weight:700}
+.rolecard:has(input:checked){background:var(--primary-100);border-color:var(--primary)}
+.linknote{background:#F4F6FE;border-color:#D4DBFF;display:grid;gap:8px}
+.copyrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center}
+.copylink{font-family:var(--mono);font-size:12px;line-height:18px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;overflow-wrap:anywhere;user-select:all}
+@media(max-width:900px){table.users .wide{display:none}.utool{padding:14px 16px}}
 @media(max-width:900px){.app{display:block}.side{position:static;width:auto;height:auto}.side .grow{display:none}
 .wrap{padding:20px 16px 96px}.bar{padding:10px 16px}.bar .search{max-width:none;width:100%}
 dl.kv{grid-template-columns:1fr}dl.kv dt{margin-top:6px}
@@ -294,6 +333,7 @@ export const Page: FC<{
   ];
   const more: NavItem[] = [
     { href: "/audit-log", label: "Audit log", key: "audit", tag: "Lg" },
+    { href: "/users", label: "Users", key: "users", tag: "Us", admin: true },
     { href: "/settings", label: "Settings", key: "settings", tag: "St", admin: true },
   ];
   const item = (entry: NavItem) => (

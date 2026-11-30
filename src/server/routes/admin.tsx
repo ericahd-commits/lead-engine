@@ -1,9 +1,9 @@
-import { changeOwnPassword, createUser, listUsers, ROLES, updateUser } from "../../auth.js";
+import { changeOwnPassword } from "../../auth.js";
 import { logAudit } from "../../audit.js";
 import { many, one } from "../../db/db.js";
 import { DEDUPE_KEYS, loadSettings, REQUIRABLE_FIELDS, saveSettings, type Settings } from "../../settings.js";
-import { idParam, list, need, ok, str, type App, type Deps } from "../http.js";
-import { Avatar, count, Csrf, Page, Pager, render, when } from "../views.js";
+import { list, need, ok, str, type App, type Deps } from "../http.js";
+import { count, Csrf, Page, Pager, render, when } from "../views.js";
 
 const KEY_HELP: Record<string, string> = {
   place_id: "Same Google place ID (the exact business on Google Maps)",
@@ -63,13 +63,12 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
   app.get("/settings", async (c) => {
     const session = need(c, "admin");
     const settings = await loadSettings(db);
-    const users = await listUsers(db);
     return render(
       c,
-      <Page c={c} title="Settings" active="settings" sub="The rules the import uses, and who can sign in. Rules apply to files imported from now on, not to leads already in the app.">
+      <Page c={c} title="Settings" active="settings" sub="The rules the import uses. They apply to files imported from now on, not to leads already in the app.">
         <div class="note warn">
-          These are starting values, not confirmed business rules. The real lead criteria and duplicate rules are still open
-          questions for James and Ericah.
+          The duplicate rule (same Google place ID or same phone) was decided on 30 Nov 2026. The required fields below are
+          still starting values, not a confirmed rule.
         </div>
         <form method="post" action="/settings" class="card flush">
           <Csrf session={session} />
@@ -125,98 +124,14 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
             </dd>
           </dl>
         </div>
-        <div class="card flush" id="users">
-          <div class="card-h">
-            <h2>Users</h2>
-            <span class="muted small">Admins approve exports and deletes. Reviewers import and review. Viewers can only look.</span>
+        <div class="card" style="display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+          <div style="display:grid;gap:2px">
+            <strong>Who can sign in</strong>
+            <span class="muted small">Invites, roles and deactivating accounts are on the Users page.</span>
           </div>
-          <div class="scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Person</th>
-                  <th>Role</th>
-                  <th>Active</th>
-                  <th>New password (optional)</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {users.map((user) => (
-                  <tr>
-                    <td>
-                      <div style="display:flex;gap:10px;align-items:center">
-                        <Avatar name={user.name} small />
-                        <div>
-                          <strong>{user.name}</strong>
-                          <div class="tiny muted">
-                            {user.email} · since {when(user.created_at)}
-                          </div>
-                        </div>
-                      </div>
-                    </td>
-                    <td>
-                      <select name="role" form={`user-${user.id}`} aria-label={`Role for ${user.name}`} style="min-width:110px">
-                        {ROLES.map((role) => (
-                          <option value={role} selected={role === user.role}>
-                            {role}
-                          </option>
-                        ))}
-                      </select>
-                    </td>
-                    <td>
-                      <input type="checkbox" name="active" value="yes" checked={user.active} form={`user-${user.id}`} aria-label={`${user.name} is active`} />
-                    </td>
-                    <td>
-                      <input type="text" name="password" form={`user-${user.id}`} autocomplete="off" aria-label={`New password for ${user.name}`} style="min-width:160px" />
-                    </td>
-                    <td>
-                      <form method="post" action={`/users/${user.id}`} id={`user-${user.id}`}>
-                        <Csrf session={session} />
-                        <button class="sm" type="submit">
-                          Save
-                        </button>
-                      </form>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <form method="post" action="/users" class="sec soft" style="border-top:1px solid var(--line)">
-            <Csrf session={session} />
-            <strong class="small">Add a person</strong>
-            <div class="row">
-              <label>
-                Name
-                <input id="name" type="text" name="name" required />
-              </label>
-              <label>
-                Email
-                <input id="email" type="email" name="email" required />
-              </label>
-              <label>
-                Role
-                <select id="role" name="role">
-                  {ROLES.map((role) => (
-                    <option value={role} selected={role === "reviewer"}>
-                      {role}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Starting password (10+ characters)
-                <input id="password" type="text" name="password" required minlength={10} autocomplete="off" />
-              </label>
-              <div class="fit">
-                <button class="primary" type="submit">
-                  Add
-                </button>
-              </div>
-            </div>
-            <span class="muted tiny">Pass the password on yourself; the app does not send email. They can change it under their name, top right.</span>
-          </form>
+          <a class="btn" href="/users">
+            Open Users
+          </a>
         </div>
       </Page>,
     );
@@ -239,36 +154,6 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
     }
     await logAudit(db, session.user, "settings.changed", null, saved);
     return ok(c, "/settings", "Settings saved. They apply to the next import.");
-  });
-
-  // Users live on the Settings screen; the old address still works for admins.
-  app.get("/users", (c) => {
-    need(c, "admin");
-    return c.redirect("/settings#users", 303);
-  });
-
-  app.post("/users", async (c) => {
-    const session = need(c, "admin");
-    const form = c.get("form");
-    await createUser(db, session.user, {
-      email: str(form, "email"),
-      name: str(form, "name"),
-      role: str(form, "role"),
-      password: str(form, "password"),
-    });
-    return ok(c, "/settings", "Account created.");
-  });
-
-  app.post("/users/:id", async (c) => {
-    const session = need(c, "admin");
-    const form = c.get("form");
-    await updateUser(db, session.user, {
-      userId: idParam(c),
-      role: str(form, "role"),
-      active: str(form, "active") === "yes",
-      password: str(form, "password") || null,
-    });
-    return ok(c, "/settings", "Account updated.");
   });
 
   app.get("/account", (c) => {
