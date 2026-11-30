@@ -109,6 +109,7 @@ describe("pulling from Octoparse through the pages", () => {
 
     const page = await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: rita.cookie } })).text();
     expect(page).toContain("Google Maps gyms Dayton");
+    expect(page).toContain("Not pulled");
     expect(page).not.toContain("op_sk_test");
     expect((await pull(app, vic)).status).toBe(403);
 
@@ -128,6 +129,12 @@ describe("pulling from Octoparse through the pages", () => {
     expect((await db.query("SELECT 1 FROM leads")).rows).toHaveLength(0);
     const log = await db.query<{ action: string }>("SELECT action FROM audit_log WHERE action = 'octoparse.pulled'");
     expect(log.rows).toHaveLength(1);
+    // The task list now says it was pulled, and links to that import.
+    const after = await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: rita.cookie } })).text();
+    expect(after).toContain("Pulled, columns not matched yet");
+    expect(after).toContain('href="/imports/1"');
+    expect(after).toContain("Pull again");
+    expect(after).toContain("1 already pulled");
     await db.close();
   });
 });

@@ -2,7 +2,20 @@ import { fetchTaskRows, getTaskInputs, listTasks, OctoparseError, rowsToCsv, typ
 import { logAudit } from "../../audit.js";
 import { createImport } from "../../pipeline/importRun.js";
 import { can, need, ok, str, type App, type Deps } from "../http.js";
-import { count, Csrf, Page, render } from "../views.js";
+import { count, Csrf, day, Page, render } from "../views.js";
+
+// A pull can take a minute or more, so the button says it is working and the others are locked.
+const PULL_SCRIPT = `
+document.querySelectorAll('form.pull').forEach(function (form) {
+  form.addEventListener('submit', function () {
+    var note = document.getElementById('pulling');
+    if (note) note.hidden = false;
+    setTimeout(function () {
+      document.querySelectorAll('form.pull button').forEach(function (button) { button.disabled = true; });
+      form.querySelector('button').textContent = 'Pulling\u2026';
+    }, 0);
+  });
+});`;
 
 // Octoparse, read-only: pick a task, and the rows it has already collected come in as an import.
 // Starting a run or changing a task's keywords writes to Octoparse and is not built.
@@ -21,6 +34,16 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
         failure = error.message;
       }
     }
+    // The latest pull of each task, found by the file name a pull is saved under.
+    const pulls = new Map<string, { id: number; status: string; row_count: number; created_at: string; times: number }>();
+    const pulled = await db.query<{ file_name: string; id: number; status: string; row_count: number; created_at: string; times: number }>(
+      `SELECT DISTINCT ON (file_name) file_name, id, status, row_count, created_at,
+              (count(*) OVER (PARTITION BY file_name))::int AS times
+         FROM runs WHERE file_name LIKE 'octoparse-%.csv' ORDER BY file_name, id DESC`,
+    );
+    for (const row of pulled.rows) pulls.set(row.file_name, row);
+    const pullOf = (taskId: string) => pulls.get(`octoparse-${taskId}.csv`);
+    const donePulls = tasks.filter((task) => pullOf(task.taskId)).length;
 
     return render(
       c,
@@ -50,9 +73,16 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
           <div class="note err">{failure}</div>
         ) : (
           <div class="card flush">
+            <div id="pulling" class="note" hidden style="margin:14px">
+              <b>Pulling the rows from Octoparse.</b> This takes about 10 seconds per 1,000 rows. Keep this page open; it
+              moves to Import by itself when it is done.
+            </div>
+            <script dangerouslySetInnerHTML={{ __html: PULL_SCRIPT }} />
             <div class="card-h">
               <h2>Tasks</h2>
-              <span class="muted small">{count(tasks.length)} in the connected Octoparse account</span>
+              <span class="muted small">
+                {count(tasks.length)} in the connected Octoparse account, {count(donePulls)} already pulled
+              </span>
             </div>
             {tasks.length === 0 ? (
               <div class="empty">The connected Octoparse account has no tasks.</div>
@@ -63,6 +93,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                     <tr>
                       <th>Task</th>
                       <th>Group</th>
+                      <th>Pulled</th>
                       <th></th>
                     </tr>
                   </thead>
@@ -71,6 +102,17 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                       <tr>
                         <td style="font-weight:600">{task.taskName}</td>
                         <td class="muted">{task.group || "—"}</td>
+                        <td class="small">
+                          {pullOf(task.taskId) ? (
+                            <a href={`/imports/${pullOf(task.taskId)!.id}`}>
+                              {pullOf(task.taskId)!.status === "needs_mapping" ? "Pulled, columns not matched yet" : "Pulled"}{" "}
+                              {day(pullOf(task.taskId)!.created_at)}, {count(pullOf(task.taskId)!.row_count)} rows
+                              {pullOf(task.taskId)!.times > 1 ? ` (${count(pullOf(task.taskId)!.times)} pulls)` : ""}
+                            </a>
+                          ) : (
+                            <span class="muted">Not pulled</span>
+                          )}
+                        </td>
                         <td class="num">
                           {can(session, "admin") ? (
                             <a
@@ -82,11 +124,11 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                             </a>
                           ) : null}
                           {can(session, "reviewer") ? (
-                            <form method="post" action="/scrape" style="display:inline">
+                            <form class="pull" method="post" action="/scrape" style="display:inline">
                               <Csrf session={session} />
                               <input type="hidden" name="task_id" value={task.taskId} />
                               <input type="hidden" name="task_name" value={task.taskName} />
-                              <button type="submit">Pull rows into Import</button>
+                              <button type="submit">{pullOf(task.taskId) ? "Pull again" : "Pull rows into Import"}</button>
                             </form>
                           ) : null}
                         </td>
