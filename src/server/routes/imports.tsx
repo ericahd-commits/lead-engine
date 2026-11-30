@@ -45,15 +45,48 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
       "SELECT s.name FROM sources s ORDER BY (SELECT max(r.id) FROM runs r WHERE r.source_id = s.id) DESC NULLS LAST, s.name LIMIT 6",
     );
     const num = (run: RunRow, value: number | undefined) => (run.summary_json ? count(value ?? 0) : "—");
+    // Pulled or uploaded, but not leads yet: a person still has to confirm the columns.
+    const waiting = runs.filter((run) => run.status === "needs_mapping");
 
     return render(
       c,
-      <Page c={c} title="Import" active="imports" step="Step 2" sub="Upload a CSV export, match its columns, and the rows become leads.">
+      <Page c={c} title="Import" active="imports" step="Step 2" sub="Rows pulled from Octoparse or uploaded as a CSV land here. Match their columns and they become leads.">
+        {waiting.length > 0 ? (
+          <div class="card flush">
+            <div class="card-h">
+              <h2>Waiting for you: match the columns</h2>
+              <span class="muted small">{count(waiting.length)} import(s) are in the app but are not leads yet. No file needs to be uploaded for these.</span>
+            </div>
+            <div class="scroll">
+              <table>
+                <tbody>
+                  {waiting.slice(0, 20).map((run) => (
+                    <tr>
+                      <td>
+                        <strong>{run.source}</strong>
+                        <div class="muted tiny">
+                          Import #{run.id} · {count(run.row_count)} rows · {when(run.created_at)}
+                          {run.uploader ? ` · ${run.uploader}` : ""}
+                        </div>
+                      </td>
+                      <td class="num">
+                        <a class="btn primary" href={`/imports/${run.id}`}>
+                          Match columns
+                        </a>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : null}
         {can(session, "reviewer") ? (
           <form method="post" action="/imports" enctype="multipart/form-data" class="card upload">
             <Csrf session={session} />
             <div style="display:grid;gap:12px;align-content:start">
               <h2 style="margin:0">Upload a file</h2>
+              <span class="muted small">Only for a CSV you have on your computer. Rows pulled on the Scrape page are already here.</span>
               <label>
                 Source
                 <input id="source" type="text" name="source" required placeholder="e.g. Octoparse: Google Maps gyms" />
@@ -127,10 +160,10 @@ export function registerImportRoutes(app: App, { db, config }: Deps): void {
                       <td class="muted">{run.id}</td>
                       <td>
                         <a href={`/imports/${run.id}`} style="font-weight:600;color:var(--ink)">
-                          {run.file_name ?? "file"}
+                          {run.source}
                         </a>
                         <div class="muted tiny">
-                          {run.source} · {when(run.created_at)}
+                          {run.file_name ?? "file"} · {when(run.created_at)}
                           {run.uploader ? ` · ${run.uploader}` : ""}
                         </div>
                       </td>
