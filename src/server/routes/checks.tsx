@@ -267,7 +267,8 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
             cta={dnc.listCount > 0 ? "Add another list" : "Upload a DNC list"}
             namePlaceholder="e.g. Internal DNC, Nov 2026"
           />
-          {KNOWN_KINDS.map((kind) => {
+          {/* With the live lookup connected, a VICIdial export file is not needed; the card stays only while a file is loaded. */}
+          {KNOWN_KINDS.filter((kind) => !(kind === "vici" && vici.connected && known.vici.lists === 0)).map((kind) => {
             const label = KNOWN_LABEL[kind];
             const state = known[kind];
             return (

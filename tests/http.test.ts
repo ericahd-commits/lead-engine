@@ -319,6 +319,8 @@ describe("the live VICIdial check on the pages", () => {
     const before = await browser.get("/checks");
     expect(before.text).toContain("VICIdial, checked live");
     expect(before.text).toContain("Check 2 lead(s) now");
+    expect(before.text).not.toContain("Upload VICIdial export");
+    expect(before.text).toContain("Upload Close export");
     expect(before.text).not.toContain("s3cret-pass");
     expect((await browser.get("/enrich")).text).toContain("have not been looked up in VICIdial yet");
     expect((await browser.get("/")).text).not.toContain("not compared with VICIdial");
@@ -348,6 +350,7 @@ describe("the live VICIdial check on the pages", () => {
     const page = await browser.get("/checks");
     expect(page.text).toContain("Not connected");
     expect(page.text).toContain("VICI_API_URL");
+    expect(page.text).toContain("Upload VICIdial export");
     expect(message((await browser.post("/checks/vici", {})).location, "ok")).toBe("VICIdial is not connected, so nothing was checked.");
     await db.close();
   });
