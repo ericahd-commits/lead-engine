@@ -2,6 +2,7 @@ import type { FC } from "hono/jsx";
 import { many, one, type Db } from "../../db/db.js";
 import { getDncState, type DncState } from "../../pipeline/dnc.js";
 import { getKnownState, KNOWN_LABEL, type KnownKind, type KnownState } from "../../pipeline/known.js";
+import { loadSettings } from "../../settings.js";
 import { decideLeads, markNotDuplicate, ReviewError, type Decision } from "../../reviews.js";
 import type { Session } from "../../auth.js";
 import type { Enrichment } from "../../enrich.js";
@@ -382,7 +383,7 @@ e.preventDefault()});
 if(r){r.addEventListener('keydown',function(e){if(e.key!=='Enter')return;e.preventDefault();var b=document.getElementById('d-'+(r.getAttribute('data-go')||''));if(b&&r.value.trim()){b.click()}})}
 })();`;
 
-export function registerLeadRoutes(app: App, { db }: Deps): void {
+export function registerLeadRoutes(app: App, { db, config }: Deps): void {
   app.get("/leads", async (c) => {
     const session = c.get("session");
     const status = STATUSES.includes(c.req.query("status") ?? "") ? c.req.query("status")! : "";
@@ -446,6 +447,7 @@ export function registerLeadRoutes(app: App, { db }: Deps): void {
     const detail = selectedId ? await loadDetail(db, selectedId) : null;
     const dnc = await getDncState(db);
     const known = await getKnownState(db);
+    const viciDnc = Boolean(config.viciApi) && (await loadSettings(db)).viciDncListIds.length > 0;
     const reviewer = can(session, "reviewer");
     const at = leads.findIndex((lead) => lead.id === selectedId);
     const before = at > 0 ? leads[at - 1] : undefined;
@@ -472,9 +474,23 @@ export function registerLeadRoutes(app: App, { db }: Deps): void {
           ) : null
         }
       >
-        {dnc.listCount === 0 ? (
+        {dnc.listCount === 0 && !viciDnc ? (
           <div class="note warn">
             <b>No DNC list is loaded</b>, so none of these leads has been checked against one. <a href="/checks">Load a list</a>
+          </div>
+        ) : null}
+        {tab === "approved" && (counts.approved ?? 0) > 0 ? (
+          <div class="card" style="display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+            <div style="display:grid;gap:2px">
+              <strong>Next: step 6, Export</strong>
+              <span class="muted small" style="text-wrap:pretty">
+                {count(counts.approved)} approved lead(s) are ready. Put them in a batch on Export; once an admin approves the batch,
+                the file can be downloaded.
+              </span>
+            </div>
+            <a class="btn primary" href="/exports">
+              Go to Export
+            </a>
           </div>
         ) : null}
         {filtered ? (
@@ -506,12 +522,17 @@ export function registerLeadRoutes(app: App, { db }: Deps): void {
                 <button type="submit" name="decision" value="" hidden tabindex={-1} aria-hidden="true"></button>
                 <b id="bulk-n">Selected</b>
                 <input type="text" name="reason" placeholder="Reason (to reject or ask for info)" aria-label="Reason for the selected leads" style="flex:1;min-width:180px;height:32px" />
-                <button class="primary sm" type="submit" name="decision" value="approve">
-                  Approve
-                </button>
-                <button class="danger sm" type="submit" name="decision" value="reject">
-                  Reject
-                </button>
+                {/* Leads on the Approved tab are already approved; the button would do nothing. */}
+                {tab !== "approved" ? (
+                  <button class="primary sm" type="submit" name="decision" value="approve">
+                    Approve
+                  </button>
+                ) : null}
+                {tab !== "rejected" ? (
+                  <button class="danger sm" type="submit" name="decision" value="reject">
+                    Reject
+                  </button>
+                ) : null}
                 <button class="sm" type="submit" name="decision" value="needs_info">
                   Needs info
                 </button>
