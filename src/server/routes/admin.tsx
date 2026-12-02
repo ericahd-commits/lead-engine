@@ -103,10 +103,24 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
                 <input id="cap" type="number" name="enrichMonthlyCapUsd" value={String(settings.enrichMonthlyCapUsd)} min="0" max="5000" step="1" required />
               </label>
               <label>
-                Enrichment: most one lead can cost (USD)
+                Enrichment: most one lead can cost before reviews (USD)
                 <input id="perlead" type="number" name="enrichMaxPerLeadUsd" value={String(settings.enrichMaxPerLeadUsd)} min="0.001" max="1" step="0.001" required />
               </label>
+              <label>
+                Enrichment: Google reviews read per lead (0 for none, $0.0005 each)
+                <input id="reviews" type="number" name="enrichReviewsPerLead" value={String(settings.enrichReviewsPerLead)} min="0" max="500" step="1" required />
+              </label>
             </div>
+            <label style="display:flex;gap:10px;align-items:flex-start">
+              <input type="hidden" name="handsFreeShown" value="1" />
+              <input type="checkbox" name="handsFree" value="1" checked={settings.handsFree} style="margin-top:3px" />
+              <span>
+                <b>Hands-free.</b> After an import, the app checks VICIdial, enriches the leads that are left (never past the
+                monthly limit above), approves the leads that passed every check and prepares the export batch. The one step
+                left for a person is an admin approving the batch. Switched off, an admin approves each enrichment run and a
+                reviewer approves leads.
+              </span>
+            </label>
             <label>
               VICIdial lists kept as do-not-call lists (list IDs, one per line). A lead whose number is found in one of these is
               blocked as DNC. Saving re-sorts the leads already looked up.
@@ -167,6 +181,9 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
       // A form without these fields leaves the limits as they are.
       enrichMonthlyCapUsd: str(form, "enrichMonthlyCapUsd") ? Number(str(form, "enrichMonthlyCapUsd")) : current.enrichMonthlyCapUsd,
       enrichMaxPerLeadUsd: str(form, "enrichMaxPerLeadUsd") ? Number(str(form, "enrichMaxPerLeadUsd")) : current.enrichMaxPerLeadUsd,
+      enrichReviewsPerLead: str(form, "enrichReviewsPerLead") !== "" ? Number(str(form, "enrichReviewsPerLead")) : current.enrichReviewsPerLead,
+      // An unticked box is not sent, so the hidden field says the box was on the form.
+      handsFree: "handsFreeShown" in form ? "handsFree" in form : current.handsFree,
       viciDncListIds: "viciDncListIds" in form ? str(form, "viciDncListIds").split(/[\s,]+/) : current.viciDncListIds,
     } as unknown as Settings;
     let saved: Settings;

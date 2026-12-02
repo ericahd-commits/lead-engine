@@ -1,11 +1,11 @@
-import { getEnrichmentItems, getEnrichmentRun, startEnrichment, type EnrichTarget } from "./adapters/apify.js";
+import { getEnrichmentItems, getEnrichmentRun, REVIEW_PRICE_USD, startEnrichment, type EnrichTarget } from "./adapters/apify.js";
 import type { FetchLike } from "./adapters/octoparse.js";
 import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
 import { many, one, type Db } from "./db/db.js";
 import { assertApproved, snapshotHash } from "./gate.js";
 import { normalizeDomain, normalizeEmail, normalizePhone } from "./pipeline/normalize.js";
-import { loadSettings } from "./settings.js";
+import { loadSettings, type Settings } from "./settings.js";
 
 export class EnrichError extends Error {}
 
@@ -22,10 +22,17 @@ export type EnrichRun = {
   summary_json: EnrichSummary | null;
   error: string | null;
   requested_by: number;
+  // Started by the app itself in hands-free mode, with no per-run approval.
+  auto: boolean;
+  reviews_per_lead: number;
   created_at: Date;
   started_at: Date | null;
   finished_at: Date | null;
 };
+
+// The most one lead can cost: the place, its contacts and a named person, plus every review read.
+export const perLeadMaxUsd = (settings: Pick<Settings, "enrichMaxPerLeadUsd" | "enrichReviewsPerLead">) =>
+  settings.enrichMaxPerLeadUsd + settings.enrichReviewsPerLead * REVIEW_PRICE_USD;
 
 export type EnrichSummary = {
   matched: number;
@@ -38,6 +45,8 @@ export type EnrichSummary = {
   withContact: number;
   contactsDiscarded: number;
   closed: number;
+  // Leads whose Google reviews were read (absent on runs from before reviews were read).
+  withReviews?: number;
 };
 
 // Leads that passed the duplicate and DNC checks and were not held back. Duplicates, invalid
@@ -94,7 +103,8 @@ export async function describeEnrichRun(db: Db, runId: number): Promise<{ hash: 
     estimate: {
       leads: ids.length,
       service: "Apify, Google Maps Scraper",
-      cost: `Up to ${usd(run.max_cost_usd)}. Apify is told to stop the run at that amount; runs so far cost about half of the limit.`,
+      cost: `Up to ${usd(run.max_cost_usd)}. Apify is told to stop the run at that amount; most runs cost well under the limit.`,
+      reviews: run.reviews_per_lead > 0 ? `Up to ${run.reviews_per_lead} newest Google reviews are read per lead` : "No reviews are read",
       monthlyCap: `${usd(await monthSpend(db))} of ${usd(settings.enrichMonthlyCapUsd)} set aside this month, this run included`,
     },
   };
@@ -103,7 +113,7 @@ export async function describeEnrichRun(db: Db, runId: number): Promise<{ hash: 
 // Puts eligible leads into a run that waits for an admin. Nothing is sent or spent here.
 export async function createEnrichRun(
   db: Db,
-  input: { user: User; importId: number | null; limit: number | null },
+  input: { user: User; importId: number | null; limit: number | null; auto?: boolean },
 ): Promise<{ runId: number; leads: number; maxCostUsd: number }> {
   const settings = await loadSettings(db);
   const limit = input.limit && input.limit > 0 ? Math.min(input.limit, 5000) : 5000;
@@ -114,7 +124,7 @@ export async function createEnrichRun(
       [input.importId],
     );
     if (leads.length === 0) throw new EnrichError("There are no leads waiting to be enriched.");
-    const maxCostUsd = Math.max(0.05, Math.ceil(leads.length * settings.enrichMaxPerLeadUsd * 100) / 100 + 0.01);
+    const maxCostUsd = Math.max(0.05, Math.ceil(leads.length * perLeadMaxUsd(settings) * 100) / 100 + 0.01);
     const spent = await monthSpend(tx);
     if (spent + maxCostUsd > settings.enrichMonthlyCapUsd + 1e-9) {
       throw new EnrichError(
@@ -123,14 +133,15 @@ export async function createEnrichRun(
     }
     const run = await one<{ id: number }>(
       tx,
-      "INSERT INTO enrich_runs (status, lead_count, max_cost_usd, requested_by) VALUES ('awaiting_approval', $1, $2, $3) RETURNING id",
-      [leads.length, maxCostUsd, input.user.id],
+      "INSERT INTO enrich_runs (status, lead_count, max_cost_usd, requested_by, auto, reviews_per_lead) VALUES ($4, $1, $2, $3, $5, $6) RETURNING id",
+      // A hands-free run needs no per-run approval: it is made ready to start.
+      [leads.length, maxCostUsd, input.user.id, input.auto ? "approved" : "awaiting_approval", Boolean(input.auto), settings.enrichReviewsPerLead],
     );
     await tx.query("INSERT INTO enrich_run_leads (run_id, lead_id) SELECT $1, x::int FROM jsonb_array_elements_text($2::jsonb) AS x", [
       run!.id,
       JSON.stringify(leads.map((lead) => lead.id)),
     ]);
-    await logAudit(tx, input.user, "enrich.requested", `enrich_run:${run!.id}`, { leads: leads.length, maxCostUsd });
+    await logAudit(tx, input.user, "enrich.requested", `enrich_run:${run!.id}`, { leads: leads.length, maxCostUsd, auto: Boolean(input.auto), reviewsPerLead: settings.enrichReviewsPerLead });
     return { runId: run!.id, leads: leads.length, maxCostUsd };
   });
 }
@@ -179,8 +190,9 @@ function targetOf(leads: RunLead[]): EnrichTarget {
   };
 }
 
-// Starts the paid run. It passes only with an admin's approval of exactly these leads and this
-// limit, and a run can be started once.
+// Starts the paid run, once. It passes with an admin's approval of exactly these leads and this
+// limit, or, for a run the app made in hands-free mode, while that mode is still switched on in
+// Settings (the monthly cap was checked when the run was made).
 export async function startEnrichRun(
   db: Db,
   config: Pick<Config, "requireSecondApprover" | "apifyApiToken">,
@@ -190,8 +202,9 @@ export async function startEnrichRun(
   if (!config.apifyApiToken) throw new EnrichError("Apify is not connected (APIFY_API_TOKEN is not set). Nothing was started.");
   const run = await getEnrichRun(db, input.runId);
   if (run.status !== "approved") throw new EnrichError("This run is not waiting to be started.");
+  const handsFree = run.auto && (await loadSettings(db)).handsFree;
   const described = await describeEnrichRun(db, run.id);
-  const approval = await assertApproved(db, config, { actionType: "spend", subjectType: "enrich_run", subjectId: run.id, snapshotHash: described.hash });
+  const approval = handsFree ? null : await assertApproved(db, config, { actionType: "spend", subjectType: "enrich_run", subjectId: run.id, snapshotHash: described.hash });
 
   // Claimed first, so a second click cannot start a second paid run.
   const claimed = await one<{ id: number }>(
@@ -201,10 +214,15 @@ export async function startEnrichRun(
   );
   if (!claimed) throw new EnrichError("This run has already been started.");
   try {
-    const started = await startEnrichment(fetchImpl, config.apifyApiToken, targetOf(await runLeads(db, run.id)), run.max_cost_usd);
+    const started = await startEnrichment(fetchImpl, config.apifyApiToken, targetOf(await runLeads(db, run.id)), run.max_cost_usd, run.reviews_per_lead);
     await db.query("UPDATE enrich_runs SET external_run_id = $2, dataset_id = $3 WHERE id = $1", [run.id, started.runId, started.datasetId]);
-    await db.query("UPDATE approvals SET status = 'used' WHERE id = $1", [approval.id]);
-    await logAudit(db, input.user, "enrich.started", `enrich_run:${run.id}`, { apifyRun: started.runId, leads: run.lead_count, maxCostUsd: run.max_cost_usd, approvalId: approval.id });
+    if (approval) await db.query("UPDATE approvals SET status = 'used' WHERE id = $1", [approval.id]);
+    await logAudit(db, input.user, "enrich.started", `enrich_run:${run.id}`, {
+      apifyRun: started.runId,
+      leads: run.lead_count,
+      maxCostUsd: run.max_cost_usd,
+      ...(approval ? { approvalId: approval.id } : { handsFree: true, approvalId: null }),
+    });
   } catch (error) {
     await db.query("UPDATE enrich_runs SET status = 'approved', started_at = NULL, error = $2 WHERE id = $1", [run.id, (error as Error).message]);
     throw error;
@@ -263,7 +281,121 @@ export type Enrichment = {
   contact_email: string | null;
   contact_linkedin: string | null;
   contact_discarded: string | null;
+  google_json: GoogleFacts | null;
 };
+
+// What Google Maps says about the business, named after the columns of the lead team's files.
+export type GoogleFacts = {
+  title: string | null;
+  placeId: string | null;
+  totalScore: number | null;
+  reviewsCount: number | null;
+  // null when the run read no reviews; the review fields below are then null too.
+  reviewsScraped: number | null;
+  responsesFromOwner: number | null;
+  responsePercentage: number | null;
+  firstReview: string | null;
+  lastReview: string | null;
+  reviews30: number | null;
+  bad30: number | null;
+  reviews7: number | null;
+  bad7: number | null;
+  lastBadRating: number | null;
+  lastBadText: string | null;
+  // One to five stars, from Google's own totals.
+  stars: [number, number, number, number, number] | null;
+  category: string | null;
+  street: string | null;
+  city: string | null;
+  state: string | null;
+  postalCode: string | null;
+  website: string | null;
+  phone: string | null;
+  phoneUnformatted: string | null;
+};
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+// A review of three stars or fewer is a bad one, as in the lead team's files.
+const BAD_STARS = 3;
+const whole = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+
+type Review = { stars: number | null; at: number | null; ago: string | null; text: string | null; answered: boolean };
+
+function readReviews(value: unknown): Review[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
+    .map((entry) => {
+      const at = text(entry.publishedAtDate) ? Date.parse(text(entry.publishedAtDate)!) : NaN;
+      return {
+        stars: whole(entry.stars) ?? whole(entry.rating),
+        at: Number.isNaN(at) ? null : at,
+        ago: text(entry.publishAt),
+        text: text(entry.text),
+        answered: Boolean(text(entry.responseFromOwnerText)),
+      };
+    });
+}
+
+// `reviewsCap` is how many reviews the run asked for per place (0 = none). When fewer came back
+// than were asked for, they are all of the place's reviews, and only then is the oldest one the
+// business's first review.
+export function googleFacts(item: Record<string, unknown>, options: { now: Date; reviewsCap: number }): GoogleFacts {
+  const spread = typeof item.reviewsDistribution === "object" && item.reviewsDistribution !== null ? (item.reviewsDistribution as Record<string, unknown>) : null;
+  const stars = spread ? (["oneStar", "twoStar", "threeStar", "fourStar", "fiveStar"].map((key) => whole(spread[key]) ?? 0) as GoogleFacts["stars"]) : null;
+  const facts: GoogleFacts = {
+    title: text(item.title),
+    placeId: text(item.placeId),
+    totalScore: whole(item.totalScore),
+    reviewsCount: whole(item.reviewsCount),
+    reviewsScraped: null,
+    responsesFromOwner: null,
+    responsePercentage: null,
+    firstReview: null,
+    lastReview: null,
+    reviews30: null,
+    bad30: null,
+    reviews7: null,
+    bad7: null,
+    lastBadRating: null,
+    lastBadText: null,
+    stars,
+    category: text(item.categoryName),
+    street: text(item.street),
+    city: text(item.city),
+    state: text(item.state),
+    postalCode: text(item.postalCode),
+    website: text(item.website),
+    phone: text(item.phone),
+    phoneUnformatted: text(item.phoneUnformatted)?.replace(/^\+/, "") ?? null,
+  };
+  if (options.reviewsCap <= 0) return facts;
+
+  const reviews = readReviews(item.reviews);
+  const dated = reviews.filter((review) => review.at !== null).sort((a, b) => b.at! - a.at!);
+  const within = (days: number) => dated.filter((review) => options.now.getTime() - review.at! <= days * DAY_MS);
+  const bad = (list: Review[]) => list.filter((review) => review.stars !== null && review.stars <= BAD_STARS);
+  const answered = reviews.filter((review) => review.answered).length;
+  const lastBad = bad(dated)[0] ?? bad(reviews)[0];
+  const newest = dated[0] ?? reviews[0];
+  const oldest = dated[dated.length - 1] ?? reviews[reviews.length - 1];
+  return {
+    ...facts,
+    reviewsScraped: reviews.length,
+    responsesFromOwner: answered,
+    // Out of the reviews that were read.
+    responsePercentage: reviews.length > 0 ? Math.round((answered / reviews.length) * 100) : null,
+    firstReview: reviews.length < options.reviewsCap ? (oldest?.ago ?? null) : null,
+    lastReview: newest?.ago ?? null,
+    reviews30: within(30).length,
+    bad30: bad(within(30)).length,
+    reviews7: within(7).length,
+    bad7: bad(within(7)).length,
+    lastBadRating: lastBad?.stars ?? null,
+    // Commas and line breaks are taken out, as in the lead team's files.
+    lastBadText: lastBad?.text ? lastBad.text.replace(/\s+/g, " ").replace(/,/g, ";") : null,
+  };
+}
 
 const EMPTY: Enrichment = {
   outcome: "not_found",
@@ -281,6 +413,7 @@ const EMPTY: Enrichment = {
   contact_email: null,
   contact_linkedin: null,
   contact_discarded: null,
+  google_json: null,
 };
 
 // Addresses that web pages carry but nobody reads: error trackers, site builders, image names.
@@ -289,7 +422,7 @@ const emailDomain = (email: string | null) => (email ? (email.split("@")[1] ?? n
 
 // Turns what Apify returned for a lead into what is kept. The rule from the lead team: when the
 // business that came back is not the lead's own (by name and address), nothing it returned is kept.
-export function judge(lead: RunLead, item: Record<string, unknown> | undefined): Enrichment {
+export function judge(lead: RunLead, item: Record<string, unknown> | undefined, options: { now: Date; reviewsCap: number } = { now: new Date(), reviewsCap: 0 }): Enrichment {
   if (!item) return { ...EMPTY, outcome_reason: "Google Maps returned nothing for this lead." };
   const name = text(item.title);
   const address = text(item.address);
@@ -330,6 +463,7 @@ export function judge(lead: RunLead, item: Record<string, unknown> | undefined):
     contact_email: contact.email,
     contact_linkedin: contact.linkedin,
     contact_discarded: contact.discarded,
+    google_json: googleFacts(item, options),
   };
 }
 
@@ -351,7 +485,8 @@ export async function collectEnrichRun(db: Db, config: Pick<Config, "apifyApiTok
     if (text(item.searchString) && !bySearch.has(text(item.searchString)!)) bySearch.set(text(item.searchString)!, item);
   }
   const leads = await runLeads(db, run.id);
-  const summary: EnrichSummary = { matched: 0, mismatch: 0, notFound: 0, notReached: 0, withEmail: 0, withSocial: 0, withContact: 0, contactsDiscarded: 0, closed: 0 };
+  const summary: EnrichSummary = { matched: 0, mismatch: 0, notFound: 0, notReached: 0, withEmail: 0, withSocial: 0, withContact: 0, contactsDiscarded: 0, closed: 0, withReviews: 0 };
+  const options = { now: new Date(), reviewsCap: run.reviews_per_lead };
   const rows: (Enrichment & { lead_id: number })[] = [];
   for (const lead of leads) {
     const item = (lead.place_id ? byPlace.get(lead.place_id) : undefined) ?? bySearch.get(searchFor(lead));
@@ -360,7 +495,7 @@ export async function collectEnrichRun(db: Db, config: Pick<Config, "apifyApiTok
       summary.notReached += 1;
       continue;
     }
-    const result = judge(lead, item);
+    const result = judge(lead, item, options);
     rows.push({ ...result, lead_id: lead.id });
     if (result.outcome === "matched") summary.matched += 1;
     else if (result.outcome === "mismatch") summary.mismatch += 1;
@@ -370,6 +505,7 @@ export async function collectEnrichRun(db: Db, config: Pick<Config, "apifyApiTok
     if (result.contact_name) summary.withContact += 1;
     if (result.contact_discarded) summary.contactsDiscarded += 1;
     if (result.permanently_closed) summary.closed += 1;
+    if ((result.google_json?.reviewsScraped ?? 0) > 0) summary.withReviews! += 1;
   }
 
   const failed = !state.succeeded && rows.length === 0;
@@ -382,7 +518,7 @@ export async function collectEnrichRun(db: Db, config: Pick<Config, "apifyApiTok
          SELECT x.lead_id, $1, ${COLUMNS.map((column) => `x.${column}`).join(", ")}
          FROM jsonb_to_recordset($2::jsonb) AS x(lead_id int, outcome text, outcome_reason text, returned_name text, returned_address text,
               business_email text, instagram text, facebook text, rating float8, reviews_count int, permanently_closed boolean,
-              contact_name text, contact_title text, contact_email text, contact_linkedin text, contact_discarded text)
+              contact_name text, contact_title text, contact_email text, contact_linkedin text, contact_discarded text, google_json jsonb)
          ON CONFLICT (lead_id) DO NOTHING`,
         [run.id, JSON.stringify(rows.slice(start, start + 500))],
       );

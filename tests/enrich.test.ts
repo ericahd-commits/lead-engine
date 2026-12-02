@@ -64,10 +64,14 @@ const ITEMS = [
   { title: "Totally Other Place", address: "500 Far Rd, Columbus, OH 43004", street: "500 Far Rd", city: "Columbus", postalCode: "43004", placeId: ID("Z"), searchString: "Echo Clinic, 7 Pine Rd, Dayton, OH", emails: ["x@other.com"] },
 ];
 
+// These tests cover the step-by-step way of working: hands-free off, no reviews read.
+const MANUAL = { ...DEFAULT_SETTINGS, handsFree: false, enrichReviewsPerLead: 0, enrichMaxPerLeadUsd: 0.01 };
+
 async function setup() {
   const db = await freshDb();
   const reviewer = await addUser(db, "Rita", "reviewer");
   const admin = await addUser(db, "Ann", "admin");
+  await saveSettings(db, MANUAL, admin.id);
   await importCsv(db, reviewer, CSV);
   return { db, reviewer, admin };
 }
@@ -168,10 +172,10 @@ describe("an enrichment run", () => {
 
   it("refuses a run that would go over the monthly limit, and frees the leads when a request is rejected", async () => {
     const { db, reviewer, admin } = await setup();
-    await saveSettings(db, { ...DEFAULT_SETTINGS, enrichMonthlyCapUsd: 0.04 }, admin.id);
+    await saveSettings(db, { ...MANUAL, enrichMonthlyCapUsd: 0.04 }, admin.id);
     await expect(createEnrichRun(db, { user: reviewer, importId: null, limit: null })).rejects.toThrow("this month's $0.04 limit");
 
-    await saveSettings(db, { ...DEFAULT_SETTINGS, enrichMonthlyCapUsd: 25 }, admin.id);
+    await saveSettings(db, { ...MANUAL, enrichMonthlyCapUsd: 25 }, admin.id);
     const { runId, leads } = await createEnrichRun(db, { user: reviewer, importId: null, limit: 2 });
     expect(leads).toBe(2);
     expect(await countEligible(db, null)).toBe(2);

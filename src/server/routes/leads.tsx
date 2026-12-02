@@ -201,6 +201,15 @@ const Panel: FC<{ detail: Detail; session: Session; dnc: DncState; known: KnownS
           ["Instagram", enrichment.instagram],
           ["Facebook", enrichment.facebook],
           ["Google rating", enrichment.rating === null ? null : `${enrichment.rating} from ${count(enrichment.reviews_count ?? 0)} reviews`],
+          ...(enrichment.google_json && enrichment.google_json.reviewsScraped !== null
+            ? ([
+                [
+                  "Reviews read",
+                  `${count(enrichment.google_json.reviewsScraped)} newest · ${count(enrichment.google_json.responsesFromOwner ?? 0)} answered by the owner · ${count(enrichment.google_json.reviews30 ?? 0)} in the last 30 days (${count(enrichment.google_json.bad30 ?? 0)} bad)${enrichment.google_json.lastReview ? ` · latest ${enrichment.google_json.lastReview}` : ""}`,
+                ],
+                ...(enrichment.google_json.lastBadText ? [["Last bad review", `${enrichment.google_json.lastBadRating ?? "?"} star: ${enrichment.google_json.lastBadText}`]] : []),
+              ] as [string, string][])
+            : []),
           ...(enrichment.permanently_closed ? ([["Google says", "Permanently closed"]] as [string, string][]) : []),
           ["Contact", enrichment.contact_name ? [enrichment.contact_name, enrichment.contact_title, enrichment.contact_email, enrichment.contact_linkedin].filter(Boolean).join(" · ") : null],
           ...(enrichment.contact_discarded ? ([["Contact not kept", enrichment.contact_discarded]] as [string, string][]) : []),

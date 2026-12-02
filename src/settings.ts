@@ -32,6 +32,13 @@ const settingsSchema = z.object({
   enrichMonthlyCapUsd: z.number().min(0).max(5000),
   // The most one lead can cost on Apify's price list: place + website contacts + one named person.
   enrichMaxPerLeadUsd: z.number().min(0.001).max(1),
+  // How many of each place's newest Google reviews enrichment reads, for the review columns of
+  // the export (owner responses, recent and bad reviews). 0 reads none. Each review costs money.
+  enrichReviewsPerLead: z.number().int().min(0).max(500),
+  // Hands-free (decided 2 Dec 2026): enrichment starts by itself within the monthly cap, leads
+  // that passed every check are approved without a reviewer, and the export batch is prepared.
+  // The one approval left is an admin's, on the batch.
+  handsFree: z.boolean(),
   // VICIdial list ids the team keeps as do-not-call lists. A lead whose number the live lookup
   // finds in one of them is blocked as DNC, not just held back as already in VICIdial.
   viciDncListIds: z.array(z.string().regex(/^\d{1,14}$/)).max(200),
@@ -67,7 +74,12 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultCountry: "US",
   // TODO: starting value, not yet confirmed by the team. Admins change it in Settings.
   enrichMonthlyCapUsd: 25,
-  enrichMaxPerLeadUsd: 0.01,
+  // Place $0.003 + place details $0.002 + website contacts $0.002 + one named person $0.005.
+  enrichMaxPerLeadUsd: 0.012,
+  // The lead team's own Apify task read 100 reviews per place.
+  enrichReviewsPerLead: 100,
+  // Off until an admin ticks it in Settings, so the first automatic spend is a person's choice.
+  handsFree: false,
   // The lists Ericah pointed out on 1 Dec 2026: Z-DNC, Z-DNC-MATCH, DNCC, DC DISCONNECTED, CORP,
   // DNC, DNCL, JAZZERCISE DNC, and the C007 copies of DC DISCONNECTED, CORP, DNC and DNCL (999920 to
   // 999923). Admins change the set in Settings.

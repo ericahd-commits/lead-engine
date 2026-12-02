@@ -194,8 +194,10 @@ describe("the whole path through the pages", () => {
     expect(Object.fromEntries(stored.rows.map((row) => [row.key, row.value]))).toEqual({
       dedupeKeys: ["phone"],
       defaultCountry: "US",
-      enrichMaxPerLeadUsd: 0.01,
+      enrichMaxPerLeadUsd: 0.012,
       enrichMonthlyCapUsd: 25,
+      enrichReviewsPerLead: 100,
+      handsFree: false,
       requiredFields: ["business_name", "phone_e164", "city"],
       sharedDomains: ["facebook.com", "yelp.com"],
       viciDncListIds: ["999901", "999905", "999912", "999913", "999914", "999915", "999916", "999917", "999920", "999921", "999922", "999923"],

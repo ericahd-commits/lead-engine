@@ -4,6 +4,7 @@ import type { Config } from "./config.js";
 import { many, one, type Db } from "./db/db.js";
 import { assertApproved, snapshotHash } from "./gate.js";
 import { getDncState, phonesOnDnc } from "./pipeline/dnc.js";
+import type { GoogleFacts } from "./enrich.js";
 import { splitPhone } from "./pipeline/normalize.js";
 
 export class ExportError extends Error {}
@@ -53,6 +54,7 @@ export type BatchLead = {
   contact_title?: string | null;
   contact_email?: string | null;
   contact_linkedin?: string | null;
+  google_json?: GoogleFacts | null;
 };
 
 export async function getBatch(db: Db, batchId: number): Promise<BatchRow> {
@@ -67,7 +69,7 @@ export async function getBatchLeads(db: Db, batchId: number): Promise<BatchLead[
     `SELECT l.id, l.business_name, l.phone_e164, l.website, l.website_domain, l.email, l.owner_name, l.address,
             l.city, l.region, l.postal_code, l.country, l.category, l.status, l.dnc_checked_at, s.name AS source_name,
             e.outcome AS enrich_outcome, e.business_email, e.instagram, e.facebook, e.rating, e.reviews_count,
-            e.permanently_closed, e.contact_name, e.contact_title, e.contact_email, e.contact_linkedin
+            e.permanently_closed, e.contact_name, e.contact_title, e.contact_email, e.contact_linkedin, e.google_json
      FROM export_batch_leads b
      JOIN leads l ON l.id = b.lead_id
      JOIN runs r ON r.id = l.run_id
@@ -235,7 +237,70 @@ const ENRICH_HEADERS = [
   "contact_title",
   "contact_email",
   "contact_linkedin",
+  // The columns of the lead team's enriched files, under the same names.
+  "searchString",
+  "GOOGLE_TITLE",
+  "GOOGLE_PLACE_ID",
+  "GOOGLE_TOTALSCORE",
+  "GOOGLE_REVIEWSCOUNT",
+  "RESPONSES_FROM_OWNER",
+  "RESPONSE_PERCENTAGE",
+  "FIRST_REVIEW_PUBLISHED",
+  "LAST_REVIEW_PUBLISHED",
+  "NUMBER_OF_REVIEWS_IN_LAST_30_DAYS",
+  "NUMBER_OF_BAD_REVIEWS_IN_LAST_30_DAYS",
+  "NUMBER_OF_REVIEWS_IN_LAST_7_DAYS",
+  "NUMBER_OF_BAD_REVIEWS_IN_LAST_7_DAYS",
+  "LAST_BAD_REVIEW_RATING",
+  "LAST_BAD_REVIEW_TEXT",
+  "NUMBER_OF_ONE_STAR_REVIEWS",
+  "NUMBER_OF_TWO_STAR_REVIEWS",
+  "NUMBER_OF_THREE_STAR_REVIEWS",
+  "NUMBER_OF_FOUR_STAR_REVIEWS",
+  "NUMBER_OF_FIVE_STAR_REVIEWS",
+  "GOOGLE_CATEGORYNAME",
+  "STREET",
+  "CITY",
+  "STATE",
+  "POSTAL_CODE",
+  "WEBSITE",
+  "PHONE",
+  "PHONE_UNFORMATTED",
 ];
+const num = (value: number | null | undefined) => (value === null || value === undefined ? "" : String(value));
+
+// Blank for a lead that was not enriched, or was enriched before the Google details were kept.
+function googleCells(lead: BatchLead): string[] {
+  const g = lead.google_json;
+  if (!g) return new Array<string>(28).fill("");
+  return [
+    // "Name | street, city, state zip", the way the lead team wrote its searches.
+    safeCell([lead.business_name, [lead.address, lead.city, [lead.region, lead.postal_code].filter(Boolean).join(" ")].filter(Boolean).join(", ")].filter(Boolean).join(" | ")),
+    safeCell(g.title),
+    safeCell(g.placeId),
+    num(g.totalScore),
+    num(g.reviewsCount),
+    num(g.responsesFromOwner),
+    num(g.responsePercentage),
+    safeCell(g.firstReview),
+    safeCell(g.lastReview),
+    num(g.reviews30),
+    num(g.bad30),
+    num(g.reviews7),
+    num(g.bad7),
+    num(g.lastBadRating),
+    safeCell(g.lastBadText),
+    ...(g.stars ? g.stars.map((n) => String(n)) : ["", "", "", "", ""]),
+    safeCell(g.category),
+    safeCell(g.street),
+    safeCell(g.city),
+    safeCell(g.state),
+    safeCell(g.postalCode),
+    safeCell(g.website),
+    g.phone ?? "",
+    g.phoneUnformatted ?? "",
+  ];
+}
 const ENRICH_TEXT: Record<string, string> = { matched: "enriched", mismatch: "different business returned, discarded", not_found: "nothing found" };
 
 // Scraped text that starts with = + - @ would run as a formula when the file is opened in a
@@ -314,6 +379,7 @@ export function batchCsv(leads: BatchLead[], originals: Originals = new Map()): 
             safeCell(lead.contact_title ?? null),
             safeCell(lead.contact_email ?? null),
             safeCell(lead.contact_linkedin ?? null),
+            ...googleCells(lead),
           ]
         : []),
       ...extra.map((header) => safeOriginal(original[header])),

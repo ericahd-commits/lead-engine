@@ -6,9 +6,11 @@ import {
   collectEnrichRun,
   countEligible,
   createEnrichRun,
+  EnrichError,
   eligibleByImport,
   listEnrichRuns,
   monthSpend,
+  perLeadMaxUsd,
   startEnrichRun,
   usd,
 } from "../../enrich.js";
@@ -52,7 +54,8 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
       db,
       "SELECT id, subject_id, requested_by FROM approvals WHERE subject_type = 'enrich_run' AND status = 'pending'",
     );
-    const perLead = settings.enrichMaxPerLeadUsd;
+    const perLead = perLeadMaxUsd(settings);
+    const handsFree = settings.handsFree;
     const discarded = await many<Discarded>(
       db,
       `SELECT e.lead_id, l.business_name, e.outcome, e.outcome_reason, e.returned_name, e.returned_address
@@ -67,13 +70,17 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
         active="enrich"
         step="Step 4"
         crumb="Enrich"
-        sub="Adds a business email, Instagram and Facebook, Google rating, and an owner or executive where one is found. Only leads that passed the duplicate check are looked up."
+        sub="Adds Google rating and review details, a business email, Instagram and Facebook, and an owner or executive where one is found. Only leads that passed the duplicate check are looked up."
       >
         <div class="note">
-          Each lead is looked up on Google Maps by its place ID, through Apify. This costs money: up to {usd(perLead)} a lead, and
-          usually about half of that. A run starts only after an admin approves it. If the business that comes back is not the
-          lead's own, by name and address, everything it returned is thrown away. A named person is kept only when they belong to
-          the business's own website.
+          Each lead is looked up on Google Maps by its place ID, through Apify
+          {settings.enrichReviewsPerLead > 0 ? `, and its ${settings.enrichReviewsPerLead} newest reviews are read` : ""}. This costs
+          money: up to {usd(perLead)} a lead, usually less.{" "}
+          {handsFree
+            ? "Hands-free is on: runs start by themselves once VICIdial has been checked, and never go past the monthly limit."
+            : "A run starts only after an admin approves it."}{" "}
+          If the business that comes back is not the lead's own, by name and address, everything it returned is thrown away. A
+          named person is kept only when they belong to the business's own website.
         </div>
         {failure ? <div class="note err">{failure}</div> : null}
         {vici.connected && vici.waiting > 0 ? (
@@ -139,9 +146,11 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
               </div>
             </div>
             <div class="card-f">
-              <span class="fill muted small">Asking costs nothing. The cost limit is shown to the admin who approves.</span>
+              <span class="fill muted small">
+                {handsFree ? "Hands-free is on, so the run starts right away, within the monthly limit." : "Asking costs nothing. The cost limit is shown to the admin who approves."}
+              </span>
               <button class="primary lift" type="submit">
-                Ask for approval
+                {handsFree ? "Start the run" : "Ask for approval"}
               </button>
             </div>
           </form>
@@ -179,7 +188,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                         <td>
                           <strong>#{run.id}</strong>
                           <div class="tiny muted">
-                            {when(run.created_at)} by {run.requester}
+                            {when(run.created_at)} {run.auto ? "· started automatically" : `by ${run.requester}`}
                           </div>
                         </td>
                         <td>
@@ -199,6 +208,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                                 {count(sum.withEmail)} with an email · {count(sum.withSocial)} with social links · {count(sum.withContact)} with a named
                                 contact ({count(sum.contactsDiscarded)} contact(s) from another company not kept)
                                 {sum.closed ? ` · ${count(sum.closed)} permanently closed` : ""}
+                                {sum.withReviews !== undefined ? ` · ${count(sum.withReviews)} with reviews read` : ""}
                               </div>
                             </>
                           ) : run.status === "running" ? (
@@ -253,14 +263,15 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
         {runs.some((run) => run.status === "done") ? (
           <div class="card" style="display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap">
             <div style="display:grid;gap:2px">
-              <strong>Next: step 5, Review</strong>
+              <strong>{handsFree ? "Next: step 6, Export" : "Next: step 5, Review"}</strong>
               <span class="muted small" style="text-wrap:pretty">
-                There is no file yet. The enriched details now show on each lead in Review. Approve the leads you want; the file
-                is made in step 6, Export, and has the enrichment as extra columns.
+                {handsFree
+                  ? "Enriched leads are approved and put into a batch automatically, within a minute. An admin approves the batch on the Export page and downloads the file, which has the enrichment as extra columns."
+                  : "There is no file yet. The enriched details now show on each lead in Review. Approve the leads you want; the file is made in step 6, Export, and has the enrichment as extra columns."}
               </span>
             </div>
-            <a class="btn primary" href="/leads">
-              Go to Review
+            <a class="btn primary" href={handsFree ? "/exports" : "/leads"}>
+              {handsFree ? "Go to Export" : "Go to Review"}
             </a>
           </div>
         ) : null}
@@ -303,6 +314,17 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     const form = c.get("form");
     const importId = Number(str(form, "import_id")) || null;
     const limit = Number(str(form, "limit")) || null;
+    // Hands-free: no per-run approval. The run is made within the monthly limit and started now.
+    if ((await loadSettings(db)).handsFree) {
+      const run = await createEnrichRun(db, { user: session.user, importId, limit, auto: true });
+      try {
+        await startEnrichRun(db, config, http, { user: session.user, runId: run.runId });
+      } catch (error) {
+        if (!(error instanceof ApifyError) && !(error instanceof EnrichError)) throw error;
+        return ok(c, "/enrich", `The run for ${count(run.leads)} lead(s) was made but did not start: ${error.message} Nothing was spent. Use "Start the run" to try again.`);
+      }
+      return ok(c, "/enrich", `Enrichment of ${count(run.leads)} lead(s) has started. It can cost up to ${usd(run.maxCostUsd)}.`);
+    }
     const made = await db.tx(async (tx) => {
       const run = await createEnrichRun(tx, { user: session.user, importId, limit });
       await requestApproval(tx, { user: session.user, subjectType: "enrich_run", subjectId: run.runId });

@@ -6,6 +6,7 @@ import { openDb } from "../db/db.js";
 import { migrate } from "../db/migrate.js";
 import { failInterruptedPulls } from "../pulls.js";
 import { failInterruptedViciChecks } from "../viciCheck.js";
+import { startAutopilot } from "../autopilot.js";
 import { createApp } from "./app.js";
 
 const config = loadConfig();
@@ -31,7 +32,11 @@ const server = serve({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" 
   console.log(`[web] external writes: ${config.externalWritesEnabled ? "ON" : "OFF"}; two-person approval: ${config.requireSecondApprover ? "ON" : "OFF"}; VICIdial live check: ${config.viciApi ? "connected" : "not connected"}`);
 });
 
+// Moves leads along by itself every half minute (hands-free mode), and stores finished enrichment runs.
+const autopilot = startAutopilot(db, config, (url, init) => fetch(url, init));
+
 async function shutdown(): Promise<void> {
+  clearInterval(autopilot);
   server.close();
   await db.close().catch(() => undefined);
   process.exit(0);

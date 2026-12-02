@@ -6,7 +6,8 @@ import type { FetchLike } from "./octoparse.js";
 //   GET  /v2/actor-runs/{id}                        -> { data: { status, usageTotalUsd, defaultDatasetId } }
 //   GET  /v2/datasets/{id}/items?clean=1&offset=&limit=&fields= -> [item]
 // The actor is paid per event. On this account's plan a place costs $0.003, website contacts
-// $0.002 and each named person found $0.005, so one lead costs at most $0.010.
+// $0.002, place details $0.002 and each named person found $0.005, so one lead costs at most $0.012
+// before reviews. Each review read costs $0.0005 (price list read on 2 Dec 2026).
 // TODO: looking places up by "placeIds" is in the actor's input schema but has not been run from
 // this app yet; the first real run should be a small one.
 
@@ -15,10 +16,13 @@ export class ApifyError extends Error {}
 export const ENRICH_ACTOR = "compass~crawler-google-places";
 const BASE = "https://api.apify.com/v2";
 const TIMEOUT_MS = 60_000;
-const PAGE = 500;
+// A place can come back with a hundred reviews, so pages are small.
+const PAGE = 100;
+export const REVIEW_PRICE_USD = 0.0005;
 const FIELDS = [
-  "title", "address", "street", "city", "state", "postalCode", "phoneUnformatted", "website", "domain", "placeId",
-  "totalScore", "reviewsCount", "permanentlyClosed", "searchString", "emails", "instagrams", "facebooks", "leadsEnrichment",
+  "title", "address", "street", "city", "state", "postalCode", "phone", "phoneUnformatted", "website", "domain", "placeId",
+  "totalScore", "reviewsCount", "reviewsDistribution", "categoryName", "permanentlyClosed", "searchString", "emails", "instagrams",
+  "facebooks", "leadsEnrichment", "reviews",
 ].join(",");
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -54,6 +58,7 @@ export async function startEnrichment(
   token: string,
   target: EnrichTarget,
   maxChargeUsd: number,
+  reviewsPerPlace = 0,
 ): Promise<{ runId: string; datasetId: string }> {
   const input = {
     ...(target.placeIds.length ? { placeIds: target.placeIds } : {}),
@@ -70,7 +75,10 @@ export async function startEnrichment(
     scrapePlaceDetailPage: false,
     includeWebResults: false,
     scrapeDirectories: false,
-    maxReviews: 0,
+    // The newest reviews of each place, without the reviewers' names.
+    maxReviews: reviewsPerPlace,
+    reviewsSort: "newest",
+    scrapeReviewsPersonalData: false,
     maxImages: 0,
     maxQuestions: 0,
   };

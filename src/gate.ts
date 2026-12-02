@@ -57,7 +57,8 @@ export async function assertApproved(
 
 // For adapters that write to an outside system (Close, VICIdial). None exist in this build; the
 // check is here so the first one cannot be written without it. Enrichment spends money but writes
-// nowhere; it is gated by a "spend" approval per run and a monthly cap instead.
+// nowhere; it is gated by a "spend" approval per run and a monthly cap instead. In hands-free mode
+// (Settings) the per-run approval is dropped and the monthly cap alone is the limit.
 export function assertExternalWritesEnabled(config: Pick<Config, "externalWritesEnabled">): void {
   if (!config.externalWritesEnabled) {
     throw new GateError("External writes are switched off (EXTERNAL_WRITES_ENABLED=false).");

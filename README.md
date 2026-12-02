@@ -21,6 +21,18 @@ This is Phase 0–1 of the Lead Engine briefing dated 24 Nov 2026. It writes to 
 | Export | Approved leads go into a batch. The batch needs an admin's approval before its CSV can be downloaded. The first download marks the leads `exported`. |
 | Delete | Deleting an import, a DNC list or a VICIdial / Close file is a request that an admin must approve. |
 
+## Hands-free mode
+
+Switched on in Settings (off by default). The app then moves leads along by itself every half minute
+(`src/autopilot.ts`): it looks every lead up in VICIdial, enriches the ones that are left on Apify without a
+per-run approval (never past the monthly limit), approves leads that were looked up and enriched, and puts
+them in an export batch that waits for an admin. That batch approval is the one human step. Left for a person:
+leads a reviewer asked for more information on, and businesses Google marks as permanently closed. Everything
+the app does by itself is in the audit log under `system` (`autopilot.*`).
+
+Enrichment also reads each place's newest Google reviews (100 by default, $0.0005 each; 0 in Settings reads
+none) and the export carries the lead team's review columns (`GOOGLE_TITLE` … `PHONE_UNFORMATTED`).
+
 ## The approval rule
 
 Nothing is exported or deleted without a person clicking approve.
