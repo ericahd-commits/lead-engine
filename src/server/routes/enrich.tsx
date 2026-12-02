@@ -183,7 +183,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                           </div>
                         </td>
                         <td>
-                          <Chip value={run.status} label={run.status === "approved" ? "Approved, not started" : undefined} />
+                          <Chip value={run.status} label={run.status === "approved" ? "Approved, not started" : run.status === "done" ? "Done" : undefined} />
                         </td>
                         <td>{count(run.lead_count)}</td>
                         <td>
@@ -250,6 +250,20 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
           )}
         </div>
 
+        {runs.some((run) => run.status === "done") ? (
+          <div class="card" style="display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+            <div style="display:grid;gap:2px">
+              <strong>Next: step 5, Review</strong>
+              <span class="muted small" style="text-wrap:pretty">
+                There is no file yet. The enriched details now show on each lead in Review. Approve the leads you want; the file
+                is made in step 6, Export, and has the enrichment as extra columns.
+              </span>
+            </div>
+            <a class="btn primary" href="/leads">
+              Go to Review
+            </a>
+          </div>
+        ) : null}
         {discarded.length > 0 ? (
           <div class="card flush">
             <div class="card-h">
