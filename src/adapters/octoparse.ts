@@ -120,6 +120,37 @@ export async function fetchTaskRows(
   throw new OctoparseError("Octoparse kept sending rows past the import limit. Nothing was imported.");
 }
 
+// The day a task collected its rows, read from the rows themselves, because Octoparse refuses the
+// API user its run history (POST /cloudextraction/statuses answers 403 PermissionDenied, seen on
+// 2 Dec 2026). Seen on the live account the same day, in all 43 tasks that hold rows:
+//   - the Google Maps template has no time column, but "Open_Time" lists the opening hours for
+//     seven days starting on the day of the scrape, each with its date:
+//     "Wednesday 3 6am-8pm 2026-12-2\nThursday 4 ..." (tasks run that day said Wednesday 2 Dec);
+//   - one older task has "Scraped_at": "2026-10-31 17:05:46".
+// Only the first rows are read, so a task that ran over several days shows the day it started.
+export async function taskScrapeDay(fetchImpl: FetchLike, apiKey: string, taskId: string): Promise<{ day: string | null; total: number | null }> {
+  const answer = await call(fetchImpl, apiKey, `/data/all?taskId=${encodeURIComponent(taskId)}&offset=0&size=20`);
+  const data = isRecord(answer) ? answer.data : null;
+  if (!isRecord(data) || !Array.isArray(data.data)) throw new OctoparseError("Octoparse sent task data in a shape this app does not know.");
+  const total = typeof data.total === "number" ? data.total : null;
+  const iso = (text: string): string | null => {
+    const found = /(\d{4})-(\d{1,2})-(\d{1,2})/.exec(text);
+    if (!found) return null;
+    const day = `${found[1]}-${found[2]!.padStart(2, "0")}-${found[3]!.padStart(2, "0")}`;
+    return Number.isNaN(new Date(`${day}T00:00:00Z`).getTime()) ? null : day;
+  };
+  for (const row of data.data.filter(isRecord)) {
+    for (const [name, value] of Object.entries(row)) {
+      if (typeof value !== "string" || !/^(scraped?|crawled|collected|extracted)[_ ]?(at|on|time|date)$/i.test(name)) continue;
+      const day = iso(value);
+      if (day) return { day, total };
+    }
+    const hours = typeof row.Open_Time === "string" ? iso(row.Open_Time.split(/\r?\n/)[0] ?? "") : null;
+    if (hours) return { day: hours, total };
+  }
+  return { day: null, total };
+}
+
 // What a task is set up to search for (its URL list, text list, typed text), exactly as Octoparse
 // returns it. Reading only: nothing in the task is changed.
 export async function getTaskInputs(fetchImpl: FetchLike, apiKey: string, taskId: string): Promise<unknown> {

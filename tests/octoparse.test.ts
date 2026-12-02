@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { fetchTaskRows, listTasks, rowsToCsv, type FetchLike } from "../src/adapters/octoparse.js";
+import { fetchTaskRows, listTasks, rowsToCsv, taskScrapeDay, type FetchLike } from "../src/adapters/octoparse.js";
 import { testConfig } from "../src/config.js";
 import { parseCsv } from "../src/pipeline/csv.js";
 import { failInterruptedPulls, pullsIdle, startPull } from "../src/pulls.js";
+import { scrapeDaysIdle } from "../src/scrapeDays.js";
 import { createApp } from "../src/server/app.js";
 import { addUser, freshDb } from "./helpers.js";
 
@@ -47,6 +48,15 @@ describe("the Octoparse client", () => {
   it("refuses a task that is over the row limit instead of cutting it short", async () => {
     const { fetchImpl } = fakeOctoparse(Array.from({ length: 30 }, () => ({ Title: "x" })));
     await expect(fetchTaskRows(fetchImpl, "k", "t1", 10)).rejects.toThrow("the import limit is 10");
+  });
+
+  it("reads the day a task was scraped from its first rows", async () => {
+    const day = async (rows: Record<string, unknown>[]) => taskScrapeDay(fakeOctoparse(rows).fetchImpl, "k", "t1");
+    // The Google Maps template: opening hours for seven days, starting on the day of the scrape.
+    expect(await day([{ Title: "No hours", Open_Time: "" }, { Title: "Gym", Open_Time: "Wednesday 3 6am–8pm 2026-12-2\nThursday 4 6am–8pm 2026-12-3" }])).toEqual({ day: "2026-12-02", total: 2 });
+    expect(await day([{ Name: "Bloc Fitness", Scraped_at: "2026-10-31 17:05:46" }])).toEqual({ day: "2026-10-31", total: 1 });
+    expect(await day(ROWS)).toEqual({ day: null, total: 2 });
+    expect(await day([])).toEqual({ day: null, total: 0 });
   });
 
   it("says so when the key is refused", async () => {
@@ -112,6 +122,10 @@ describe("pulling from Octoparse through the pages", () => {
     expect(page).toContain("Google Maps gyms Dayton");
     expect(page).toContain("Not pulled");
     expect(page).not.toContain("op_sk_test");
+    // The day of the scrape is looked up in the background; these rows do not carry one.
+    expect(page).toContain("Checking");
+    await scrapeDaysIdle();
+    expect(await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: rita.cookie } })).text()).toContain("Not in the rows");
     expect((await pull(app, vic)).status).toBe(403);
 
     // A task's inputs are shown as received, to admins only.
@@ -169,6 +183,9 @@ describe("pulling from Octoparse through the pages", () => {
     await pullsIdle();
     const job = (await db.query<{ status: string; rows_fetched: number; run_id: number }>("SELECT status, rows_fetched, run_id FROM pull_jobs WHERE id = $1", [jobId])).rows[0];
     expect(job).toEqual({ status: "done", rows_fetched: 1201, run_id: 1 });
+    // The first look after the pull starts the check of the scrape day; once that is done the page rests.
+    await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: who.cookie } });
+    await scrapeDaysIdle();
     const after = await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: who.cookie } })).text();
     expect(after).toContain("1,201 rows");
     expect(after).not.toContain("location.reload");

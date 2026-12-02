@@ -1,5 +1,6 @@
 import { getTaskInputs, listTasks, OctoparseError, type FetchLike, type OctoparseTask } from "../../adapters/octoparse.js";
 import { latestPulls, startPull, type PullJob } from "../../pulls.js";
+import { refreshScrapeDays, scrapeDays } from "../../scrapeDays.js";
 import { can, need, ok, str, type App, type Deps } from "../http.js";
 import { count, Csrf, day, Page, render } from "../views.js";
 
@@ -39,6 +40,10 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
     const jobs = new Map((await latestPulls(db)).map((job) => [job.task_id, job]));
     const running = [...jobs.values()].filter((job) => job.status === "running");
     const busy = running.length > 0;
+    // The day each task was scraped is read in the background (not while a pull is using
+    // Octoparse); until a task has been looked at, its cell says so and the page looks again.
+    const checking = config.octoparseApiKey && !failure && !busy ? await refreshScrapeDays(db, http, config.octoparseApiKey, tasks) : false;
+    const days = await scrapeDays(db);
 
     return render(
       c,
@@ -79,7 +84,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                 ) : null}
               </div>
             ))}
-            {busy ? <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} /> : null}
+            {busy || checking ? <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} /> : null}
             <div class="card-h">
               <h2>Tasks</h2>
               <span class="muted small">
@@ -95,6 +100,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                     <tr>
                       <th>Task</th>
                       <th>Group</th>
+                      <th title="The day Octoparse collected the rows, read from the rows themselves. A task that ran over several days shows the day it started.">Scraped</th>
                       <th>Pulled</th>
                       <th></th>
                     </tr>
@@ -104,6 +110,21 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                       <tr>
                         <td style="font-weight:600">{task.taskName}</td>
                         <td class="muted">{task.group || "—"}</td>
+                        <td class="small" style="white-space:nowrap">
+                          {days.get(task.taskId)?.scrapedOn ? (
+                            day(`${days.get(task.taskId)!.scrapedOn}T00:00:00Z`)
+                          ) : (
+                            <span class="muted">
+                              {!days.has(task.taskId)
+                                ? checking
+                                  ? "Checking…"
+                                  : "—"
+                                : days.get(task.taskId)!.rowsTotal === 0
+                                  ? "No rows yet"
+                                  : "Not in the rows"}
+                            </span>
+                          )}
+                        </td>
                         <td class="small">
                           {jobs.get(task.taskId)?.status === "running" ? (
                             <b>Pulling: {progress(jobs.get(task.taskId)!)}</b>
