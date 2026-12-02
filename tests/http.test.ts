@@ -218,6 +218,7 @@ describe("the whole path through the pages", () => {
       enrichMaxPerLeadUsd: 0.012,
       enrichMonthlyCapUsd: 25,
       enrichReviewsPerLead: 100,
+      autoApprove: true,
       handsFree: false,
       requiredFields: ["business_name", "phone_e164", "city"],
       sharedDomains: ["facebook.com", "yelp.com"],

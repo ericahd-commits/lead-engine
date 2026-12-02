@@ -329,7 +329,7 @@ export const Page: FC<{
     { href: "/imports", label: "Import", key: "imports", tag: "2", hint: "Upload and match columns", badge: nav.unmapped },
     { href: "/checks", label: "Checks", key: "checks", tag: "3", hint: "DNC, VICIdial, Close" },
     { href: "/enrich", label: "Enrich", key: "enrich", tag: "4", hint: "Reviews, emails, owner" },
-    { href: "/leads", label: "Review", key: "review", tag: "5", hint: "Approve or reject", badge: nav.inReview },
+    { href: "/leads", label: "Review", key: "review", tag: "5", hint: nav.autoReview ? "Automatic · exceptions only" : "Approve or reject", badge: nav.inReview },
     { href: "/exports", label: "Export", key: "exports", tag: "6", hint: "Batches and downloads" },
   ];
   const more: NavItem[] = [

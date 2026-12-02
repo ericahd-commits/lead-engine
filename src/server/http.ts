@@ -19,7 +19,8 @@ import { ReviewError } from "../reviews.js";
 
 export type FormData = Record<string, string | File | (string | File)[]>;
 // The counts the sidebar shows on every page.
-export type NavState = { pending: number; unmapped: number; inReview: number; externalWrites: boolean };
+// inReview is the number of leads a person has to look at; autoReview says leads are approved by rule.
+export type NavState = { pending: number; unmapped: number; inReview: number; autoReview: boolean; externalWrites: boolean };
 export type Env = { Variables: { session: Session; form: FormData; nav: NavState } };
 export type App = Hono<Env>;
 export type Ctx = Context<Env>;

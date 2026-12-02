@@ -118,9 +118,17 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
               <input type="checkbox" name="handsFree" value="1" checked={settings.handsFree} style="margin-top:3px" />
               <span>
                 <b>Hands-free.</b> After an import, the app checks VICIdial, enriches the leads that are left (never past the
-                monthly limit above), approves the leads that passed every check and prepares the export batch. The one step
-                left for a person is an admin approving the batch. Switched off, an admin approves each enrichment run and a
-                reviewer approves leads.
+                monthly limit above) and prepares the export batch. The one step left for a person is an admin approving
+                the batch. Switched off, an admin approves each enrichment run and someone makes the batch.
+              </span>
+            </label>
+            <label style="display:flex;gap:10px;align-items:flex-start">
+              <input type="hidden" name="autoApproveShown" value="1" />
+              <input type="checkbox" name="autoApprove" value="1" checked={settings.autoApprove} style="margin-top:3px" />
+              <span>
+                <b>Approve leads automatically.</b> A lead that was looked up in VICIdial and enriched is approved by itself,
+                within a minute. A business Google lists as permanently closed is rejected. Review is then only for leads
+                someone marked as needing info. Switched off, a reviewer approves every lead.
               </span>
             </label>
             <label>
@@ -216,6 +224,7 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
       enrichReviewsPerLead: str(form, "enrichReviewsPerLead") !== "" ? Number(str(form, "enrichReviewsPerLead")) : current.enrichReviewsPerLead,
       // An unticked box is not sent, so the hidden field says the box was on the form.
       handsFree: "handsFreeShown" in form ? "handsFree" in form : current.handsFree,
+      autoApprove: "autoApproveShown" in form ? "autoApprove" in form : current.autoApprove,
       viciDncListIds: "viciDncListIds" in form ? str(form, "viciDncListIds").split(/[\s,]+/) : current.viciDncListIds,
     } as unknown as Settings;
     let saved: Settings;

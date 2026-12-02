@@ -12,8 +12,8 @@ import { getViciState, startViciCheck } from "./viciCheck.js";
 
 // Hands-free mode (decided by Ericah on 2 Dec 2026): after an import the app moves the leads
 // along by itself. VICIdial is checked, the leads that are left are enriched within the monthly
-// cap, leads that passed every check are approved, and the export batch is prepared and put in
-// front of an admin. That admin's approval of the batch is the one human step: nothing leaves the
+// cap, and the export batch is prepared and put in front of an admin. Approving the leads that
+// passed every check has its own switch (autoApprove) and works with hands-free on or off. That admin's approval of the batch is the one human step: nothing leaves the
 // app without it. Switched off in Settings, every step waits for a person as before.
 
 type Actor = { id: number; email: string; role: string };
@@ -56,6 +56,9 @@ export async function pipelineTick(db: Db, config: Config, fetchImpl: FetchLike)
     }
 
     const settings = await loadSettings(db);
+    // Review. It spends nothing and sends nothing out, so it has its own switch and runs whether
+    // or not hands-free is on.
+    if (settings.autoApprove) result.approved = await reviewByRule(db);
     if (!settings.handsFree) return result;
     const who = await actor(db);
     if (!who) return result;
@@ -113,23 +116,7 @@ export async function pipelineTick(db: Db, config: Config, fetchImpl: FetchLike)
       }
     }
 
-    // 3. Review: a lead that was looked up in VICIdial and went through enrichment is approved.
-    // Left for a person: leads a reviewer asked for more information on, and businesses Google
-    // marks as permanently closed.
-    const approved = await many<{ id: number }>(
-      db,
-      `UPDATE leads l SET status = 'approved', status_reason = NULL, updated_at = now()
-       WHERE l.status = 'in_review' AND l.phone_e164 IS NOT NULL AND l.vici_checked_at IS NOT NULL
-         AND EXISTS (SELECT 1 FROM lead_enrichment e WHERE e.lead_id = l.id AND e.permanently_closed IS NOT TRUE)
-         AND NOT EXISTS (SELECT 1 FROM audit_decisions d WHERE d.lead_id = l.id AND d.decision = 'needs_info')
-       RETURNING l.id`,
-    );
-    result.approved = approved.length;
-    if (approved.length > 0) {
-      await logAudit(db, "system", "autopilot.leads_approved", null, { count: approved.length, leads: approved.map((row) => row.id) });
-    }
-
-    // 4. Export: the approved leads go into a batch that waits for an admin.
+    // 3. Export: the approved leads go into a batch that waits for an admin.
     const ready = await one<{ n: number }>(
       db,
       `SELECT count(*)::int AS n FROM leads l WHERE l.status = 'approved'
@@ -154,6 +141,39 @@ export async function pipelineTick(db: Db, config: Config, fetchImpl: FetchLike)
   } finally {
     busy = false;
   }
+}
+
+export const CLOSED_REASON = "Google lists this business as permanently closed.";
+
+/**
+ * Review without a reviewer. A lead that was looked up in VICIdial and went through enrichment is
+ * approved; one Google marks as permanently closed is rejected (a reviewer can still approve it
+ * from the Rejected tab). Left for a person: leads someone asked for more information on.
+ * Returns how many were approved.
+ */
+async function reviewByRule(db: Db): Promise<number> {
+  const READY = `l.status = 'in_review' AND l.phone_e164 IS NOT NULL AND l.vici_checked_at IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM audit_decisions d WHERE d.lead_id = l.id AND d.decision = 'needs_info')`;
+  const closed = await many<{ id: number }>(
+    db,
+    `UPDATE leads l SET status = 'rejected', status_reason = $1, updated_at = now()
+     WHERE ${READY} AND EXISTS (SELECT 1 FROM lead_enrichment e WHERE e.lead_id = l.id AND e.permanently_closed IS TRUE)
+     RETURNING l.id`,
+    [CLOSED_REASON],
+  );
+  if (closed.length > 0) {
+    await logAudit(db, "system", "autopilot.leads_rejected", null, { count: closed.length, reason: CLOSED_REASON, leads: closed.map((row) => row.id) });
+  }
+  const approved = await many<{ id: number }>(
+    db,
+    `UPDATE leads l SET status = 'approved', status_reason = NULL, updated_at = now()
+     WHERE ${READY} AND EXISTS (SELECT 1 FROM lead_enrichment e WHERE e.lead_id = l.id AND e.permanently_closed IS NOT TRUE)
+     RETURNING l.id`,
+  );
+  if (approved.length > 0) {
+    await logAudit(db, "system", "autopilot.leads_approved", null, { count: approved.length, leads: approved.map((row) => row.id) });
+  }
+  return approved.length;
 }
 
 /** Runs the pipeline every half minute for as long as the server is up. */

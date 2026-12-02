@@ -39,6 +39,11 @@ const settingsSchema = z.object({
   // that passed every check are approved without a reviewer, and the export batch is prepared.
   // The one approval left is an admin's, on the batch.
   handsFree: z.boolean(),
+  // Review without a reviewer (asked for by Ericah on 2 Dec 2026): a lead that was looked up in
+  // VICIdial and enriched is approved by itself, and a business Google marks as permanently
+  // closed is rejected. Nothing is spent and nothing leaves the app, so this is separate from
+  // hands-free. Review is then only for leads someone asked for more information on.
+  autoApprove: z.boolean(),
   // VICIdial list ids the team keeps as do-not-call lists. A lead whose number the live lookup
   // finds in one of them is blocked as DNC, not just held back as already in VICIdial.
   viciDncListIds: z.array(z.string().regex(/^\d{1,14}$/)).max(200),
@@ -80,6 +85,7 @@ export const DEFAULT_SETTINGS: Settings = {
   enrichReviewsPerLead: 100,
   // Off until an admin ticks it in Settings, so the first automatic spend is a person's choice.
   handsFree: false,
+  autoApprove: true,
   // The lists Ericah pointed out on 1 Dec 2026: Z-DNC, Z-DNC-MATCH, DNCC, DC DISCONNECTED, CORP,
   // DNC, DNCL, JAZZERCISE DNC, and the C007 copies of DC DISCONNECTED, CORP, DNC and DNCL (999920 to
   // 999923). Admins change the set in Settings.

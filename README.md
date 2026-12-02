@@ -25,10 +25,13 @@ This is Phase 0–1 of the Lead Engine briefing dated 24 Nov 2026. It writes to 
 
 Switched on in Settings (off by default). The app then moves leads along by itself every half minute
 (`src/autopilot.ts`): it looks every lead up in VICIdial, enriches the ones that are left on Apify without a
-per-run approval (never past the monthly limit), approves leads that were looked up and enriched, and puts
-them in an export batch that waits for an admin. That batch approval is the one human step. Left for a person:
-leads a reviewer asked for more information on, and businesses Google marks as permanently closed. Everything
-the app does by itself is in the audit log under `system` (`autopilot.*`).
+per-run approval (never past the monthly limit), and puts approved leads in an export batch that waits for an
+admin. That batch approval is the one human step. Everything the app does by itself is in the audit log under
+`system` (`autopilot.*`).
+
+Review has its own switch, "Approve leads automatically" (on by default, works with hands-free on or off): a
+lead that was looked up in VICIdial and enriched is approved, and a business Google marks as permanently
+closed is rejected. Left for a person: leads someone asked for more information on.
 
 Enrichment also reads each place's newest Google reviews (100 by default, $0.0005 each; 0 in Settings reads
 none) and the export carries the lead team's review columns (`GOOGLE_TITLE` … `PHONE_UNFORMATTED`).

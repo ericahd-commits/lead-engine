@@ -144,9 +144,10 @@ describe("hands-free", () => {
       ["Beta Animal Hospital", "approved"],
       ["Alpha Vet Dr Smith", "duplicate"],
       ["Delta Pets", "in_vici"],
-      // Google says it is permanently closed, so a person decides.
-      ["Gone Grooming", "in_review"],
+      // Google says it is permanently closed, so it is rejected, with the reason kept.
+      ["Gone Grooming", "rejected"],
     ]);
+    expect((await db.query("SELECT status_reason FROM leads WHERE business_name = 'Gone Grooming'")).rows).toEqual([{ status_reason: "Google lists this business as permanently closed." }]);
     expect((await db.query<{ status: string }>("SELECT status FROM export_batches")).rows).toEqual([{ status: "awaiting_approval" }]);
     await expect(downloadBatch(db, config, { user: admin, batchId: 1 })).rejects.toThrow("not been approved");
 
@@ -188,6 +189,15 @@ describe("hands-free", () => {
     await saveSettings(db, { ...ON, enrichMonthlyCapUsd: 0.1 }, admin.id);
     expect((await pipelineTick(db, config, fetchImpl)).enrichStarted).toBe(1);
     expect((await db.query<{ lead_count: number }>("SELECT lead_count FROM enrich_runs")).rows).toEqual([{ lead_count: 1 }]);
+
+    // Approval has its own switch. Both off: the results are stored and the lead waits for a reviewer.
+    await saveSettings(db, { ...ON, handsFree: false, autoApprove: false }, admin.id);
+    expect(await pipelineTick(db, config, fetchImpl)).toMatchObject({ collected: 1, approved: 0 });
+    expect((await db.query("SELECT 1 FROM leads WHERE status = 'approved'")).rows).toHaveLength(0);
+    // Hands-free off, automatic approval on: the enriched lead is approved, and no batch is made.
+    await saveSettings(db, { ...ON, handsFree: false, autoApprove: true }, admin.id);
+    expect(await pipelineTick(db, config, fetchImpl)).toMatchObject({ approved: 1, batchId: null, enrichStarted: null });
+    expect((await db.query("SELECT 1 FROM export_batches")).rows).toHaveLength(0);
     await db.close();
   });
 });

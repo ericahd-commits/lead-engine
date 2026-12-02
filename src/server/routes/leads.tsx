@@ -466,7 +466,9 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
     const detail = selectedId ? await loadDetail(db, selectedId) : null;
     const dnc = await getDncState(db);
     const known = await getKnownState(db);
-    const viciDnc = Boolean(config.viciApi) && (await loadSettings(db)).viciDncListIds.length > 0;
+    const settings = await loadSettings(db);
+    const viciDnc = Boolean(config.viciApi) && settings.viciDncListIds.length > 0;
+    const auto = settings.autoApprove;
     const reviewer = can(session, "reviewer");
     const at = leads.findIndex((lead) => lead.id === selectedId);
     const before = at > 0 ? leads[at - 1] : undefined;
@@ -483,7 +485,11 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
         title="Review"
         active="review"
         step="Step 5"
-        sub="Leads that passed the automatic checks. Approve, reject, or ask for more info."
+        sub={
+          auto
+            ? "Leads are approved automatically once they are checked and enriched. Only the exceptions need you."
+            : "Leads that passed the automatic checks. Approve, reject, or ask for more info."
+        }
         aside={
           reviewer ? (
             <span class="muted tiny">
@@ -496,6 +502,21 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
         {dnc.listCount === 0 && !viciDnc ? (
           <div class="note warn">
             <b>No DNC list is loaded</b>, so none of these leads has been checked against one. <a href="/checks">Load a list</a>
+          </div>
+        ) : null}
+        {auto && !filtered && (tab === "in_review" || tab === "needs_info") ? (
+          <div class="note">
+            <b>Review is automatic.</b> A lead is approved by itself, within a minute, once it has been looked up in VICIdial and
+            enriched. A business Google lists as permanently closed is rejected.{" "}
+            {(counts.in_review ?? 0) > 0 ? (
+              <span>
+                The {count(counts.in_review)} lead(s) under Waiting have not been enriched yet: <a href="/enrich">go to step 4, Enrich</a>.{" "}
+              </span>
+            ) : null}
+            {(counts.needs_info ?? 0) > 0
+              ? `${count(counts.needs_info)} lead(s) marked as needing info wait for a person.`
+              : "Nothing needs a person right now."}{" "}
+            You can still approve or reject any lead by hand.
           </div>
         ) : null}
         {tab === "approved" && (counts.approved ?? 0) > 0 ? (
@@ -533,7 +554,7 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
           <div class="tabs">
             {TABS.map(([key, label]) => (
               <a href={href({ tab: key, page: 1 })} class={key === tab ? "on" : ""}>
-                {label}
+                {auto && key === "in_review" ? "Waiting" : label}
                 <span>{count(counts[key] ?? 0)}</span>
               </a>
             ))}

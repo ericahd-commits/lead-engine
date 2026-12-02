@@ -131,18 +131,21 @@ export function createApp(deps: Deps): Hono<Env> {
     if (!reading && str(c.get("form"), "_csrf") !== session.csrfToken) {
       throw new HTTPException(403, { message: "This form has expired. Go back, reload the page and try again." });
     }
+    // With automatic approval on, only leads marked "needs info" wait for a person.
+    const autoReview = reading ? (await loadSettings(db)).autoApprove : false;
     const nav = reading
       ? await one<{ pending: number; unmapped: number; in_review: number }>(
           db,
           `SELECT (SELECT count(*)::int FROM approvals WHERE status = 'pending') AS pending,
                   (SELECT count(*)::int FROM runs WHERE status = 'needs_mapping') AS unmapped,
-                  (SELECT count(*)::int FROM leads WHERE status = 'in_review') AS in_review`,
+                  (SELECT count(*)::int FROM leads l WHERE l.status = 'in_review'${autoReview ? ` AND ${NEEDS_INFO}` : ""}) AS in_review`,
         )
       : null;
     c.set("nav", {
       pending: nav?.pending ?? 0,
       unmapped: nav?.unmapped ?? 0,
       inReview: nav?.in_review ?? 0,
+      autoReview,
       externalWrites: config.externalWritesEnabled,
     });
     await next();
@@ -189,7 +192,8 @@ export function createApp(deps: Deps): Hono<Env> {
     const empty = total === 0 && (files?.count ?? 0) === 0;
 
     const needs: { tone: string; title: string; body: string; action: string; href: string }[] = [];
-    const viciDnc = Boolean(config.viciApi) && (await loadSettings(db)).viciDncListIds.length > 0;
+    const settings = await loadSettings(db);
+    const viciDnc = Boolean(config.viciApi) && settings.viciDncListIds.length > 0;
     if (dnc.listCount === 0 && !viciDnc) {
       needs.push({
         tone: "warn",
@@ -217,7 +221,27 @@ export function createApp(deps: Deps): Hono<Env> {
         href: `/imports/${run.id}`,
       });
     }
-    if (by("in_review") > 0) {
+    if (settings.autoApprove) {
+      const waiting = by("in_review") - needsInfo;
+      if (needsInfo > 0) {
+        needs.push({
+          tone: "primary",
+          title: `${count(needsInfo)} lead(s) need info`,
+          body: "Someone asked for more information on them, so they are not approved automatically.",
+          action: "Open them",
+          href: "/leads?tab=needs_info",
+        });
+      }
+      if (waiting > 0) {
+        needs.push({
+          tone: "",
+          title: `${count(waiting)} lead(s) waiting to be enriched`,
+          body: "They are approved by themselves once they have been looked up in VICIdial and enriched. Nobody has to review them.",
+          action: "Open Enrich",
+          href: "/enrich",
+        });
+      }
+    } else if (by("in_review") > 0) {
       needs.push({
         tone: "primary",
         title: `${count(by("in_review"))} lead(s) waiting for review`,
@@ -239,7 +263,7 @@ export function createApp(deps: Deps): Hono<Env> {
     const stages: { step: string; n: number; label: string; sub: string; href: string }[] = [
       { step: "Imported", n: total, label: "All leads", sub: `From ${count(files?.count ?? 0)} file(s)`, href: "/leads?tab=all" },
       { step: "Held back", n: held, label: "Not sent to review", sub: "Duplicates, already in VICIdial or Close, DNC, invalid", href: "/leads?tab=held" },
-      { step: "Step 5", n: by("in_review"), label: "In review", sub: `${count(needsInfo)} need info · ${count(by("rejected"))} rejected so far`, href: "/leads" },
+      { step: "Step 5", n: by("in_review"), label: settings.autoApprove ? "Waiting for checks and enrichment" : "In review", sub: `${count(needsInfo)} need info · ${count(by("rejected"))} rejected so far`, href: "/leads" },
       { step: "Step 6", n: by("approved"), label: "Approved", sub: "Not exported yet", href: "/exports" },
       { step: "Done", n: by("exported"), label: "Exported", sub: "Downloaded as CSV", href: "/leads?status=exported" },
     ];
