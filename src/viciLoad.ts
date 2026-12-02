@@ -13,6 +13,8 @@ import { loadSettings } from "./settings.js";
 //   - the server allows outside writes (EXTERNAL_WRITES_ENABLED=true),
 //   - an admin approved exactly this batch (the same approval a download needs), and
 //   - an admin starts it and names the list.
+// A batch whose file was already downloaded can still be loaded, once (asked for by Ericah on
+// 2 Dec 2026: download to look at the file, then let the app insert it).
 // Every lead is added with VICIdial's own duplicate check on (the whole system), so a number that
 // got into VICIdial after the app looked it up is not added twice. What happened to each lead is
 // kept on the batch.
@@ -179,11 +181,11 @@ export async function viciLoadsIdle(): Promise<void> {
   while (inFlight.size > 0) await Promise.all([...inFlight]);
 }
 
-/** A load that was cut off by a restart goes back to "approved" so an admin can continue it. */
+/** A load that was cut off by a restart goes back to where it was so an admin can continue it. */
 export async function releaseInterruptedViciLoads(db: Db): Promise<void> {
   await db.query(
     `UPDATE export_batches
-     SET status = 'approved',
+     SET status = coalesce(result_json->>'backTo', 'approved'),
          result_json = coalesce(result_json, '{}'::jsonb) || jsonb_build_object('lastError', 'The app restarted while this batch was being loaded. Start the load again; leads already added are skipped.')
      WHERE status = 'running'`,
   );
@@ -214,28 +216,39 @@ export async function startViciLoad(
   const plan = await planViciLoad(db, fetchImpl, api, input.listId);
   const batchId = input.batchId;
 
-  const approvalId = await db.tx(async (tx) => {
+  const { approvalId, backTo, skip } = await db.tx(async (tx) => {
     const batch = await getBatch(tx, batchId);
+    const before = (batch.result_json ?? {}) as { listId?: string; loadedAt?: string };
     if (batch.status === "running") throw new ViciLoadError("This batch is being loaded right now.");
-    if (batch.status === "done") throw new ViciLoadError("This batch has already left the app, so it is not loaded again.");
-    if (batch.status !== "approved") throw new ViciLoadError("This batch has not been approved yet.");
-    const approval = await assertApproved(tx, config, { actionType: "import", subjectType: "export_batch", subjectId: batchId, snapshotHash: await batchSnapshot(tx, batchId) });
-    const check = await checkBatch(tx, batchId);
-    if (check.ineligible.length > 0) {
+    if (before.loadedAt) throw new ViciLoadError(`This batch has already been loaded into VICIdial list ${before.listId ?? ""}, so it is not loaded again.`);
+    // "done" here means its file was downloaded. It can still be loaded.
+    const downloaded = batch.status === "done";
+    if (!downloaded && batch.status !== "approved") throw new ViciLoadError("This batch has not been approved yet.");
+    const approval = await assertApproved(tx, config, {
+      actionType: "import",
+      subjectType: "export_batch",
+      subjectId: batchId,
+      snapshotHash: await batchSnapshot(tx, batchId),
+      allowUsed: downloaded,
+    });
+    const check = await checkBatch(tx, batchId, { recheck: true });
+    if (check.ineligible.length > 0 && !downloaded) {
       throw new ViciLoadError(`${check.ineligible.length} lead(s) in this batch can no longer be exported. Remove them and ask for approval again.`);
     }
+    // A downloaded batch can no longer be changed, so a lead that stopped being eligible since
+    // (now on a DNC list, or held back) is left out of the load and says why.
+    const skip = new Map(check.ineligible.map((item) => [item.leadId, item.reason]));
     // A batch that was partly loaded into one list is finished in that list.
-    const before = (batch.result_json ?? {}) as { listId?: string };
     const sent = await many(tx, "SELECT 1 FROM export_batch_leads WHERE batch_id = $1 AND vici_result IS NOT NULL LIMIT 1", [batchId]);
     if (sent.length > 0 && before.listId && before.listId !== plan.listId) {
       throw new ViciLoadError(`Part of this batch is already in list ${before.listId}. Finish it there.`);
     }
-    await tx.query("UPDATE export_batches SET status = 'running', result_json = $2::jsonb WHERE id = $1", [
+    await tx.query("UPDATE export_batches SET status = 'running', result_json = coalesce(result_json, '{}'::jsonb) - 'lastError' || $2::jsonb WHERE id = $1", [
       batchId,
-      JSON.stringify({ target: "vicidial", listId: plan.listId, listName: plan.listName, campaignId: plan.campaignId, startedAt: new Date().toISOString(), startedBy: input.user.email }),
+      JSON.stringify({ target: "vicidial", listId: plan.listId, listName: plan.listName, campaignId: plan.campaignId, startedAt: new Date().toISOString(), startedBy: input.user.email, backTo: batch.status }),
     ]);
     await logAudit(tx, input.user, "export.vici_load_started", `export_batch:${batchId}`, { listId: plan.listId, listName: plan.listName, approvalId: approval.id, leads: check.leadCount });
-    return approval.id;
+    return { approvalId: approval.id, backTo: batch.status, skip };
   });
 
   const leads = await getBatchLeads(db, batchId);
@@ -247,9 +260,11 @@ export async function startViciLoad(
       for (const [at, lead] of leads.entries()) {
         if (done.has(lead.id)) continue;
         const fields = viciFields(lead, rows[at]!, plan);
-        const outcome: Outcome = fields
-          ? await viciAddLead(fetchImpl, api, fields)
-          : { result: "refused", leadId: null, note: "Not a US or Canadian ten-digit number." };
+        const outcome: Outcome = skip.has(lead.id)
+          ? { result: "refused", leadId: null, note: `Not sent. ${skip.get(lead.id)}` }
+          : fields
+            ? await viciAddLead(fetchImpl, api, fields)
+            : { result: "refused", leadId: null, note: "Not a US or Canadian ten-digit number." };
         await db.query("UPDATE export_batch_leads SET vici_result = $3, vici_lead_id = $4, vici_note = $5 WHERE batch_id = $1 AND lead_id = $2", [
           batchId,
           lead.id,
@@ -267,13 +282,13 @@ export async function startViciLoad(
                     WHEN 'added' THEN NULL
                     WHEN 'duplicate' THEN 'Already in VICIdial when the batch was loaded' || coalesce(' (VICIdial lead ' || b.vici_lead_id || ')', '')
                     ELSE 'VICIdial did not take this lead: ' || coalesce(b.vici_note, 'no reason given') END
-           FROM export_batch_leads b WHERE b.batch_id = $1 AND b.lead_id = l.id`,
+           FROM export_batch_leads b WHERE b.batch_id = $1 AND b.lead_id = l.id AND l.status IN ('approved', 'exported')`,
           [batchId],
         );
         await tx.query("UPDATE approvals SET status = 'used' WHERE id = $1", [approvalId]);
         await tx.query(
-          `UPDATE export_batches SET status = 'done', result_json = result_json - 'lastError' || $2::jsonb WHERE id = $1`,
-          [batchId, JSON.stringify({ leads: counts.total, ...counts, exportedAt: new Date().toISOString(), exportedBy: input.user.email })],
+          `UPDATE export_batches SET status = 'done', result_json = result_json - 'lastError' - 'backTo' || $2::jsonb WHERE id = $1`,
+          [batchId, JSON.stringify({ leads: counts.total, ...counts, loadedAt: new Date().toISOString(), loadedBy: input.user.email })],
         );
         await logAudit(tx, input.user, "export.vici_loaded", `export_batch:${batchId}`, { listId: plan.listId, listName: plan.listName, approvalId, ...counts });
       });
@@ -282,9 +297,10 @@ export async function startViciLoad(
       const message = error instanceof ViciError ? error.message : "Something went wrong on our side, and it has been logged.";
       const counts = await loadCounts(db, batchId).catch(() => null);
       await db
-        .query("UPDATE export_batches SET status = 'approved', result_json = result_json || $2::jsonb WHERE id = $1 AND status = 'running'", [
+        .query("UPDATE export_batches SET status = $3, result_json = result_json || $2::jsonb WHERE id = $1 AND status = 'running'", [
           batchId,
           JSON.stringify({ lastError: `${message} ${counts ? counts.added + counts.duplicate + counts.refused : 0} of ${leads.length} lead(s) were sent before it stopped. Start the load again to send the rest.` }),
+          backTo,
         ])
         .catch((failure) => console.error(`[vici] batch ${batchId}: could not record the failure`, failure));
       await logAudit(db, input.user, "export.vici_load_stopped", `export_batch:${batchId}`, { listId: plan.listId, error: message, ...(counts ?? {}) }).catch(() => undefined);

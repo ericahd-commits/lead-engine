@@ -128,7 +128,7 @@ describe("loading a batch into VICIdial", () => {
     ]);
     const done = (await one<{ status: string; result_json: Record<string, unknown> }>(db, "SELECT status, result_json FROM export_batches WHERE id = $1", [batchId]))!;
     expect(done.status).toBe("done");
-    expect(done.result_json).toMatchObject({ target: "vicidial", listId: "400003", listName: "Gyms Ohio", added: 1, duplicate: 1, refused: 1, exportedBy: admin.email });
+    expect(done.result_json).toMatchObject({ target: "vicidial", listId: "400003", listName: "Gyms Ohio", added: 1, duplicate: 1, refused: 1, loadedBy: admin.email });
     expect((await db.query("SELECT vici_result, vici_lead_id FROM export_batch_leads WHERE batch_id = $1 ORDER BY lead_id", [batchId])).rows).toEqual([
       { vici_result: "added", vici_lead_id: "193715" },
       { vici_result: "duplicate", vici_lead_id: "8765444" },
@@ -139,9 +139,35 @@ describe("loading a batch into VICIdial", () => {
     expect(audit).toEqual(expect.arrayContaining(["export.vici_load_started", "export.vici_loaded"]));
 
     // It is not loaded a second time, and the file is still there as a record.
-    await expect(startViciLoad(db, ON, fetchImpl, { user: admin, batchId, listId: "400003" })).rejects.toThrow("already left the app");
+    await expect(startViciLoad(db, ON, fetchImpl, { user: admin, batchId, listId: "400003" })).rejects.toThrow("already been loaded into VICIdial list 400003");
     expect((await downloadBatch(db, ON, { user: admin, batchId })).csv).toContain("Alpha Gym");
     expect(added).toHaveLength(3);
+    await db.close();
+  });
+
+  it("can still be loaded after its file was downloaded, once, leaving out a lead that has been held back since", async () => {
+    const db = await freshDb();
+    const reviewer = await addUser(db, "Rita", "reviewer");
+    const admin = await addUser(db, "Ann", "admin");
+    const { batchId, runId } = await batch(db, reviewer);
+    const { approvalId } = await requestApproval(db, { user: reviewer, subjectType: "export_batch", subjectId: batchId });
+    await decideApproval(db, ON, { user: admin, approvalId, approve: true });
+    expect((await downloadBatch(db, ON, { user: admin, batchId })).csv).toContain("Alpha Gym");
+    expect((await leadStatuses(db, runId)).map((lead) => lead.status)).toEqual(["exported", "exported", "exported"]);
+    // Gamma was found on a do-not-call list after the download.
+    await db.query("UPDATE leads SET status = 'blocked_dnc', status_reason = 'On a DNC list' WHERE business_name = 'Gamma Salon'");
+
+    const { fetchImpl, added } = fakeVici();
+    expect((await startViciLoad(db, ON, fetchImpl, { user: admin, batchId, listId: "400003" })).leads).toBe(3);
+    await viciLoadsIdle();
+    expect(added.map((lead) => lead.phone_number)).toEqual(["9375550101", "9375550102"]);
+    expect((await leadStatuses(db, runId)).map((lead) => lead.status)).toEqual(["exported", "in_vici", "blocked_dnc"]);
+    const done = (await one<{ status: string; result_json: Record<string, unknown> }>(db, "SELECT status, result_json FROM export_batches WHERE id = $1", [batchId]))!;
+    expect(done.status).toBe("done");
+    // The record of the download is kept next to the record of the load.
+    expect(done.result_json).toMatchObject({ exportedBy: admin.email, loadedBy: admin.email, listId: "400003", added: 1, duplicate: 1, refused: 1 });
+    await expect(startViciLoad(db, ON, fetchImpl, { user: admin, batchId, listId: "400003" })).rejects.toThrow("already been loaded");
+    expect((await downloadBatch(db, ON, { user: admin, batchId })).csv).toContain("Alpha Gym");
     await db.close();
   });
 

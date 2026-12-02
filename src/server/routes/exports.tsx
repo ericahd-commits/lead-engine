@@ -196,13 +196,16 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     // Loading into VICIdial. The list is read from VICIdial (nothing is changed) once an admin names it.
     const result = (batch.result_json ?? {}) as Record<string, unknown>;
     const toVici = result.target === "vicidial";
+    // Loaded = the load into VICIdial finished. A batch can be loaded once, before or after its file is downloaded.
+    const loaded = Boolean(result.loadedAt);
+    const loadable = (batch.status === "approved" || (batch.status === "done" && !loaded)) && Boolean(config.viciApi) && can(session, "admin");
     const load = toVici || batch.status === "running" ? await loadCounts(db, batchId) : null;
     const sentSoFar = load ? load.added + load.duplicate + load.refused : 0;
     const lastList = (await one<{ list: string | null }>(db, "SELECT result_json->>'listId' AS list FROM export_batches WHERE result_json->>'target' = 'vicidial' ORDER BY id DESC LIMIT 1"))?.list ?? "";
     const askedList = (c.req.query("list") ?? "").trim();
     let plan: LoadPlan | null = null;
     let planError = "";
-    if (askedList && batch.status === "approved" && config.viciApi && can(session, "admin")) {
+    if (askedList && loadable && config.viciApi) {
       try {
         plan = await planViciLoad(db, http, config.viciApi, askedList);
       } catch (error) {
@@ -210,7 +213,7 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
         planError = error.message;
       }
     }
-    const targets = batch.status === "approved" && config.viciApi && can(session, "admin") ? await loadTargets(db, http, config.viciApi) : null;
+    const targets = loadable && config.viciApi ? await loadTargets(db, http, config.viciApi) : null;
     const chosenList = askedList || String(result.listId ?? "") || lastList;
     const campaigns = [...new Set((targets ?? []).map((list) => list.campaignId))];
     const chosenCampaign = (targets ?? []).find((list) => list.listId === chosenList)?.campaignId ?? "";
@@ -229,7 +232,7 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
             </dd>
             <dt>Output</dt>
             <dd>
-              {toVici
+              {loaded
                 ? `VICIdial list ${String(result.listId ?? "")} "${String(result.listName ?? "")}". The same leads can also be downloaded as a CSV file.`
                 : "A VICIdial list, loaded by an admin after approval, or a CSV file download with the lead team's columns (searchString, GOOGLE_TITLE … PHONE_UNFORMATTED), then the email and owner that were found."}
             </dd>
@@ -309,12 +312,12 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
             <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} />
           </div>
         ) : null}
-        {batch.status === "done" && toVici && load ? (
+        {loaded && load ? (
           <div class="note">
             <b>
               Loaded into VICIdial list {String(result.listId ?? "")} "{String(result.listName ?? "")}"
             </b>{" "}
-            on {when(String(result.exportedAt ?? ""))} by {String(result.exportedBy ?? "")}. {count(load.added)} lead(s) added
+            on {when(String(result.loadedAt ?? ""))} by {String(result.loadedBy ?? "")}. {count(load.added)} lead(s) added
             {load.duplicate > 0 ? `, ${count(load.duplicate)} were already in VICIdial and were not added again (now marked "In VICIdial")` : ""}
             {load.refused > 0 ? `, ${count(load.refused)} were not taken by VICIdial (now marked rejected, with the reason)` : ""}.
             {refused.length > 0 ? (
@@ -328,18 +331,21 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
             ) : null}
           </div>
         ) : null}
-        {batch.status === "approved" && typeof result.lastError === "string" ? (
+        {loadable && typeof result.lastError === "string" ? (
           <div class="note err">
             <b>The load into VICIdial stopped.</b> {result.lastError}
           </div>
         ) : null}
-        {batch.status === "approved" && config.viciApi && can(session, "admin") ? (
+        {loadable ? (
           <div class="card" style="display:grid;gap:12px">
             <div style="display:grid;gap:2px">
               <h2 style="margin:0">Load into VICIdial</h2>
               <span class="muted small" style="text-wrap:pretty">
                 Adds these {count(leads.length - sentSoFar)} lead(s) to a VICIdial list. VICIdial checks every number against the whole
                 system first, so a number it already has is not added twice.
+                {batch.status === "done"
+                  ? " This batch's file was already downloaded. If someone also loaded that file into VICIdial by hand, those numbers show as already in VICIdial and are not added again."
+                  : ""}
               </span>
             </div>
             {targets ? (
@@ -468,7 +474,7 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                 </button>
                 <span class="muted small">
                   {" "}
-                  {batch.status === "done" && toVici
+                  {loaded && typeof result.exportedAt !== "string"
                     ? "A copy of what was sent to VICIdial."
                     : batch.status === "done"
                       ? `First downloaded ${when(String(batch.result_json?.exportedAt ?? ""))} by ${String(batch.result_json?.exportedBy ?? "")}.`

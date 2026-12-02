@@ -140,19 +140,21 @@ export type BatchCheck = {
 
 // Looks at the batch as it is this minute: a lead must still be approved and its number must not
 // be on any DNC list loaded now, whatever was true when it was reviewed.
-export async function checkBatch(db: Db, batchId: number): Promise<BatchCheck> {
+// A finished batch is not looked at again unless recheck is asked for (loading a downloaded
+// batch into VICIdial); its leads are then "exported", which is as good as approved.
+export async function checkBatch(db: Db, batchId: number, options: { recheck?: boolean } = {}): Promise<BatchCheck> {
   const batch = await getBatch(db, batchId);
   const leads = await getBatchLeads(db, batchId);
   const dnc = await getDncState(db);
   const ineligible: BatchCheck["ineligible"] = [];
 
-  if (batch.status !== "done") {
+  if (batch.status !== "done" || options.recheck) {
     const onDnc = await phonesOnDnc(db, leads.map((lead) => lead.phone_e164 ?? ""));
     for (const lead of leads) {
       const list = lead.phone_e164 ? onDnc.get(lead.phone_e164) : undefined;
       if (list) {
         ineligible.push({ leadId: lead.id, name: lead.business_name, reason: `Phone is on the DNC list "${list}"` });
-      } else if (lead.status !== "approved") {
+      } else if (lead.status !== "approved" && !(batch.status === "done" && lead.status === "exported")) {
         ineligible.push({ leadId: lead.id, name: lead.business_name, reason: `Lead is now "${lead.status}", not approved` });
       }
     }
