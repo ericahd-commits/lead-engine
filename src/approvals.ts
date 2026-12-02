@@ -218,7 +218,7 @@ export async function decideApproval(
         approval.subject_id,
         input.user.id,
       ]);
-      return { outcome: "approved" as const, message: "Batch approved. The file can now be downloaded." };
+      return { outcome: "approved" as const, message: "Batch approved. The file can now be downloaded.", subjectType: approval.subject_type, subjectId: approval.subject_id };
     }
     if (approval.subject_type === "enrich_run") {
       // The paid run is started by the caller, outside this transaction, through startEnrichRun.

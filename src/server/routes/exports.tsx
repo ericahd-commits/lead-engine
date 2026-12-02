@@ -2,7 +2,11 @@ import { ApprovalError, requestApproval } from "../../approvals.js";
 import { many, one } from "../../db/db.js";
 import { checkBatch, createBatch, ExportError, downloadBatch, getBatch, getBatchLeads, removeLeadsFromBatch } from "../../exports.js";
 import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
+import { loadSettings } from "../../settings.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
+
+// Ticks or clears every box in the batch's lead table.
+const SELECT_ALL_SCRIPT = "document.getElementById('all').addEventListener('change',function(e){[].forEach.call(document.querySelectorAll('input[name=lead]'),function(b){b.checked=e.target.checked;});});";
 
 export function registerExportRoutes(app: App, { db, config }: Deps): void {
   app.get("/exports", async (c) => {
@@ -148,6 +152,32 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
     const bad = new Map(check.ineligible.map((item) => [item.leadId, item.reason]));
     const shown = leads.slice(0, 500);
     const neverChecked = leads.filter((lead) => lead.phone_e164 && !lead.dnc_checked_at).length;
+    // The team's do-not-call numbers live in VICIdial lists; each lead is looked up there live.
+    const viciDnc = Boolean(config.viciApi) && (await loadSettings(db)).viciDncListIds.length > 0;
+    const viciLooked =
+      (
+        await one<{ count: number }>(
+          db,
+          "SELECT count(*)::int AS count FROM export_batch_leads b JOIN leads l ON l.id = b.lead_id WHERE b.batch_id = $1 AND l.vici_checked_at IS NOT NULL",
+          [batchId],
+        )
+      )?.count ?? 0;
+    const viciCovered = viciDnc && viciLooked === leads.length;
+    // A batch takes approved leads whether or not they were enriched, so the page says how many were.
+    const enriched =
+      (
+        await one<{ count: number }>(
+          db,
+          "SELECT count(*)::int AS count FROM export_batch_leads b JOIN lead_enrichment e ON e.lead_id = b.lead_id WHERE b.batch_id = $1 AND e.outcome = 'matched'",
+          [batchId],
+        )
+      )?.count ?? 0;
+    const approval =
+      batch.status === "awaiting_approval"
+        ? await one<{ id: number; requested_by: number }>(db, "SELECT id, requested_by FROM approvals WHERE subject_type = 'export_batch' AND subject_id = $1 AND status = 'pending'", [batchId])
+        : null;
+    // With two-person approval on, the person who asked cannot approve.
+    const mayApprove = Boolean(approval) && can(session, "admin") && !(config.requireSecondApprover && approval!.requested_by === session.user.id);
 
     return render(
       c,
@@ -173,9 +203,17 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
                   ? `Requested by ${people?.requester ?? "someone"}, waiting for an admin`
                   : `Approved by ${people?.approver ?? "an admin"} on ${when(batch.approved_at)}`}
             </dd>
+            <dt>Enrichment</dt>
+            <dd>
+              {enriched === leads.length && leads.length > 0
+                ? `All ${count(leads.length)} lead(s) are enriched`
+                : `${count(enriched)} of ${count(leads.length)} lead(s) are enriched. The rest go out with the scraped fields only.`}
+            </dd>
             <dt>DNC scrub</dt>
             <dd>
-              {check.dncNeverLoaded
+              {check.dncNeverLoaded && viciDnc
+                ? `${count(viciLooked)} of ${count(leads.length)} lead(s) were looked up live against the VICIdial do-not-call lists. No DNC file is loaded.`
+                : check.dncNeverLoaded
                 ? "NOT DONE. No DNC list is loaded."
                 : batch.status === "done"
                   ? `Checked against ${count(Number(batch.result_json?.dncListsAtExport ?? 0))} list(s) when the file was first downloaded`
@@ -184,7 +222,13 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
           </dl>
         </div>
 
-        {check.dncNeverLoaded && batch.status !== "done" ? (
+        {check.dncNeverLoaded && viciDnc && !viciCovered && batch.status !== "done" ? (
+          <div class="note warn">
+            <b>{count(leads.length - viciLooked)} lead(s) in this batch have not been looked up in VICIdial yet</b>, so they have not
+            been checked against the do-not-call lists. Run the check on the <a href="/checks">Checks page</a> first.
+          </div>
+        ) : null}
+        {check.dncNeverLoaded && !viciDnc && batch.status !== "done" ? (
           <div class="note warn">
             <b>This batch has not been scrubbed against any do-not-call list</b>
             {neverChecked > 0 ? ` (${count(neverChecked)} lead(s) with a phone number)` : ""}. <a href="/checks">Upload a DNC list</a>{" "}
@@ -225,9 +269,22 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
                 </div>
               </form>
             ) : batch.status === "awaiting_approval" ? (
-              <p style="margin:0">
-                Waiting for an admin to decide. <a href="/approvals">Open approvals</a>
-              </p>
+              mayApprove ? (
+                <form method="post" action={`/approvals/${approval!.id}/decide`} style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+                  <Csrf session={session} />
+                  <input type="hidden" name="decision" value="approve" />
+                  <button class="primary" type="submit" disabled={check.ineligible.length > 0}>
+                    Approve this batch
+                  </button>
+                  <span class="muted small">
+                    Approving lets the file with these {count(leads.length)} lead(s) be downloaded. To reject, <a href="/approvals">open Approvals</a>.
+                  </span>
+                </form>
+              ) : (
+                <p style="margin:0">
+                  Waiting for an admin to decide. <a href="/approvals">Open approvals</a>
+                </p>
+              )
             ) : (
               <form method="post" action={`/exports/${batch.id}/download`}>
                 <Csrf session={session} />
@@ -248,12 +305,21 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
         <form method="post" action={`/exports/${batch.id}/remove`} class="card">
           <Csrf session={session} />
           <h2>Leads in this batch</h2>
+          {editable && leads.length > 0 ? (
+            <p class="muted small" style="margin-top:0">
+              Every lead listed here is already in the file. The checkboxes are only for taking leads out of the batch.
+            </p>
+          ) : null}
           {leads.length > shown.length ? <p class="muted small">Showing the first {count(shown.length)}. The file holds all {count(leads.length)}.</p> : null}
           <div class="scroll">
             <table>
               <thead>
                 <tr>
-                  {editable ? <th></th> : null}
+                  {editable ? (
+                    <th>
+                      <input type="checkbox" id="all" aria-label="Select every lead, to remove from the batch" title="Select all" />
+                    </th>
+                  ) : null}
                   <th>Lead</th>
                   <th>Business</th>
                   <th>Phone</th>
@@ -283,6 +349,7 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
               </tbody>
             </table>
           </div>
+          {editable && leads.length > 0 ? <script dangerouslySetInnerHTML={{ __html: SELECT_ALL_SCRIPT }} /> : null}
           {editable && leads.length > 0 ? (
             <p style="margin-bottom:0">
               <button class="danger" type="submit">

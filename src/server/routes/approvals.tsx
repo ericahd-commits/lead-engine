@@ -191,6 +191,8 @@ export function registerApprovalRoutes(app: App, { db, config, fetchImpl }: Deps
       }
       return ok(c, "/enrich", "Approved. The enrichment run has started; results appear on this page when it finishes.");
     }
+    // An approved batch lands on its own page, where the download button now is.
+    if (result.outcome === "approved" && result.subjectType === "export_batch" && result.subjectId) return ok(c, `/exports/${result.subjectId}`, result.message);
     return ok(c, "/approvals", result.message);
   });
 }
