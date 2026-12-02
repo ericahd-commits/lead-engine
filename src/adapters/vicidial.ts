@@ -63,6 +63,24 @@ export async function viciListCustomFields(fetchImpl: FetchLike, api: ViciApi, l
   return (cells[6] ?? "").split(/\s+/).filter(Boolean);
 }
 
+export type ViciList = { listId: string; name: string; campaignId: string; active: boolean; fields: string[] };
+
+// Every list with its campaign, in one call (list_id=---ALL---). Seen on the live dialer on
+// 2 Dec 2026: 194 lists in under a second, same columns as for one list. The campaigns' names
+// cannot be read (campaigns_list is refused for the API user), so a campaign is known by its ID.
+export async function viciAllLists(fetchImpl: FetchLike, api: ViciApi): Promise<ViciList[]> {
+  const text = await call(fetchImpl, api, { function: "list_custom_fields", list_id: "---ALL---", header: "NO" });
+  if (/^ERROR/i.test(text)) throw refusal(text);
+  const lists: ViciList[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const cells = line.split("|");
+    if (!/^\d+$/.test(cells[0] ?? "")) continue;
+    lists.push({ listId: cells[0]!, name: (cells[1] ?? "").trim(), campaignId: (cells[2] ?? "").trim(), active: cells[3] === "Y", fields: (cells[6] ?? "").split(/\s+/).filter(Boolean) });
+  }
+  if (lists.length === 0) throw new ViciError("VICIdial sent an answer this app does not know.");
+  return lists;
+}
+
 export type ViciAdded = { result: "added" | "duplicate" | "refused"; leadId: string | null; note: string | null };
 
 // Adds one lead. From VICIdial's NON-AGENT_API document (read 2 Dec 2026; the user needs

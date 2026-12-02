@@ -4,11 +4,19 @@ import { checkBatch, createBatch, ExportError, downloadBatch, getBatch, getBatch
 import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { loadSettings } from "../../settings.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
-import { loadCounts, planViciLoad, startViciLoad, ViciLoadError, type LoadPlan } from "../../viciLoad.js";
+import { loadCounts, loadTargets, planViciLoad, startViciLoad, ViciLoadError, type LoadPlan } from "../../viciLoad.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
 // Ticks or clears every box in the batch's lead table.
 const SELECT_ALL_SCRIPT = "document.getElementById('all').addEventListener('change',function(e){[].forEach.call(document.querySelectorAll('input[name=lead]'),function(b){b.checked=e.target.checked;});});";
+
+// The list picker shows only the lists of the chosen campaign, and choosing a list shows what
+// would be sent to it. Without scripts every list is in the picker and the button does the same.
+const PICK_SCRIPT =
+  "(function(){var c=document.getElementById('vc'),l=document.getElementById('vl');if(!c||!l)return;var all=[].slice.call(l.options);" +
+  "function f(){var keep=l.value;l.innerHTML='';all.forEach(function(o){if(!o.value||o.getAttribute('data-c')===c.value)l.appendChild(o)});" +
+  "l.value=all.some(function(o){return o.value===keep&&o.getAttribute('data-c')===c.value})?keep:''}" +
+  "c.addEventListener('change',f);f();l.addEventListener('change',function(){if(l.value)l.form.submit()})})();";
 
 // A batch that is being loaded is checked again every 5 seconds while the page is open.
 const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 5000);";
@@ -202,6 +210,10 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
         planError = error.message;
       }
     }
+    const targets = batch.status === "approved" && config.viciApi && can(session, "admin") ? await loadTargets(db, http, config.viciApi) : null;
+    const chosenList = askedList || String(result.listId ?? "") || lastList;
+    const campaigns = [...new Set((targets ?? []).map((list) => list.campaignId))];
+    const chosenCampaign = (targets ?? []).find((list) => list.listId === chosenList)?.campaignId ?? "";
     const refused = load && load.refused > 0
       ? await many<{ business_name: string | null; vici_note: string | null }>(db, "SELECT l.business_name, b.vici_note FROM export_batch_leads b JOIN leads l ON l.id = b.lead_id WHERE b.batch_id = $1 AND b.vici_result = 'refused' ORDER BY l.id LIMIT 20", [batchId])
       : [];
@@ -330,15 +342,49 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                 system first, so a number it already has is not added twice.
               </span>
             </div>
-            <form method="get" action={`/exports/${batch.id}`} class="row">
-              <label>
-                VICIdial list ID
-                <input type="text" name="list" value={askedList || String(result.listId ?? "") || lastList} inputmode="numeric" pattern="[0-9]{3,12}" required placeholder="e.g. 400003" />
-              </label>
-              <div class="fit">
-                <button type="submit">Check this list</button>
-              </div>
-            </form>
+            {targets ? (
+              <form method="get" action={`/exports/${batch.id}`} class="row">
+                <label>
+                  Campaign
+                  <select id="vc">
+                    <option value="">Choose a campaign</option>
+                    {campaigns.map((id) => (
+                      <option value={id} selected={id === chosenCampaign}>
+                        {id} ({count(targets.filter((list) => list.campaignId === id).length)} lists)
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  List
+                  <select id="vl" name="list" required>
+                    <option value="">Choose a list</option>
+                    {targets.map((list) => (
+                      <option value={list.listId} data-c={list.campaignId} selected={list.listId === chosenList && Boolean(askedList)}>
+                        {list.name} · {list.listId}
+                        {list.active ? "" : " (inactive)"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div class="fit">
+                  <button type="submit">Check this list</button>
+                </div>
+                <script dangerouslySetInnerHTML={{ __html: PICK_SCRIPT }} />
+              </form>
+            ) : null}
+            <details open={!targets}>
+              <summary class="muted small">{targets ? "List not shown? Type its ID" : "VICIdial did not give its lists just now. Type the list ID."}</summary>
+              <form method="get" action={`/exports/${batch.id}`} class="row" style="margin-top:10px">
+                <label>
+                  VICIdial list ID
+                  <input type="text" name="list" value={chosenList} inputmode="numeric" pattern="[0-9]{3,12}" required placeholder="e.g. 400003" />
+                </label>
+                <div class="fit">
+                  <button type="submit">Check this list</button>
+                </div>
+              </form>
+            </details>
             {planError ? <div class="note err">{planError}</div> : null}
             {plan ? (
               <div style="display:grid;gap:10px">

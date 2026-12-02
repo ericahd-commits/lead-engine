@@ -5,7 +5,7 @@ import { testConfig } from "../src/config.js";
 import { one, type Db } from "../src/db/db.js";
 import { createBatch, downloadBatch } from "../src/exports.js";
 import { decideLeads } from "../src/reviews.js";
-import { planViciLoad, releaseInterruptedViciLoads, startViciLoad, viciLoadsIdle } from "../src/viciLoad.js";
+import { loadTargets, planViciLoad, releaseInterruptedViciLoads, startViciLoad, viciLoadsIdle } from "../src/viciLoad.js";
 import type { User } from "../src/auth.js";
 import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
 
@@ -50,6 +50,26 @@ async function batch(db: Db, reviewer: User): Promise<{ batchId: number; runId: 
 }
 
 describe("loading a batch into VICIdial", () => {
+  it("offers every list by campaign, except the do-not-call lists", async () => {
+    const db = await freshDb();
+    const all: FetchLike = async (url) => {
+      expect(new URL(String(url)).searchParams.get("list_id")).toBe("---ALL---");
+      return new Response(
+        "999901|Z-DNC|C005|N|||business\n400003|Vets NJ|C005|Y|2026-12-01 10:34:05||business website\n1048|Gyms Ohio|C007|N|||\n400001|Dentists TX|C005|Y|||business",
+        { status: 200 },
+      );
+    };
+    expect(await loadTargets(db, all, { ...api, url: "https://other.example.test/non_agent_api.php" })).toEqual([
+      { listId: "400001", name: "Dentists TX", campaignId: "C005", active: true, fields: ["business"] },
+      { listId: "400003", name: "Vets NJ", campaignId: "C005", active: true, fields: ["business", "website"] },
+      { listId: "1048", name: "Gyms Ohio", campaignId: "C007", active: false, fields: [] },
+    ]);
+    // VICIdial refusing means the page asks for a list ID instead.
+    const refused: FetchLike = async () => new Response("ERROR: list_custom_fields USER DOES NOT HAVE PERMISSION TO MODIFY LISTS - leadengine", { status: 200 });
+    expect(await loadTargets(db, refused, { ...api, url: "https://refused.example.test/non_agent_api.php" })).toBeNull();
+    await db.close();
+  });
+
   it("needs the server switch and an admin's approval, then adds each lead and records what happened to it", async () => {
     const db = await freshDb();
     const reviewer = await addUser(db, "Rita", "reviewer");

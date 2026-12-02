@@ -1,5 +1,5 @@
 import type { FetchLike } from "./adapters/octoparse.js";
-import { ViciError, viciAddLead, viciListCustomFields, viciListInfo, viciNumber, type ViciApi } from "./adapters/vicidial.js";
+import { ViciError, viciAddLead, viciAllLists, viciListCustomFields, viciListInfo, viciNumber, type ViciApi, type ViciList } from "./adapters/vicidial.js";
 import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
 import { many, type Db } from "./db/db.js";
@@ -84,6 +84,29 @@ export type LoadPlan = {
   // Custom fields of the list this app has nothing for.
   empty: string[];
 };
+
+// The lists are read from VICIdial at most once every five minutes.
+let listCache: { at: number; url: string; lists: ViciList[] } | null = null;
+
+/**
+ * The lists a batch can be loaded into, for the campaign and list pickers: every VICIdial list
+ * except the ones kept as do-not-call lists. Null when VICIdial cannot give them, so the page
+ * falls back to typing a list ID.
+ */
+export async function loadTargets(db: Db, fetchImpl: FetchLike, api: ViciApi): Promise<ViciList[] | null> {
+  try {
+    if (!listCache || listCache.url !== api.url || Date.now() - listCache.at > 5 * 60_000) {
+      listCache = { at: Date.now(), url: api.url, lists: await viciAllLists(fetchImpl, api) };
+    }
+  } catch (error) {
+    if (!(error instanceof ViciError)) throw error;
+    return null;
+  }
+  const dnc = new Set((await loadSettings(db)).viciDncListIds);
+  return listCache.lists
+    .filter((list) => !dnc.has(list.listId) && list.campaignId)
+    .sort((a, b) => a.campaignId.localeCompare(b.campaignId) || a.name.localeCompare(b.name));
+}
 
 /** Reads the list from VICIdial and works out which of its fields the app can fill. Read-only. */
 export async function planViciLoad(db: Db, fetchImpl: FetchLike, api: ViciApi, listIdRaw: string): Promise<LoadPlan> {
