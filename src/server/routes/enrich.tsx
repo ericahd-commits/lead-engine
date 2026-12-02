@@ -1,5 +1,5 @@
 import type { FetchLike } from "../../adapters/octoparse.js";
-import { ApifyError } from "../../adapters/apify.js";
+import { ApifyError, getEnrichmentRun, type EnrichRunState } from "../../adapters/apify.js";
 import { requestApproval } from "../../approvals.js";
 import {
   cancelEnrichRun,
@@ -20,8 +20,8 @@ import { can, idParam, need, ok, str, type App, type Deps } from "../http.js";
 import { getViciState } from "../../viciCheck.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
-// A running run is checked again every 20 seconds while the page is open.
-const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 20000);";
+// A running run is checked again every 10 seconds while the page is open.
+const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 10000);";
 
 type Discarded = { lead_id: number; business_name: string | null; outcome: string; outcome_reason: string | null; returned_name: string | null; returned_address: string | null };
 
@@ -43,6 +43,16 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
       }
     }
     const runs = await listEnrichRuns(db);
+    // How far each running run is, asked from Apify now. Asking costs nothing.
+    const progress = new Map<number, EnrichRunState>();
+    for (const run of runs) {
+      if (run.status !== "running" || !run.external_run_id || !config.apifyApiToken) continue;
+      try {
+        progress.set(run.id, await getEnrichmentRun(http, config.apifyApiToken, run.external_run_id));
+      } catch (error) {
+        if (!(error instanceof ApifyError)) throw error;
+      }
+    }
     const settings = await loadSettings(db);
     const spent = await monthSpend(db);
     const eligible = await countEligible(db, null);
@@ -159,7 +169,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
         <div class="card flush">
           <div class="card-h">
             <h2>Runs</h2>
-            {running ? <span class="muted small">A run is in progress. This page checks again every 20 seconds.</span> : null}
+            {running ? <span class="muted small">A run is in progress. This page updates every 10 seconds.</span> : null}
           </div>
           {running ? <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} /> : null}
           {runs.length === 0 ? (
@@ -180,6 +190,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                 <tbody>
                   {runs.map((run) => {
                     const sum = run.summary_json;
+                    const live = progress.get(run.id);
                     const approval = run.status === "awaiting_approval" ? pendingApprovals.find((item) => item.subject_id === run.id) : undefined;
                     // With two-person approval on, the person who asked cannot approve.
                     const mayApprove = Boolean(approval) && can(session, "admin") && !(config.requireSecondApprover && approval!.requested_by === session.user.id);
@@ -196,7 +207,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                         </td>
                         <td>{count(run.lead_count)}</td>
                         <td>
-                          {run.actual_cost_usd !== null ? usd(run.actual_cost_usd) : <span class="muted">—</span>}
+                          {run.actual_cost_usd !== null ? usd(run.actual_cost_usd) : live && live.costUsd !== null ? `${usd(live.costUsd)} so far` : <span class="muted">—</span>}
                           <div class="tiny muted">limit {usd(run.max_cost_usd)}</div>
                         </td>
                         <td class="small">
@@ -211,6 +222,26 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                                 {sum.withReviews !== undefined ? ` · ${count(sum.withReviews)} with reviews read` : ""}
                               </div>
                             </>
+                          ) : run.status === "running" && live && live.places !== null ? (
+                            <div style="display:grid;gap:6px;min-width:240px">
+                              <span>
+                                <b>
+                                  {count(Math.min(live.places, run.lead_count))} of {count(run.lead_count)}
+                                </b>{" "}
+                                businesses looked up
+                                {run.reviews_per_lead > 0 && live.reviews !== null ? ` · ${count(live.reviews)} reviews read` : ""}
+                              </span>
+                              <div
+                                role="progressbar"
+                                aria-valuemin={0}
+                                aria-valuemax={run.lead_count}
+                                aria-valuenow={Math.min(live.places, run.lead_count)}
+                                style="height:8px;border-radius:999px;background:rgba(127,127,127,.2);overflow:hidden"
+                              >
+                                <div style={`height:100%;border-radius:999px;background:var(--primary);width:${Math.round((Math.min(live.places, run.lead_count) / Math.max(1, run.lead_count)) * 100)}%`} />
+                              </div>
+                              <span class="tiny muted">Started {run.started_at ? when(run.started_at) : ""}. Results are saved when the run ends.</span>
+                            </div>
                           ) : run.status === "running" ? (
                             "Apify is working on it"
                           ) : run.status === "awaiting_approval" ? (

@@ -90,18 +90,30 @@ export async function startEnrichment(
   return { runId: data.id, datasetId: data.defaultDatasetId };
 }
 
-export type EnrichRunState = { status: string; finished: boolean; succeeded: boolean; costUsd: number | null };
+export type EnrichRunState = {
+  status: string;
+  finished: boolean;
+  succeeded: boolean;
+  costUsd: number | null;
+  // How far the run is, from what Apify has charged for so far (seen live on 2 Dec 2026:
+  // chargedEventCounts { "place-scraped": 19, "review-scraped": 1573, ... }).
+  places: number | null;
+  reviews: number | null;
+};
 
 export async function getEnrichmentRun(fetchImpl: FetchLike, token: string, runId: string): Promise<EnrichRunState> {
   const answer = await call(fetchImpl, token, `/actor-runs/${encodeURIComponent(runId)}`);
   const data = isRecord(answer) && isRecord(answer.data) ? answer.data : null;
   if (!data || typeof data.status !== "string") throw new ApifyError("Apify sent a run status this app does not know.");
   const status = data.status;
+  const charged = isRecord(data.chargedEventCounts) ? data.chargedEventCounts : null;
   return {
     status,
     finished: ["SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"].includes(status),
     succeeded: status === "SUCCEEDED",
     costUsd: typeof data.usageTotalUsd === "number" ? data.usageTotalUsd : null,
+    places: charged && typeof charged["place-scraped"] === "number" ? charged["place-scraped"] : null,
+    reviews: charged && typeof charged["review-scraped"] === "number" ? charged["review-scraped"] : null,
   };
 }
 
