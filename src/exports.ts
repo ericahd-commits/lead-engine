@@ -281,8 +281,8 @@ const oneLine = (value: string | null | undefined) => (value ? value.replace(/<b
 // For each column: what enrichment found on Google; failing that, the same-named column of the
 // imported file (a file the lead team enriched earlier keeps its values); failing that, the
 // lead's own cleaned field. The review columns have no third source and stay blank.
-export function batchCsv(leads: BatchLead[], originals: Originals = new Map()): string {
-  const rows = leads.map((lead) => {
+export function batchRows(leads: BatchLead[], originals: Originals = new Map()): string[][] {
+  return leads.map((lead) => {
     const g = lead.google_json ?? null;
     const phone = splitPhone(lead.phone_e164);
     const national = phone?.national ?? "";
@@ -327,7 +327,12 @@ export function batchCsv(leads: BatchLead[], originals: Originals = new Map()): 
       safeCell(lead.contact_email ?? null),
     ];
   });
-  return stringify([[...SAMPLE_HEADERS, ...EXTRA_HEADERS], ...rows]);
+}
+
+export const EXPORT_HEADERS = [...SAMPLE_HEADERS, ...EXTRA_HEADERS];
+
+export function batchCsv(leads: BatchLead[], originals: Originals = new Map()): string {
+  return stringify([EXPORT_HEADERS, ...batchRows(leads, originals)]);
 }
 
 // Produces the export file. This is the gated action: it runs only with a human approval that

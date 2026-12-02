@@ -133,7 +133,7 @@ found there, in any list, holds the lead back as "already in VICIdial", with the
 - A lead is "clear" only once it was actually looked up (`leads.vici_checked_at`). If VICIdial refuses or cannot
   be reached, the check stops and says why; no lead is marked clear because of an error.
 - It is a snapshot at lookup time. An admin can send every lead through the lookup again from the Checks page.
-- Read-only. Nothing is added to or changed in VICIdial; loading leads into a VICIdial list is not built.
+- The check itself is read-only. Loading leads into a list is a separate, gated step (below).
 - Do-not-call lists: the team keeps its DNC numbers as ordinary VICIdial lists (Z-DNC, DNCL, JAZZERCISE DNC and
   others). Settings holds the list IDs that count as do-not-call lists. For every number found, the app reads
   which lists it is in (`lead_field_info`, `list_info`); a number in one of those lists is blocked as DNC with the
@@ -141,6 +141,22 @@ found there, in any list, holds the lead back as "already in VICIdial", with the
 - Export batches still describe the DNC scrub by the uploaded DNC files only. A list that is not in VICIdial
   (federal or state) has to be uploaded as a file.
 - The API user needs "Modify Leads" set to 1 in VICIdial for `lead_search` to be allowed.
+
+## Loading a batch into VICIdial (step 6)
+
+`src/viciLoad.ts`, the only place the app writes to an outside system. On an approved batch an admin names a
+VICIdial list; the app reads the list and its custom fields and shows where each value will go. The load itself
+runs only with `EXTERNAL_WRITES_ENABLED=true`, the batch's admin approval still matching, and an admin's click.
+
+- Each lead is sent with `add_lead`, `duplicate_check=DUPSYS` and `custom_fields=Y`. A number VICIdial already
+  has is not added; that lead is marked `in_vici`. A lead VICIdial will not take is marked rejected with the reason.
+- Standard fields: phone, street, city, state, ZIP, email, owner name, `vendor_lead_code` = `LE<lead id>`. The
+  business name and Google details go to the list's custom fields by label (`business`, `website`,
+  `googlestars`, `googlereviewscount`, `Last30Days`, `1StarReviews`, `GmapLink`, or a field named like an export
+  column). A list without those fields gets the standard fields only.
+- The result per lead is kept on `export_batch_leads`. A load that stops half way leaves the batch approved;
+  starting it again sends only the leads not yet sent. A list kept as a do-not-call list is refused.
+- The API user needs `modify_leads` = 1 and user level 8. Not yet run against the live dialer (2 Dec 2026).
 
 ## Enrichment (step 4)
 

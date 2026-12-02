@@ -1,9 +1,10 @@
 import type { FetchLike } from "./octoparse.js";
 
-// VICIdial's Non-Agent API, read-only. Three functions are used:
+// VICIdial's Non-Agent API. Reading uses four functions, and one function writes (add_lead, below):
 //   lead_search      is this phone number in VICIdial, and under which lead ids
 //   lead_field_info  which list one of those leads is in
 //   list_info        the name of a list
+//   list_custom_fields  the custom fields a list has
 // Checked against the live dialer on 1 Dec 2026 (VICIdial 2.14, API user needs "Modify Leads" to search):
 //   GET non_agent_api.php?source=&user=&pass=&function=lead_search&phone_number=4088667387&header=YES&records=10
 //     found     -> "search_key|records_found|lead_ids\n4088667387|1|1291199"
@@ -13,7 +14,8 @@ import type { FetchLike } from "./octoparse.js";
 //   function=list_info&list_id=999901 -> "999901|Z-DNC|C005|N||2026-11-19 15:31:45|2099-12-31|0|"
 // A lookup takes 0.3 to 0.9 seconds. The user and password travel in the address, as VICIdial
 // requires, so the address is never logged or shown.
-// Nothing here adds or changes a lead. Loading leads into VICIdial is not built.
+// viciAddLead is the only call that changes anything in VICIdial. It is used by src/viciLoad.ts
+// alone, behind an admin's approval and EXTERNAL_WRITES_ENABLED.
 
 export class ViciError extends Error {}
 
@@ -47,6 +49,53 @@ function refusal(text: string): ViciError {
 }
 
 const REFUSED = /PERMISSION|NOT ALLOWED|\bauth\b|LOGIN/i;
+
+// Seen on the live dialer on 2 Dec 2026 (header=YES):
+//   list_id|list_name|campaign_id|active|list_changedate|list_lastcalldate|custom_fields_list_space_delimited
+//   400003|MULTILOC-COMPANIES|C005|N||2026-12-01 10:34:05|business website siccode ... GmapLink
+// A list with no custom fields, or a dialer with custom fields off, gives an empty list.
+export async function viciListCustomFields(fetchImpl: FetchLike, api: ViciApi, listId: string): Promise<string[]> {
+  const text = await call(fetchImpl, api, { function: "list_custom_fields", list_id: listId, header: "NO" });
+  if (/^ERROR/i.test(text) && REFUSED.test(text)) throw refusal(text);
+  if (/^ERROR/i.test(text)) return [];
+  const cells = text.split(/\r?\n/)[0]!.split("|");
+  if (cells[0] !== listId) throw new ViciError("VICIdial sent an answer this app does not know.");
+  return (cells[6] ?? "").split(/\s+/).filter(Boolean);
+}
+
+export type ViciAdded = { result: "added" | "duplicate" | "refused"; leadId: string | null; note: string | null };
+
+// Adds one lead. From VICIdial's NON-AGENT_API document (read 2 Dec 2026; the user needs
+// modify_leads and user level 8):
+//   SUCCESS: add_lead LEAD HAS BEEN ADDED - 7275551111|6666|999|193715|-4      (phone|user|list|lead id|gmt)
+//   NOTICE: add_lead CUSTOM FIELDS VALUES ADDED - 7275551111|1234|101
+//   NOTICE: add_lead CUSTOM FIELDS NOT ADDED, NO CUSTOM FIELDS DEFINED FOR THIS LIST - ...
+//   ERROR: add_lead DUPLICATE PHONE NUMBER IN SYSTEM - 7275551111|101|8765444|101   (phone|list|lead id|...)
+//   ERROR: add_lead INVALID PHONE NUMBER LENGTH - 72755|6666
+//   ERROR: add_lead USER DOES NOT HAVE PERMISSION TO ADD LEADS TO THE SYSTEM - 6666|0
+//   ERROR: add_lead NOT AN ALLOWED LIST ID - 7275551212|98762
+// duplicate_check=DUPSYS makes VICIdial refuse a number it already has in any list. A custom field
+// is sent under its own label. A problem with the user or the list stops the whole load (thrown);
+// a problem with one lead is returned so the next lead can go on.
+export async function viciAddLead(fetchImpl: FetchLike, api: ViciApi, fields: Record<string, string>): Promise<ViciAdded> {
+  const text = await call(fetchImpl, api, { ...fields, function: "add_lead", duplicate_check: "DUPSYS", custom_fields: "Y", list_exists_check: "Y" });
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const added = lines.find((line) => /^SUCCESS: add_lead LEAD HAS BEEN ADDED/i.test(line));
+  if (added) {
+    const leadId = (added.split(" - ")[1] ?? "").split("|")[3]?.trim() || null;
+    const missed = lines.find((line) => /CUSTOM FIELDS NOT ADDED/i.test(line));
+    return { result: "added", leadId, note: missed ? "Added, but VICIdial did not store the custom fields." : null };
+  }
+  const error = lines.find((line) => /^ERROR/i.test(line));
+  if (!error) throw new ViciError("VICIdial sent an answer this app does not know.");
+  const reason = error.split(" - ")[0]!.replace(/^ERROR:\s*(add_lead)?\s*/i, "").slice(0, 160);
+  if (/DUPLICATE/i.test(error)) {
+    const cells = (error.split(" - ")[1] ?? "").split("|");
+    return { result: "duplicate", leadId: cells[2]?.trim() || null, note: cells[1] ? `Already in VICIdial list ${cells[1].trim()}` : "Already in VICIdial" };
+  }
+  if (REFUSED.test(error) || /LIST ID|NO FUNCTION/i.test(error)) throw new ViciError(`VICIdial refused to add leads: ${reason}.`);
+  return { result: "refused", leadId: null, note: reason };
+}
 
 export async function viciLeadSearch(fetchImpl: FetchLike, api: ViciApi, phone: string): Promise<{ found: boolean; leadIds: string[] }> {
   const text = await call(fetchImpl, api, { function: "lead_search", phone_number: phone, header: "YES", records: "10" });

@@ -6,6 +6,7 @@ import { openDb } from "../db/db.js";
 import { migrate } from "../db/migrate.js";
 import { failInterruptedPulls } from "../pulls.js";
 import { failInterruptedViciChecks } from "../viciCheck.js";
+import { releaseInterruptedViciLoads } from "../viciLoad.js";
 import { startAutopilot } from "../autopilot.js";
 import { createApp } from "./app.js";
 
@@ -19,6 +20,7 @@ const stopped = await failInterruptedPulls(db);
 if (stopped > 0) console.warn(`[pull] ${stopped} Octoparse pull(s) were running when the app last stopped and are marked as stopped.`);
 
 await failInterruptedViciChecks(db);
+await releaseInterruptedViciLoads(db);
 
 const admin = await bootstrapAdmin(db, config);
 if (admin === "created") console.log(`[auth] created the first admin account for ${config.adminEmail}`);

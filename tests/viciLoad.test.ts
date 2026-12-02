@@ -1,0 +1,157 @@
+import { describe, expect, it } from "vitest";
+import type { FetchLike } from "../src/adapters/octoparse.js";
+import { decideApproval, requestApproval } from "../src/approvals.js";
+import { testConfig } from "../src/config.js";
+import { one, type Db } from "../src/db/db.js";
+import { createBatch, downloadBatch } from "../src/exports.js";
+import { decideLeads } from "../src/reviews.js";
+import { planViciLoad, releaseInterruptedViciLoads, startViciLoad, viciLoadsIdle } from "../src/viciLoad.js";
+import type { User } from "../src/auth.js";
+import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
+
+const api = { url: "https://dialer.example.test/vicidial/non_agent_api.php", user: "leadengine", pass: "s3cret-pass" };
+const OFF = testConfig({ viciApi: api });
+const ON = testConfig({ viciApi: api, externalWritesEnabled: true });
+const CSV =
+  "Name,Phone,Address,City,State,Zip,Website\n" +
+  "Alpha Gym & Spa,937-555-0101,12 Main St,Dayton,OH,45402,https://alphagym.com\n" +
+  "Beta Spa,937-555-0102,5 Oak Ave,Dayton,OH,45402,\n" +
+  "Gamma Salon,937-555-0103,9 Elm Rd,Dayton,OH,45402,\n";
+
+// A stand-in for the dialer. Beta's number is already there; Gamma's is one VICIdial will not take.
+function fakeVici(options: { failAt?: number } = {}): { fetchImpl: FetchLike; added: Record<string, string>[] } {
+  const added: Record<string, string>[] = [];
+  let adds = 0;
+  const fetchImpl: FetchLike = async (url) => {
+    const query = new URL(String(url)).searchParams;
+    const fn = query.get("function");
+    if (fn === "list_info") {
+      return new Response(query.get("list_id") === "400003" ? "400003|Gyms Ohio|C005|N||2026-12-01 10:34:05|2099-12-31|0|" : `ERROR: list_info LIST DOES NOT EXIST: |leadengine|${query.get("list_id")}`, { status: 200 });
+    }
+    if (fn === "list_custom_fields") return new Response("400003|Gyms Ohio|C005|N|||business website googlestars fbadlink GmapLink", { status: 200 });
+    expect(fn).toBe("add_lead");
+    adds += 1;
+    if (options.failAt === adds) return new Response("down", { status: 502 });
+    const phone = query.get("phone_number")!;
+    added.push(Object.fromEntries(query));
+    if (phone === "9375550102") return new Response(`ERROR: add_lead DUPLICATE PHONE NUMBER IN SYSTEM - ${phone}|999901|8765444|999901`, { status: 200 });
+    if (phone === "9375550103") return new Response(`ERROR: add_lead INVALID PHONE NUMBER PREFIX - ${phone}|leadengine`, { status: 200 });
+    return new Response(`SUCCESS: add_lead LEAD HAS BEEN ADDED - ${phone}|leadengine|400003|193715|-5\nNOTICE: add_lead CUSTOM FIELDS VALUES ADDED - ${phone}|193715|400003`, { status: 200 });
+  };
+  return { fetchImpl, added };
+}
+
+async function batch(db: Db, reviewer: User): Promise<{ batchId: number; runId: number }> {
+  const { runId } = await importCsv(db, reviewer, CSV);
+  const leadIds = (await db.query<{ id: number }>("SELECT id FROM leads WHERE run_id = $1 ORDER BY id", [runId])).rows.map((row) => row.id);
+  await decideLeads(db, { user: reviewer, leadIds, decision: "approve", reason: null });
+  const { batchId } = await createBatch(db, { user: reviewer, name: "Week 49", targetRef: null, runId: null });
+  return { batchId, runId };
+}
+
+describe("loading a batch into VICIdial", () => {
+  it("needs the server switch and an admin's approval, then adds each lead and records what happened to it", async () => {
+    const db = await freshDb();
+    const reviewer = await addUser(db, "Rita", "reviewer");
+    const admin = await addUser(db, "Ann", "admin");
+    const { batchId, runId } = await batch(db, reviewer);
+    const { fetchImpl, added } = fakeVici();
+
+    // Reading the list changes nothing and shows where the fields go.
+    const plan = await planViciLoad(db, fetchImpl, api, "400003");
+    expect(plan).toMatchObject({ listId: "400003", listName: "Gyms Ohio", campaignId: "C005", empty: ["fbadlink"] });
+    expect(plan.filled).toEqual([
+      ["business", "GOOGLE_TITLE"],
+      ["website", "WEBSITE"],
+      ["googlestars", "GOOGLE_TOTALSCORE"],
+      ["GmapLink", "GMAP_LINK"],
+    ]);
+    await expect(planViciLoad(db, fetchImpl, api, "123")).rejects.toThrow("VICIdial has no list 123");
+    // 999901 is one of the lists kept as do-not-call lists.
+    await expect(planViciLoad(db, fetchImpl, api, "999901")).rejects.toThrow("do-not-call list");
+
+    await expect(startViciLoad(db, OFF, fetchImpl, { user: admin, batchId, listId: "400003" })).rejects.toThrow("External writes are switched off");
+    await expect(startViciLoad(db, ON, fetchImpl, { user: admin, batchId, listId: "400003" })).rejects.toThrow("not been approved");
+    const { approvalId } = await requestApproval(db, { user: reviewer, subjectType: "export_batch", subjectId: batchId });
+    await expect(startViciLoad(db, ON, fetchImpl, { user: admin, batchId, listId: "400003" })).rejects.toThrow("not been approved");
+    expect(added).toHaveLength(0);
+
+    await decideApproval(db, ON, { user: admin, approvalId, approve: true });
+    expect((await startViciLoad(db, ON, fetchImpl, { user: admin, batchId, listId: "400003" })).leads).toBe(3);
+    await viciLoadsIdle();
+
+    expect(added).toHaveLength(3);
+    expect(added[0]).toMatchObject({
+      function: "add_lead",
+      duplicate_check: "DUPSYS",
+      custom_fields: "Y",
+      list_id: "400003",
+      phone_number: "9375550101",
+      phone_code: "1",
+      address1: "12 Main St",
+      city: "Dayton",
+      state: "OH",
+      postal_code: "45402",
+      vendor_lead_code: "LE1",
+      // No ampersand reaches VICIdial.
+      business: "Alpha Gym and Spa",
+    });
+    expect(added[0]!.website).toContain("alphagym.com");
+    // Nothing is known for these, so they are not sent at all.
+    expect(added[0]).not.toHaveProperty("googlestars");
+    expect(added[0]).not.toHaveProperty("fbadlink");
+
+    expect(await leadStatuses(db, runId)).toEqual([
+      { name: "Alpha Gym & Spa", status: "exported", reason: null },
+      { name: "Beta Spa", status: "in_vici", reason: "Already in VICIdial when the batch was loaded (VICIdial lead 8765444)" },
+      { name: "Gamma Salon", status: "rejected", reason: "VICIdial did not take this lead: INVALID PHONE NUMBER PREFIX" },
+    ]);
+    const done = (await one<{ status: string; result_json: Record<string, unknown> }>(db, "SELECT status, result_json FROM export_batches WHERE id = $1", [batchId]))!;
+    expect(done.status).toBe("done");
+    expect(done.result_json).toMatchObject({ target: "vicidial", listId: "400003", listName: "Gyms Ohio", added: 1, duplicate: 1, refused: 1, exportedBy: admin.email });
+    expect((await db.query("SELECT vici_result, vici_lead_id FROM export_batch_leads WHERE batch_id = $1 ORDER BY lead_id", [batchId])).rows).toEqual([
+      { vici_result: "added", vici_lead_id: "193715" },
+      { vici_result: "duplicate", vici_lead_id: "8765444" },
+      { vici_result: "refused", vici_lead_id: null },
+    ]);
+    expect((await one<{ status: string }>(db, "SELECT status FROM approvals WHERE id = $1", [approvalId]))!.status).toBe("used");
+    const audit = (await db.query<{ action: string }>("SELECT action FROM audit_log")).rows.map((row) => row.action);
+    expect(audit).toEqual(expect.arrayContaining(["export.vici_load_started", "export.vici_loaded"]));
+
+    // It is not loaded a second time, and the file is still there as a record.
+    await expect(startViciLoad(db, ON, fetchImpl, { user: admin, batchId, listId: "400003" })).rejects.toThrow("already left the app");
+    expect((await downloadBatch(db, ON, { user: admin, batchId })).csv).toContain("Alpha Gym");
+    expect(added).toHaveLength(3);
+    await db.close();
+  });
+
+  it("stops when VICIdial fails, and continues with only the leads not yet sent", async () => {
+    const db = await freshDb();
+    const reviewer = await addUser(db, "Rita", "reviewer");
+    const admin = await addUser(db, "Ann", "admin");
+    const { batchId, runId } = await batch(db, reviewer);
+    const { approvalId } = await requestApproval(db, { user: reviewer, subjectType: "export_batch", subjectId: batchId });
+    await decideApproval(db, ON, { user: admin, approvalId, approve: true });
+
+    const broken = fakeVici({ failAt: 2 });
+    await startViciLoad(db, ON, broken.fetchImpl, { user: admin, batchId, listId: "400003" });
+    await viciLoadsIdle();
+    const stopped = (await one<{ status: string; result_json: { lastError: string } }>(db, "SELECT status, result_json FROM export_batches WHERE id = $1", [batchId]))!;
+    expect(stopped.status).toBe("approved");
+    expect(stopped.result_json.lastError).toContain("1 of 3 lead(s) were sent before it stopped");
+    // No lead changes status until the whole batch is through.
+    expect((await leadStatuses(db, runId)).map((lead) => lead.status)).toEqual(["approved", "approved", "approved"]);
+
+    // A restart in the middle of a load leaves the batch ready to continue.
+    await db.query("UPDATE export_batches SET status = 'running' WHERE id = $1", [batchId]);
+    await releaseInterruptedViciLoads(db);
+
+    const working = fakeVici();
+    await expect(startViciLoad(db, ON, working.fetchImpl, { user: admin, batchId, listId: "400004" })).rejects.toThrow("VICIdial has no list 400004");
+    expect((await startViciLoad(db, ON, working.fetchImpl, { user: admin, batchId, listId: "400003" })).leads).toBe(2);
+    await viciLoadsIdle();
+    expect(working.added.map((lead) => lead.phone_number)).toEqual(["9375550102", "9375550103"]);
+    expect((await leadStatuses(db, runId)).map((lead) => lead.status)).toEqual(["exported", "in_vici", "rejected"]);
+    await db.close();
+  });
+});

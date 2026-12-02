@@ -3,12 +3,18 @@ import { many, one } from "../../db/db.js";
 import { checkBatch, createBatch, ExportError, downloadBatch, getBatch, getBatchLeads, removeLeadsFromBatch } from "../../exports.js";
 import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { loadSettings } from "../../settings.js";
+import type { FetchLike } from "../../adapters/octoparse.js";
+import { loadCounts, planViciLoad, startViciLoad, ViciLoadError, type LoadPlan } from "../../viciLoad.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
 // Ticks or clears every box in the batch's lead table.
 const SELECT_ALL_SCRIPT = "document.getElementById('all').addEventListener('change',function(e){[].forEach.call(document.querySelectorAll('input[name=lead]'),function(b){b.checked=e.target.checked;});});";
 
-export function registerExportRoutes(app: App, { db, config }: Deps): void {
+// A batch that is being loaded is checked again every 5 seconds while the page is open.
+const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 5000);";
+
+export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps): void {
+  const http: FetchLike = fetchImpl ?? ((url, init) => fetch(url, init));
   app.get("/exports", async (c) => {
     const session = c.get("session");
     const batches = await many<{ id: number; name: string; target_ref: string | null; status: string; created_at: Date; creator: string; leads: number }>(
@@ -33,7 +39,7 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
         title="Export"
         active="exports"
         step="Step 6"
-        sub="Approved leads leave the app in batches, as a CSV file. Each batch needs an admin's approval before its file can be downloaded."
+        sub="Approved leads leave the app in batches. Each batch needs an admin's approval; then it is loaded into a VICIdial list or downloaded as a CSV file."
       >
         {can(session, "reviewer") ? (
           (waiting?.count ?? 0) === 0 ? (
@@ -60,7 +66,7 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
                 </div>
               </div>
               <div class="card-f">
-                <span class="fill muted small">Nothing is sent to VICIdial or Close by this app. The file is downloaded by a person after approval.</span>
+                <span class="fill muted small">Nothing leaves the app until an admin approves the batch. After that an admin loads it into a VICIdial list, or the file is downloaded.</span>
                 <button class="primary lift" type="submit">
                   Create and request approval
                 </button>
@@ -91,7 +97,7 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
                   <i></i>
                   <span class={stepClass(at, 2)}>Approved</span>
                   <i></i>
-                  <span class={stepClass(at, 3)}>Downloaded</span>
+                  <span class={stepClass(at, 3)}>Loaded or downloaded</span>
                 </div>
                 <div style="display:flex;gap:8px;align-items:center">
                   <a class="btn sm" href={`/exports/${batch.id}`}>
@@ -179,6 +185,27 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
     // With two-person approval on, the person who asked cannot approve.
     const mayApprove = Boolean(approval) && can(session, "admin") && !(config.requireSecondApprover && approval!.requested_by === session.user.id);
 
+    // Loading into VICIdial. The list is read from VICIdial (nothing is changed) once an admin names it.
+    const result = (batch.result_json ?? {}) as Record<string, unknown>;
+    const toVici = result.target === "vicidial";
+    const load = toVici || batch.status === "running" ? await loadCounts(db, batchId) : null;
+    const sentSoFar = load ? load.added + load.duplicate + load.refused : 0;
+    const lastList = (await one<{ list: string | null }>(db, "SELECT result_json->>'listId' AS list FROM export_batches WHERE result_json->>'target' = 'vicidial' ORDER BY id DESC LIMIT 1"))?.list ?? "";
+    const askedList = (c.req.query("list") ?? "").trim();
+    let plan: LoadPlan | null = null;
+    let planError = "";
+    if (askedList && batch.status === "approved" && config.viciApi && can(session, "admin")) {
+      try {
+        plan = await planViciLoad(db, http, config.viciApi, askedList);
+      } catch (error) {
+        if (!(error instanceof ViciLoadError)) throw error;
+        planError = error.message;
+      }
+    }
+    const refused = load && load.refused > 0
+      ? await many<{ business_name: string | null; vici_note: string | null }>(db, "SELECT l.business_name, b.vici_note FROM export_batch_leads b JOIN leads l ON l.id = b.lead_id WHERE b.batch_id = $1 AND b.vici_result = 'refused' ORDER BY l.id LIMIT 20", [batchId])
+      : [];
+
     return render(
       c,
       <Page c={c} title={`Batch #${batch.id}: ${batch.name}`} active="exports" step="Step 6" crumb={`Export / #${batch.id}`} sub={`${count(leads.length)} lead(s) · created ${when(batch.created_at)}`}>
@@ -190,8 +217,9 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
             </dd>
             <dt>Output</dt>
             <dd>
-              CSV file download with the lead team's columns (searchString, GOOGLE_TITLE … PHONE_UNFORMATTED), then the email
-              and owner that were found. Nothing is sent to Close or VICIdial by this app.
+              {toVici
+                ? `VICIdial list ${String(result.listId ?? "")} "${String(result.listName ?? "")}". The same leads can also be downloaded as a CSV file.`
+                : "A VICIdial list, loaded by an admin after approval, or a CSV file download with the lead team's columns (searchString, GOOGLE_TITLE … PHONE_UNFORMATTED), then the email and owner that were found."}
             </dd>
             <dt>Going to</dt>
             <dd>{batch.target_ref ?? <span class="muted">not stated</span>}</dd>
@@ -251,7 +279,108 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
           </div>
         ) : null}
 
-        {reviewer ? (
+        {batch.status === "running" ? (
+          <div class="card" style="display:grid;gap:8px">
+            <strong>
+              Loading into VICIdial list {String(result.listId ?? "")} "{String(result.listName ?? "")}"
+            </strong>
+            <span>
+              <b>
+                {count(sentSoFar)} of {count(leads.length)}
+              </b>{" "}
+              lead(s) sent · {count(load?.added ?? 0)} added · {count(load?.duplicate ?? 0)} already in VICIdial · {count(load?.refused ?? 0)} not taken
+            </span>
+            <div role="progressbar" aria-valuemin={0} aria-valuemax={leads.length} aria-valuenow={sentSoFar} style="height:8px;border-radius:999px;background:rgba(127,127,127,.2);overflow:hidden">
+              <div style={`height:100%;border-radius:999px;background:var(--accent, #4F6BED);width:${Math.round((sentSoFar / Math.max(1, leads.length)) * 100)}%`} />
+            </div>
+            <span class="tiny muted">This page updates every 5 seconds. You can leave it; the load carries on.</span>
+            <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} />
+          </div>
+        ) : null}
+        {batch.status === "done" && toVici && load ? (
+          <div class="note">
+            <b>
+              Loaded into VICIdial list {String(result.listId ?? "")} "{String(result.listName ?? "")}"
+            </b>{" "}
+            on {when(String(result.exportedAt ?? ""))} by {String(result.exportedBy ?? "")}. {count(load.added)} lead(s) added
+            {load.duplicate > 0 ? `, ${count(load.duplicate)} were already in VICIdial and were not added again (now marked "In VICIdial")` : ""}
+            {load.refused > 0 ? `, ${count(load.refused)} were not taken by VICIdial (now marked rejected, with the reason)` : ""}.
+            {refused.length > 0 ? (
+              <ul style="margin:8px 0 0">
+                {refused.map((row) => (
+                  <li>
+                    {row.business_name}: {row.vici_note}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        ) : null}
+        {batch.status === "approved" && typeof result.lastError === "string" ? (
+          <div class="note err">
+            <b>The load into VICIdial stopped.</b> {result.lastError}
+          </div>
+        ) : null}
+        {batch.status === "approved" && config.viciApi && can(session, "admin") ? (
+          <div class="card" style="display:grid;gap:12px">
+            <div style="display:grid;gap:2px">
+              <h2 style="margin:0">Load into VICIdial</h2>
+              <span class="muted small" style="text-wrap:pretty">
+                Adds these {count(leads.length - sentSoFar)} lead(s) to a VICIdial list. VICIdial checks every number against the whole
+                system first, so a number it already has is not added twice.
+              </span>
+            </div>
+            <form method="get" action={`/exports/${batch.id}`} class="row">
+              <label>
+                VICIdial list ID
+                <input type="text" name="list" value={askedList || String(result.listId ?? "") || lastList} inputmode="numeric" pattern="[0-9]{3,12}" required placeholder="e.g. 400003" />
+              </label>
+              <div class="fit">
+                <button type="submit">Check this list</button>
+              </div>
+            </form>
+            {planError ? <div class="note err">{planError}</div> : null}
+            {plan ? (
+              <div style="display:grid;gap:10px">
+                <div class="note">
+                  <b>
+                    List {plan.listId} "{plan.listName}"
+                  </b>
+                  {plan.campaignId ? ` in campaign ${plan.campaignId}` : ", not in a campaign"}. Nothing has been sent yet.
+                </div>
+                <dl class="kv">
+                  <dt>VICIdial's own fields</dt>
+                  <dd>{plan.standard.map(([field, what]) => `${field} (${what})`).join(" · ")}</dd>
+                  <dt>Custom fields filled</dt>
+                  <dd>
+                    {plan.filled.length > 0
+                      ? plan.filled.map(([field, source]) => `${field} ← ${source}`).join(" · ")
+                      : "None. This list has no custom field the app has a value for, so the business name and the Google details would not be stored."}
+                  </dd>
+                  <dt>Custom fields left empty</dt>
+                  <dd>{plan.empty.length > 0 ? plan.empty.join(" · ") : "None"}</dd>
+                </dl>
+                {config.externalWritesEnabled ? (
+                  <form method="post" action={`/exports/${batch.id}/load-vici`} style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+                    <Csrf session={session} />
+                    <input type="hidden" name="list" value={plan.listId} />
+                    <button class="primary" type="submit" disabled={check.ineligible.length > 0}>
+                      Load {count(leads.length - sentSoFar)} lead(s) into list {plan.listId}
+                    </button>
+                    <span class="muted small">This writes to the live dialer and cannot be undone from this app.</span>
+                  </form>
+                ) : (
+                  <div class="note warn">
+                    <b>Loading is switched off on the server.</b> Set EXTERNAL_WRITES_ENABLED=true in Railway to allow it. Until then,
+                    download the CSV below.
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {reviewer && batch.status !== "running" ? (
           <div class="card">
             {batch.status === "draft" ? (
               <form method="post" action={`/exports/${batch.id}/request-approval`}>
@@ -293,9 +422,11 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
                 </button>
                 <span class="muted small">
                   {" "}
-                  {batch.status === "done"
-                    ? `First downloaded ${when(String(batch.result_json?.exportedAt ?? ""))} by ${String(batch.result_json?.exportedBy ?? "")}.`
-                    : "The first download marks every lead in the batch as exported."}
+                  {batch.status === "done" && toVici
+                    ? "A copy of what was sent to VICIdial."
+                    : batch.status === "done"
+                      ? `First downloaded ${when(String(batch.result_json?.exportedAt ?? ""))} by ${String(batch.result_json?.exportedBy ?? "")}.`
+                      : "The first download marks every lead in the batch as exported."}
                 </span>
               </form>
             )}
@@ -383,6 +514,13 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
     const batchId = idParam(c);
     await requestApproval(db, { user: session.user, subjectType: "export_batch", subjectId: batchId, note: str(c.get("form"), "note") });
     return ok(c, `/exports/${batchId}`, "Approval requested. An admin has to approve before the file can be downloaded.");
+  });
+
+  app.post("/exports/:id/load-vici", async (c) => {
+    const session = need(c, "admin");
+    const batchId = idParam(c);
+    const started = await startViciLoad(db, config, http, { user: session.user, batchId, listId: str(c.get("form"), "list") });
+    return ok(c, `/exports/${batchId}`, `Loading ${count(started.leads)} lead(s) into VICIdial list ${started.plan.listId} "${started.plan.listName}" has started.`);
   });
 
   app.post("/exports/:id/download", async (c) => {
