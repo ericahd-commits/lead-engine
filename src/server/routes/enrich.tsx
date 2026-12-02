@@ -196,7 +196,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                           ) : run.status === "running" ? (
                             "Apify is working on it"
                           ) : run.status === "awaiting_approval" ? (
-                            <a href="/approvals">Waiting for an admin</a>
+                            <a href="/approvals">{can(session, "admin") ? "Waiting for your approval: open Approvals" : "Waiting for an admin"}</a>
                           ) : (
                             <span class="muted">—</span>
                           )}
