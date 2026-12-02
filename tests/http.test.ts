@@ -183,6 +183,27 @@ describe("the whole path through the pages", () => {
     await db.close();
   });
 
+  it("starts over only for an admin who typed the confirmation, and keeps accounts and the audit log", async () => {
+    const { db, app } = await setup();
+    const rita = await addUser(db, "Rita2", "reviewer");
+    await importCsv(db, rita, "Name,Phone\nAlpha Gym,937-555-0101\nBeta Spa,937-555-0102\n");
+    const reviewer = new Browser(app);
+    await reviewer.login("rita");
+    expect((await reviewer.post("/settings/start-over", { confirm: "START OVER" })).status).toBe(403);
+    const ann = new Browser(app);
+    await ann.login("ann");
+    expect((await ann.get("/settings")).text).toContain("Removes all 1 import(s), 2 lead(s)");
+    expect(message((await ann.post("/settings/start-over", { confirm: "yes" })).location, "err")).toContain("Nothing was removed");
+    expect((await db.query("SELECT 1 FROM leads")).rows).toHaveLength(2);
+    expect(message((await ann.post("/settings/start-over", { confirm: "start over" })).location, "ok")).toContain("1 import(s) and 2 lead(s) were removed");
+    for (const table of ["leads", "runs", "raw_records", "export_batches", "enrich_runs", "approvals"]) {
+      expect((await db.query(`SELECT 1 FROM ${table}`)).rows).toHaveLength(0);
+    }
+    expect((await db.query("SELECT 1 FROM users")).rows.length).toBeGreaterThan(2);
+    expect((await db.query("SELECT 1 FROM audit_log WHERE action = 'reset.started_over'")).rows).toHaveLength(1);
+    await db.close();
+  });
+
   it("lets an admin change the rules and manage accounts, but not remove the last admin", async () => {
     const { db, app } = await setup();
     const ann = new Browser(app);

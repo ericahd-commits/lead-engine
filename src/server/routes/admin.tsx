@@ -4,6 +4,7 @@ import { many, one } from "../../db/db.js";
 import { DEDUPE_KEYS, loadSettings, REQUIRABLE_FIELDS, saveSettings, type Settings } from "../../settings.js";
 import { list, need, ok, str, type App, type Deps } from "../http.js";
 import { applyViciDncLists } from "../../viciCheck.js";
+import { countForReset, ResetError, startOver } from "../../reset.js";
 import { count, Csrf, Page, Pager, render, when } from "../views.js";
 
 const KEY_HELP: Record<string, string> = {
@@ -64,6 +65,7 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
   app.get("/settings", async (c) => {
     const session = need(c, "admin");
     const settings = await loadSettings(db);
+    const reset = await countForReset(db);
     return render(
       c,
       <Page c={c} title="Settings" active="settings" sub="The rules the import uses. They apply to files imported from now on, not to leads already in the app.">
@@ -165,8 +167,38 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
             Open Users
           </a>
         </div>
+        <form method="post" action="/settings/start-over" class="card" style="display:grid;gap:10px">
+          <Csrf session={c.get("session")} />
+          <strong>Start over</strong>
+          <span class="small" style="text-wrap:pretty">
+            Removes all {count(reset.imports)} import(s), {count(reset.leads)} lead(s), {count(reset.enrichRuns)} enrichment run(s) and{" "}
+            {count(reset.batches)} export batch(es), with their approvals and job history, so the pipeline is empty again from step 1.
+            Accounts, settings, the audit log and uploaded DNC and VICIdial / Close files are kept. Nothing is changed in
+            Octoparse, Apify or VICIdial. <b>This cannot be undone</b>, and money already spent on enrichment is not returned.
+          </span>
+          <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+            <input type="text" name="confirm" placeholder="Type START OVER" autocomplete="off" required style="max-width:220px" aria-label="Type START OVER to confirm" />
+            <button class="danger" type="submit">
+              Clear everything and start over
+            </button>
+          </div>
+        </form>
       </Page>,
     );
+  });
+
+  app.post("/settings/start-over", async (c) => {
+    const session = need(c, "admin");
+    if (str(c.get("form"), "confirm").trim().toUpperCase() !== "START OVER") {
+      return c.redirect("/settings?err=Nothing+was+removed.+Type+START+OVER+in+the+box+to+confirm.", 303);
+    }
+    try {
+      const gone = await startOver(db, session.user);
+      return ok(c, "/imports", `Started over: ${count(gone.imports)} import(s) and ${count(gone.leads)} lead(s) were removed. Begin again at step 1, Scrape, or upload a file here.`);
+    } catch (error) {
+      if (!(error instanceof ResetError)) throw error;
+      return c.redirect(`/settings?err=${encodeURIComponent(error.message)}`, 303);
+    }
   });
 
   app.post("/settings", async (c) => {
