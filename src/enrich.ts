@@ -393,7 +393,7 @@ export function googleFacts(item: Record<string, unknown>, options: { now: Date;
     bad7: bad(within(7)).length,
     lastBadRating: lastBad?.stars ?? null,
     // Commas and line breaks are taken out, as in the lead team's files.
-    lastBadText: lastBad?.text ? lastBad.text.replace(/\s+/g, " ").replace(/,/g, ";") : null,
+    lastBadText: lastBad?.text ? lastBad.text.replace(/<br\s*\/?>/gi, " ").replace(/\s+/g, " ").replace(/,/g, ";").trim() : null,
   };
 }
 

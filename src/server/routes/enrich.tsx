@@ -297,8 +297,8 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
               <strong>{handsFree ? "Next: step 6, Export" : "Next: step 5, Review"}</strong>
               <span class="muted small" style="text-wrap:pretty">
                 {handsFree
-                  ? "Enriched leads are approved and put into a batch automatically, within a minute. An admin approves the batch on the Export page and downloads the file, which has the enrichment as extra columns."
-                  : "There is no file yet. The enriched details now show on each lead in Review. Approve the leads you want; the file is made in step 6, Export, and has the enrichment as extra columns."}
+                  ? "Enriched leads are approved and put into a batch automatically, within a minute. An admin approves the batch on the Export page and downloads the file."
+                  : "There is no file yet. The enriched details now show on each lead in Review. Approve the leads you want; the file is made in step 6, Export."}
               </span>
             </div>
             <a class="btn primary" href={handsFree ? "/exports" : "/leads"}>

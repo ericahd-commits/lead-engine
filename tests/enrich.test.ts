@@ -164,9 +164,13 @@ describe("an enrichment run", () => {
     await decideLeads(db, { user: reviewer, leadIds: ids, decision: "approve", reason: null });
     const { batchId } = await createBatch(db, { user: reviewer, name: "Enriched", targetRef: null, runId: null });
     const csv = batchCsv(await getBatchLeads(db, batchId));
-    expect(csv.split("\n")[0]).toContain("source,enrichment,business_email,instagram,facebook,google_rating,google_reviews,permanently_closed,contact_name");
-    expect(csv).toContain("enriched,info@alphavet.com,https://instagram.com/alphavet,,4.7,212,no");
-    expect(csv).toContain('"different business returned, discarded"');
+    expect(csv.split("\n")[0]).toMatch(/^searchString,GOOGLE_TITLE,.*,PHONE_UNFORMATTED,EMAIL,OWNER_NAME,OWNER_TITLE,OWNER_EMAIL$/);
+    expect(csv).toContain(`Alpha Vet,${ID("A")},4.7,212,`);
+    expect(csv).toMatch(/,19375550101,info@alphavet\.com,,,\n/);
+    expect(csv).toMatch(/,Dana Reyes,Owner,dana@betavet\.com\n/);
+    // A lead whose lookup returned another business is exported with its own details only.
+    expect(csv).toContain("Echo Clinic,,,,");
+    expect(csv).not.toContain("Totally Other Place");
     await db.close();
   });
 

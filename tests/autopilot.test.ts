@@ -38,7 +38,7 @@ const ALPHA = {
   permanentlyClosed: false,
   emails: ["info@alphavet.com"],
   reviews: [
-    { stars: 1, publishedAtDate: daysAgo(2), publishAt: "2 days ago", text: "Rude, slow\nservice", responseFromOwnerText: "We are sorry." },
+    { stars: 1, publishedAtDate: daysAgo(2), publishAt: "2 days ago", text: "Rude, slow<br>service", responseFromOwnerText: "We are sorry." },
     { stars: 5, publishedAtDate: daysAgo(20), publishAt: "2 weeks ago", text: "Great", responseFromOwnerText: null },
     { stars: 5, publishedAtDate: daysAgo(400), publishAt: "a year ago", text: null },
   ],
@@ -155,8 +155,8 @@ describe("hands-free", () => {
     expect(started).toHaveLength(1);
 
     const csv = batchCsv(await getBatchLeads(db, 1));
-    expect(csv.split("\n")[0]).toContain("contact_linkedin,searchString,GOOGLE_TITLE,GOOGLE_PLACE_ID,GOOGLE_TOTALSCORE,GOOGLE_REVIEWSCOUNT,RESPONSES_FROM_OWNER,RESPONSE_PERCENTAGE,FIRST_REVIEW_PUBLISHED");
-    expect(csv.split("\n")[0]).toMatch(/NUMBER_OF_FIVE_STAR_REVIEWS,GOOGLE_CATEGORYNAME,STREET,CITY,STATE,POSTAL_CODE,WEBSITE,PHONE,PHONE_UNFORMATTED$/);
+    expect(csv.split("\n")[0]).toMatch(/^searchString,GOOGLE_TITLE,GOOGLE_PLACE_ID,GOOGLE_TOTALSCORE,GOOGLE_REVIEWSCOUNT,RESPONSES_FROM_OWNER,RESPONSE_PERCENTAGE,FIRST_REVIEW_PUBLISHED/);
+    expect(csv.split("\n")[0]).toMatch(/NUMBER_OF_FIVE_STAR_REVIEWS,GOOGLE_CATEGORYNAME,STREET,CITY,STATE,POSTAL_CODE,WEBSITE,PHONE,PHONE_UNFORMATTED,EMAIL,OWNER_NAME,OWNER_TITLE,OWNER_EMAIL$/);
     expect(csv).toContain(`"Alpha Vet | 12 Main St, Dayton, OH 45402",Alpha Vet,${ID("A")},4.7,31,1,33,a year ago,2 days ago,2,1,1,1,1,Rude; slow service,3,1,0,0,27,Veterinarian,12 Main St,Dayton,Ohio,45402,https://alphavet.com/,(937) 555-0101,19375550101`);
 
     // The one human step.

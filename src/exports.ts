@@ -29,6 +29,7 @@ export type BatchLead = {
   id: number;
   business_name: string | null;
   phone_e164: string | null;
+  place_id?: string | null;
   website: string | null;
   website_domain: string | null;
   email: string | null;
@@ -66,7 +67,7 @@ export async function getBatch(db: Db, batchId: number): Promise<BatchRow> {
 export async function getBatchLeads(db: Db, batchId: number): Promise<BatchLead[]> {
   return await many<BatchLead>(
     db,
-    `SELECT l.id, l.business_name, l.phone_e164, l.website, l.website_domain, l.email, l.owner_name, l.address,
+    `SELECT l.id, l.business_name, l.phone_e164, l.place_id, l.website, l.website_domain, l.email, l.owner_name, l.address,
             l.city, l.region, l.postal_code, l.country, l.category, l.status, l.dnc_checked_at, s.name AS source_name,
             e.outcome AS enrich_outcome, e.business_email, e.instagram, e.facebook, e.rating, e.reviews_count,
             e.permanently_closed, e.contact_name, e.contact_title, e.contact_email, e.contact_linkedin, e.google_json
@@ -206,38 +207,10 @@ export async function removeLeadsFromBatch(
   });
 }
 
-const HEADERS = [
-  "lead_id",
-  "business_name",
-  "phone_e164",
-  "phone_code",
-  "phone_number",
-  "owner_name",
-  "email",
-  "website",
-  "address",
-  "city",
-  "region",
-  "postal_code",
-  "country",
-  "category",
-  "source",
-];
-
-// Added to the file only when at least one lead in the batch went through enrichment.
-const ENRICH_HEADERS = [
-  "enrichment",
-  "business_email",
-  "instagram",
-  "facebook",
-  "google_rating",
-  "google_reviews",
-  "permanently_closed",
-  "contact_name",
-  "contact_title",
-  "contact_email",
-  "contact_linkedin",
-  // The columns of the lead team's enriched files, under the same names.
+// The export file has the columns of the lead team's enriched files (the "Real Hot Yoga" sample
+// of Dec 2025), in that order, then the email and owner the app found. Nothing else: no app ids
+// and none of the scraper's own columns (decided by Ericah on 2 Dec 2026).
+const SAMPLE_HEADERS = [
   "searchString",
   "GOOGLE_TITLE",
   "GOOGLE_PLACE_ID",
@@ -267,45 +240,11 @@ const ENRICH_HEADERS = [
   "PHONE",
   "PHONE_UNFORMATTED",
 ];
-const num = (value: number | null | undefined) => (value === null || value === undefined ? "" : String(value));
-
-// Blank for a lead that was not enriched, or was enriched before the Google details were kept.
-function googleCells(lead: BatchLead): string[] {
-  const g = lead.google_json;
-  if (!g) return new Array<string>(28).fill("");
-  return [
-    // "Name | street, city, state zip", the way the lead team wrote its searches.
-    safeCell([lead.business_name, [lead.address, lead.city, [lead.region, lead.postal_code].filter(Boolean).join(" ")].filter(Boolean).join(", ")].filter(Boolean).join(" | ")),
-    safeCell(g.title),
-    safeCell(g.placeId),
-    num(g.totalScore),
-    num(g.reviewsCount),
-    num(g.responsesFromOwner),
-    num(g.responsePercentage),
-    safeCell(g.firstReview),
-    safeCell(g.lastReview),
-    num(g.reviews30),
-    num(g.bad30),
-    num(g.reviews7),
-    num(g.bad7),
-    num(g.lastBadRating),
-    safeCell(g.lastBadText),
-    ...(g.stars ? g.stars.map((n) => String(n)) : ["", "", "", "", ""]),
-    safeCell(g.category),
-    safeCell(g.street),
-    safeCell(g.city),
-    safeCell(g.state),
-    safeCell(g.postalCode),
-    safeCell(g.website),
-    g.phone ?? "",
-    g.phoneUnformatted ?? "",
-  ];
-}
-const ENRICH_TEXT: Record<string, string> = { matched: "enriched", mismatch: "different business returned, discarded", not_found: "nothing found" };
+const EXTRA_HEADERS = ["EMAIL", "OWNER_NAME", "OWNER_TITLE", "OWNER_EMAIL"];
 
 // Scraped text that starts with = + - @ would run as a formula when the file is opened in a
 // spreadsheet. A leading apostrophe makes it plain text. Phone columns are digits we produced.
-function safeCell(value: string | null): string {
+function safeCell(value: string | null | undefined): string {
   if (!value) return "";
   return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
 }
@@ -335,57 +274,60 @@ function safeOriginal(value: string | undefined): string {
   return /^[+\-]?[\d\s().\-]+$/.test(value) ? value : safeCell(value);
 }
 
-// The app's own columns first, then every column of the imported files, under its original name.
-// A batch can hold leads from files with different columns: a lead has blanks for columns its
-// file did not have.
-export function batchCsv(leads: BatchLead[], originals: Originals = new Map()): string {
-  const extra: string[] = [];
-  for (const lead of leads) {
-    for (const header of originals.get(lead.id)?.headers ?? []) if (!extra.includes(header)) extra.push(header);
-  }
-  const enriched = leads.some((lead) => lead.enrich_outcome);
-  const own = enriched ? [...HEADERS, ...ENRICH_HEADERS] : HEADERS;
-  const extraNames = extra.map((header) => (own.includes(header) ? `original_${header}` : header));
+const num = (value: number | null | undefined) => (value === null || value === undefined ? "" : String(value));
+// Review text as one line with no commas, the way the lead team's files have it.
+const oneLine = (value: string | null | undefined) => (value ? value.replace(/<br\s*\/?>/gi, " ").replace(/\s+/g, " ").replace(/,/g, ";").trim() : "");
 
+// For each column: what enrichment found on Google; failing that, the same-named column of the
+// imported file (a file the lead team enriched earlier keeps its values); failing that, the
+// lead's own cleaned field. The review columns have no third source and stay blank.
+export function batchCsv(leads: BatchLead[], originals: Originals = new Map()): string {
   const rows = leads.map((lead) => {
+    const g = lead.google_json ?? null;
     const phone = splitPhone(lead.phone_e164);
+    const national = phone?.national ?? "";
+    const pretty = /^\d{10}$/.test(national) ? `(${national.slice(0, 3)}) ${national.slice(3, 6)}-${national.slice(6)}` : national;
+    const place = [lead.address, lead.city, [lead.region, lead.postal_code].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+    const stars = g?.stars ?? null;
+    // [from Google, from the lead itself]
+    const cells: [string, string][] = [
+      // "Name | street, city, state zip", the way the lead team wrote its searches.
+      [g ? safeCell([lead.business_name, place].filter(Boolean).join(" | ")) : "", safeCell([lead.business_name, place].filter(Boolean).join(" | "))],
+      [safeCell(g?.title), safeCell(lead.business_name)],
+      [safeCell(g?.placeId), safeCell(lead.place_id)],
+      [num(g?.totalScore), ""],
+      [num(g?.reviewsCount), ""],
+      [num(g?.responsesFromOwner), ""],
+      [num(g?.responsePercentage), ""],
+      [safeCell(g?.firstReview), ""],
+      [safeCell(g?.lastReview), ""],
+      [num(g?.reviews30), ""],
+      [num(g?.bad30), ""],
+      [num(g?.reviews7), ""],
+      [num(g?.bad7), ""],
+      [num(g?.lastBadRating), ""],
+      [safeCell(oneLine(g?.lastBadText)), ""],
+      ...[0, 1, 2, 3, 4].map((at): [string, string] => [stars ? String(stars[at]) : "", ""]),
+      [safeCell(g?.category), safeCell(lead.category)],
+      [safeCell(g?.street), safeCell(lead.address)],
+      [safeCell(g?.city), safeCell(lead.city)],
+      [safeCell(g?.state), safeCell(lead.region)],
+      [safeCell(g?.postalCode), safeCell(lead.postal_code)],
+      [safeCell(g?.website), safeCell(lead.website)],
+      [g?.phone ?? "", pretty],
+      [g?.phoneUnformatted ?? "", (lead.phone_e164 ?? "").replace(/^\+/, "")],
+    ];
     const original = originals.get(lead.id)?.row ?? {};
+    const byName = new Map(Object.entries(original).map(([key, value]) => [key.trim().toLowerCase(), value]));
     return [
-      String(lead.id),
-      safeCell(lead.business_name),
-      lead.phone_e164 ?? "",
-      phone?.callingCode ?? "",
-      phone?.national ?? "",
-      safeCell(lead.owner_name),
-      safeCell(lead.email),
-      safeCell(lead.website),
-      safeCell(lead.address),
-      safeCell(lead.city),
-      safeCell(lead.region),
-      safeCell(lead.postal_code),
-      safeCell(lead.country),
-      safeCell(lead.category),
-      safeCell(lead.source_name),
-      ...(enriched
-        ? [
-            lead.enrich_outcome ? (ENRICH_TEXT[lead.enrich_outcome] ?? lead.enrich_outcome) : "not enriched",
-            safeCell(lead.business_email ?? null),
-            safeCell(lead.instagram ?? null),
-            safeCell(lead.facebook ?? null),
-            lead.rating === null || lead.rating === undefined ? "" : String(lead.rating),
-            lead.reviews_count === null || lead.reviews_count === undefined ? "" : String(lead.reviews_count),
-            lead.permanently_closed === true ? "yes" : lead.permanently_closed === false ? "no" : "",
-            safeCell(lead.contact_name ?? null),
-            safeCell(lead.contact_title ?? null),
-            safeCell(lead.contact_email ?? null),
-            safeCell(lead.contact_linkedin ?? null),
-            ...googleCells(lead),
-          ]
-        : []),
-      ...extra.map((header) => safeOriginal(original[header])),
+      ...cells.map(([found, own], at) => found || safeOriginal(byName.get(SAMPLE_HEADERS[at]!.toLowerCase())) || own),
+      safeCell(lead.business_email ?? lead.email),
+      safeCell(lead.contact_name ?? lead.owner_name),
+      safeCell(lead.contact_title ?? null),
+      safeCell(lead.contact_email ?? null),
     ];
   });
-  return stringify([[...own, ...extraNames], ...rows]);
+  return stringify([[...SAMPLE_HEADERS, ...EXTRA_HEADERS], ...rows]);
 }
 
 // Produces the export file. This is the gated action: it runs only with a human approval that

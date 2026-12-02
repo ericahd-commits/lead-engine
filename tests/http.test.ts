@@ -174,7 +174,7 @@ describe("the whole path through the pages", () => {
     expect(download.status).toBe(200);
     expect(download.headers.get("content-disposition")).toBe('attachment; filename="lead-engine-1-week-48.csv"');
     expect(download.text.trim().split("\n")).toHaveLength(3);
-    expect(download.text).toContain("+19375550102,1,9375550102");
+    expect(download.text).toContain(",19375550102,");
 
     const log = await ann.get("/audit-log");
     for (const action of ["import.uploaded", "import.processed", "review.approve", "approval.requested", "approval.approved", "export.downloaded"]) {

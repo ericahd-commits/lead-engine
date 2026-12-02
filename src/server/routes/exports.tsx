@@ -190,8 +190,8 @@ export function registerExportRoutes(app: App, { db, config }: Deps): void {
             </dd>
             <dt>Output</dt>
             <dd>
-              CSV file download: the cleaned lead fields first, then every column of the imported file under its original
-              name. Nothing is sent to Close or VICIdial by this app.
+              CSV file download with the lead team's columns (searchString, GOOGLE_TITLE … PHONE_UNFORMATTED), then the email
+              and owner that were found. Nothing is sent to Close or VICIdial by this app.
             </dd>
             <dt>Going to</dt>
             <dd>{batch.target_ref ?? <span class="muted">not stated</span>}</dd>

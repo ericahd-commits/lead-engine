@@ -40,8 +40,9 @@ describe("the export gate", () => {
     expect(decided.outcome).toBe("approved");
 
     const file = await downloadBatch(db, config, { user: reviewer, batchId });
-    expect(file.csv.split("\n")[0]).toContain("phone_e164,phone_code,phone_number");
-    expect(file.csv).toContain("Alpha Gym,+19375550101,1,9375550101");
+    expect(file.csv.split("\n")[0]).toMatch(/^searchString,GOOGLE_TITLE,GOOGLE_PLACE_ID,.*,PHONE,PHONE_UNFORMATTED,EMAIL,OWNER_NAME,OWNER_TITLE,OWNER_EMAIL$/);
+    expect(file.csv).toContain("Alpha Gym,Alpha Gym,");
+    expect(file.csv).toContain(",19375550101,");
     expect((await leadStatuses(db, runId)).every((lead) => lead.status === "exported")).toBe(true);
     expect(await batchStatus(db, batchId)).toBe("done");
 
@@ -51,13 +52,13 @@ describe("the export gate", () => {
     await db.close();
   });
 
-  it("carries every column of the imported file into the export, in the file's order", async () => {
+  it("keeps the values of a file the lead team enriched earlier, and leaves the scraper's other columns out", async () => {
     const db = await freshDb();
     const reviewer = await addUser(db, "Rita", "reviewer");
     const admin = await addUser(db, "Ann", "admin");
     const enriched =
-      "searchString,GOOGLE_TITLE,GOOGLE_TOTALSCORE,LAST_BAD_REVIEW_TEXT,city,PHONE,PHONE_UNFORMATTED\n" +
-      'x,STRIDE Fitness,3.7,"-rude; and ""shady""",Tustin,(714) 951-0945,17149510945\n';
+      "searchString,GOOGLE_TITLE,GOOGLE_TOTALSCORE,LAST_BAD_REVIEW_TEXT,city,PHONE,PHONE_UNFORMATTED,Main_image\n" +
+      'x,STRIDE Fitness,3.7,"-rude; and ""shady""",Tustin,(714) 951-0945,17149510945,https://img.example/1.png\n';
     const { runId } = await importCsv(db, reviewer, enriched);
     const leads = await db.query<{ id: number }>("SELECT id FROM leads WHERE run_id = $1", [runId]);
     await decideLeads(db, { user: reviewer, leadIds: leads.rows.map((row) => row.id), decision: "approve", reason: null });
@@ -66,10 +67,12 @@ describe("the export gate", () => {
     await decideApproval(db, config, { user: admin, approvalId, approve: true });
 
     const [header, row] = (await downloadBatch(db, config, { user: reviewer, batchId })).csv.split("\n");
-    // A file column named like one of the app's own is kept under original_<name>.
-    expect(header).toMatch(/,source,searchString,GOOGLE_TITLE,GOOGLE_TOTALSCORE,LAST_BAD_REVIEW_TEXT,original_city,PHONE,PHONE_UNFORMATTED$/);
-    expect(row).toContain("STRIDE Fitness,+17149510945,1,7149510945");
-    expect(row).toMatch(/,x,STRIDE Fitness,3\.7,"'-rude; and ""shady""",Tustin,\(714\) 951-0945,17149510945$/);
+    expect(header).not.toContain("Main_image");
+    expect(header).not.toContain("lead_id");
+    expect(row).toMatch(/^x,STRIDE Fitness,,3\.7,/);
+    expect(row).toContain(`,"'-rude; and ""shady""",`);
+    expect(row).toMatch(/,Tustin,,,,\(714\) 951-0945,17149510945,,,,$/);
+    expect(row).not.toContain("img.example");
     await db.close();
   });
 
@@ -172,7 +175,7 @@ describe("the export gate", () => {
     const csv = batchCsv([lead]);
     expect(csv).toContain("\"'=HYPERLINK(\"\"http://evil\"\")\"");
     expect(csv).toContain("'@owner");
-    expect(csv).toContain(",+19375550101,1,9375550101,");
+    expect(csv).toContain(",(937) 555-0101,19375550101,");
   });
 
   it("keeps external writes off unless switched on", () => {
