@@ -243,6 +243,13 @@ describe("enrichment through the pages", () => {
 
     expect(message(await post(app, rita, "/enrich", { limit: "" }))).toContain("Asked for approval to enrich 4 lead(s), up to $0.05");
     expect(calls).toHaveLength(0);
+    // The admin gets the button on the Enrich page itself; a reviewer only sees that it is waiting.
+    const annEnrich = await get(app, ann, "/enrich");
+    expect(annEnrich).toContain("Approve and start");
+    expect(annEnrich).toContain('action="/approvals/1/decide"');
+    const ritaEnrich = await get(app, rita, "/enrich");
+    expect(ritaEnrich).toContain("Waiting for an admin");
+    expect(ritaEnrich).not.toContain("Approve and start");
     const approvals = await get(app, ann, "/approvals");
     expect(approvals).toContain("Enrich leads on Apify (costs money) #1");
     expect(approvals).toContain("Up to $0.05");

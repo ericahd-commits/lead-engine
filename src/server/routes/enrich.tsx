@@ -47,6 +47,11 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     const imports = await eligibleByImport(db);
     const running = runs.some((run) => run.status === "running");
     const vici = await getViciState(db, config);
+    // The pending approval for each run, so an admin can approve right here.
+    const pendingApprovals = await many<{ id: number; subject_id: number; requested_by: number }>(
+      db,
+      "SELECT id, subject_id, requested_by FROM approvals WHERE subject_type = 'enrich_run' AND status = 'pending'",
+    );
     const perLead = settings.enrichMaxPerLeadUsd;
     const discarded = await many<Discarded>(
       db,
@@ -166,6 +171,9 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                 <tbody>
                   {runs.map((run) => {
                     const sum = run.summary_json;
+                    const approval = run.status === "awaiting_approval" ? pendingApprovals.find((item) => item.subject_id === run.id) : undefined;
+                    // With two-person approval on, the person who asked cannot approve.
+                    const mayApprove = Boolean(approval) && can(session, "admin") && !(config.requireSecondApprover && approval!.requested_by === session.user.id);
                     return (
                       <tr>
                         <td>
@@ -196,13 +204,26 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                           ) : run.status === "running" ? (
                             "Apify is working on it"
                           ) : run.status === "awaiting_approval" ? (
-                            <a href="/approvals">{can(session, "admin") ? "Waiting for your approval: open Approvals" : "Waiting for an admin"}</a>
+                            mayApprove ? (
+                              `Approving starts the run and can spend up to ${usd(run.max_cost_usd)}`
+                            ) : (
+                              <a href="/approvals">Waiting for an admin</a>
+                            )
                           ) : (
                             <span class="muted">—</span>
                           )}
                           {run.error ? <div class="tiny" style="color:var(--bad, #b42318)">{run.error}</div> : null}
                         </td>
                         <td class="num">
+                          {mayApprove ? (
+                            <form method="post" action={`/approvals/${approval!.id}/decide`} style="display:inline">
+                              <Csrf session={session} />
+                              <input type="hidden" name="decision" value="approve" />
+                              <button class="primary sm" type="submit">
+                                Approve and start
+                              </button>
+                            </form>
+                          ) : null}
                           {can(session, "admin") && run.status === "approved" ? (
                             <form method="post" action={`/enrich/${run.id}/start`} style="display:inline">
                               <Csrf session={session} />
