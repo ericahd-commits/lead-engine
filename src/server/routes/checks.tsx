@@ -4,6 +4,7 @@ import { many } from "../../db/db.js";
 import { getDncState } from "../../pipeline/dnc.js";
 import { getKnownState, KNOWN_KINDS, KNOWN_LABEL, type KnownKind } from "../../pipeline/known.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
+import { countEligible } from "../../enrich.js";
 import { loadSettings } from "../../settings.js";
 import { getViciState, startViciCheck } from "../../viciCheck.js";
 import { can, need, ok, type App, type Deps } from "../http.js";
@@ -130,6 +131,7 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
     const known = await getKnownState(db);
     const settings = await loadSettings(db);
     const vici = await getViciState(db, config);
+    const toEnrich = await countEligible(db, null);
     const dncLists = await many<FileRow>(
       db,
       `SELECT d.id, d.name, d.file_name, d.number_count, d.uploaded_at, u.name AS uploader,
@@ -328,6 +330,20 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
           each file above says which was done. The app does not connect to Close, and it only reads from VICIdial. Deleting a file needs an admin's
           approval, and the file stays in force until then.
         </p>
+        {vici.connected && vici.checked > 0 && vici.waiting === 0 && !vici.running && toEnrich > 0 ? (
+          <div class="card" style="display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+            <div style="display:grid;gap:2px">
+              <strong>Next: step 4, Enrich</strong>
+              <span class="muted small" style="text-wrap:pretty">
+                The checks are done. {count(toEnrich)} lead(s) passed and are waiting to be enriched.
+                {settings.handsFree ? " Hands-free is on, so enrichment starts by itself within a minute." : ""}
+              </span>
+            </div>
+            <a class="btn primary" href="/enrich">
+              Go to Enrich
+            </a>
+          </div>
+        ) : null}
       </Page>,
     );
   });
