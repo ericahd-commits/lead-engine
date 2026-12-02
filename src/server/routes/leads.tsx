@@ -27,6 +27,9 @@ const TABS = [
 ] as const;
 type Tab = (typeof TABS)[number][0];
 
+// A lead that enrichment found and kept details for.
+const ENRICHED = "EXISTS (SELECT 1 FROM lead_enrichment e WHERE e.lead_id = l.id AND e.outcome = 'matched')";
+
 const TAB_WHERE: Record<Tab, string> = {
   in_review: `l.status = 'in_review' AND NOT ${NEEDS_INFO}`,
   needs_info: `l.status = 'in_review' AND ${NEEDS_INFO}`,
@@ -398,6 +401,7 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
     const status = STATUSES.includes(c.req.query("status") ?? "") ? c.req.query("status")! : "";
     const run = Number(c.req.query("run")) || 0;
     const q = (c.req.query("q") ?? "").trim();
+    const enriched = c.req.query("enriched") === "1";
     const page = Math.max(1, Number(c.req.query("page")) || 1);
     const asked = c.req.query("tab") ?? "";
     const tab: Tab = status ? "all" : TABS.some(([key]) => key === asked) ? (asked as Tab) : q || run ? "all" : "in_review";
@@ -420,6 +424,11 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
         `(l.business_name ILIKE $${n} OR l.phone_e164 ILIKE $${n} OR l.phone_raw ILIKE $${n} OR l.website_domain ILIKE $${n} OR l.city ILIKE $${n} OR l.category ILIKE $${n} OR l.email ILIKE $${n})`,
       );
     }
+    // How many leads the "enriched only" filter would leave, before it is applied.
+    const enrichedCount = enriched
+      ? 0
+      : ((await one<{ n: number }>(db, `SELECT count(*)::int AS n FROM leads l WHERE ${base.length ? base.join(" AND ") : "TRUE"} AND ${ENRICHED}`, params))?.n ?? 0);
+    if (enriched) base.push(ENRICHED);
     const baseClause = base.length ? base.join(" AND ") : "TRUE";
 
     const counts = (await one<Record<Tab, number>>(
@@ -439,13 +448,14 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
       params,
     );
 
-    const href = (change: { tab?: Tab; status?: string; run?: number; q?: string; page?: number; lead?: number | null }) => {
-      const next = { tab, status, run, q, page: current, lead: null as number | null, ...change };
+    const href = (change: { tab?: Tab; status?: string; run?: number; q?: string; page?: number; lead?: number | null; enriched?: boolean }) => {
+      const next = { tab, status, run, q, enriched, page: current, lead: null as number | null, ...change };
       const search = new URLSearchParams();
       if (next.status) search.set("status", next.status);
       else if (next.tab !== "in_review" || next.q || next.run) search.set("tab", next.tab);
       if (next.run) search.set("run", String(next.run));
       if (next.q) search.set("q", next.q);
+      if (next.enriched) search.set("enriched", "1");
       if (next.page > 1) search.set("page", String(next.page));
       if (next.lead) search.set("lead", String(next.lead));
       const text = search.toString();
@@ -464,7 +474,7 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
     // Where a decision lands: on the next lead when the decided one leaves this list, otherwise on the same lead.
     const leaves = tab !== "all";
     const back = leaves ? href({ lead: (after ?? before)?.id ?? null }) : href({ lead: selectedId || null });
-    const filtered = Boolean(status || run || q);
+    const filtered = Boolean(status || run || q || enriched);
 
     return render(
       c,
@@ -508,6 +518,14 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
             {q ? <Chip value="q" tone="primary" label={`Search "${q}" ×`} href={href({ q: "", page: 1 })} /> : null}
             {run ? <Chip value="run" tone="primary" label={`Import #${run} ×`} href={href({ run: 0, page: 1 })} /> : null}
             {status ? <Chip value="status" tone="primary" label={`${statusLabel(status)} ×`} href={href({ status: "", tab: "all", page: 1 })} /> : null}
+            {enriched ? <Chip value="enriched" tone="primary" label="Enriched ×" href={href({ enriched: false, page: 1 })} /> : null}
+          </div>
+        ) : null}
+        {!enriched && enrichedCount > 0 ? (
+          <div class="small">
+            <a class="btn sm" href={href({ enriched: true, page: 1 })}>
+              Show only enriched leads ({count(enrichedCount)})
+            </a>
           </div>
         ) : null}
 

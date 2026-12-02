@@ -274,6 +274,15 @@ describe("enrichment through the pages", () => {
     const lead = await get(app, rita, "/leads?tab=all&lead=1");
     expect(lead).toContain("info@alphavet.com");
     expect(lead).toContain("works for Zoca");
+    // The Review list can be narrowed to the leads enrichment kept details for.
+    const all = await get(app, rita, "/leads");
+    expect(all).toContain("Show only enriched leads (2)");
+    expect(all).toContain("Delta Pets");
+    const only = await get(app, rita, "/leads?enriched=1");
+    expect(only).toContain("Alpha Vet");
+    expect(only).toContain("Beta Animal Hospital");
+    expect(only).not.toContain("Delta Pets");
+    expect(only).not.toContain("Echo Clinic");
     expect(await get(app, ann, "/settings")).toContain("enrichMonthlyCapUsd");
     await db.close();
   });
