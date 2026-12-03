@@ -76,6 +76,8 @@ describe("the live VICIdial check", () => {
     const { runId } = await importCsv(db, user, THREE);
     await decideLeads(db, { user, leadIds: [3], decision: "approve", reason: null });
     expect(await getViciState(db, config)).toMatchObject({ connected: true, waiting: 3, checked: 0, held: 0, running: false });
+    expect((await getViciState(db, config)).waitingFrom).toMatchObject([{ waiting: 3 }]);
+    expect((await getViciState(db, config)).waitingFrom[0]!.name).toBeTruthy();
 
     const calls: string[] = [];
     const started = await startViciCheck(db, config, fakeVici({ "9375550102": "1291199", "9375550103": "77" }, calls), { user });

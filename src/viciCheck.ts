@@ -51,6 +51,9 @@ export async function failInterruptedViciChecks(db: Db): Promise<void> {
 export type ViciState = {
   connected: boolean;
   waiting: number;
+  // Where the leads still to look up came from (the Octoparse task or the uploaded file), in the
+  // order they are looked up: the first one is the one being checked now.
+  waitingFrom: { name: string; runId: number; waiting: number }[];
   checked: number;
   held: number;
   // Leads blocked because their number is on one of the VICIdial lists kept as do-not-call lists.
@@ -71,11 +74,19 @@ export async function getViciState(db: Db, config: Pick<Config, "viciApi">): Pro
      FROM leads l`,
   );
   const latest = await one<ViciCheck>(db, "SELECT * FROM vici_checks ORDER BY id DESC LIMIT 1");
+  const waitingFrom = await many<{ name: string; runId: number; waiting: number }>(
+    db,
+    `SELECT s.name, r.id AS "runId", count(*)::int AS waiting
+       FROM leads l JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
+      WHERE ${WAITING}
+      GROUP BY s.name, r.id ORDER BY min(l.id)`,
+  );
   const ids = (await loadSettings(db)).viciDncListIds;
   const names = await many<{ list_id: string; name: string }>(db, "SELECT list_id, name FROM vici_list_names");
   return {
     connected: Boolean(config.viciApi),
     waiting: counts?.waiting ?? 0,
+    waitingFrom,
     checked: counts?.checked ?? 0,
     held: counts?.held ?? 0,
     dncBlocked: counts?.dnc ?? 0,

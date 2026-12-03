@@ -209,6 +209,25 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
                     Checking now: {count(vici.latest.checked)} looked up, {count(vici.latest.found)} found, {count(vici.waiting)} to go.
                   </b>{" "}
                   You can leave this page.
+                  {vici.waitingFrom.length > 0 ? (
+                    <div class="small" style="margin-top:6px">
+                      Checking leads from{" "}
+                      <a href={`/imports/${vici.waitingFrom[0]!.runId}`}>
+                        <b>{vici.waitingFrom[0]!.name.replace(/^Octoparse: /, "")}</b>
+                      </a>{" "}
+                      ({count(vici.waitingFrom[0]!.waiting)} to go)
+                      {vici.waitingFrom.length > 1 ? (
+                        <>
+                          . Next:{" "}
+                          {vici.waitingFrom
+                            .slice(1, 6)
+                            .map((from) => `${from.name.replace(/^Octoparse: /, "")} (${count(from.waiting)})`)
+                            .join(", ")}
+                          {vici.waitingFrom.length > 6 ? `, and ${count(vici.waitingFrom.length - 6)} more` : ""}
+                        </>
+                      ) : null}
+                    </div>
+                  ) : null}
                   <div style="margin-top:8px;height:6px;border-radius:999px;background:rgba(0,0,0,.08);overflow:hidden">
                     <div
                       style={`height:100%;width:${Math.round((vici.latest.checked / Math.max(1, vici.latest.checked + vici.waiting)) * 100)}%;background:var(--ok, #1A9E5C)`}
