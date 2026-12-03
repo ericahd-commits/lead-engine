@@ -6,6 +6,7 @@ import { many, one, type Db } from "./db/db.js";
 import { assertApproved, snapshotHash } from "./gate.js";
 import { normalizeDomain, normalizeEmail, normalizePhone } from "./pipeline/normalize.js";
 import { loadSettings, type Settings } from "./settings.js";
+import { DEFAULT_TOPIC, judgeTopic, topicByKey, type Topic, type TopicVerdict } from "./topics.js";
 
 export class EnrichError extends Error {}
 
@@ -110,12 +111,36 @@ export async function countEligible(db: Db, importId: number | null): Promise<nu
   return row?.n ?? 0;
 }
 
-export async function eligibleByImport(db: Db): Promise<{ id: number; name: string; n: number }[]> {
-  return await many(
+export type WaitingScrape = {
+  id: number;
+  name: string;
+  n: number;
+  // What the scraped Google category says each waiting lead is (see topics.ts): on = that kind
+  // of business, off = something else, unknown = the file gave it no category.
+  kinds: Record<TopicVerdict, number>;
+};
+
+// The waiting leads by the scrape they came from, each lead judged by its scraped category so a
+// mixed file (an upload of several cities, say) says how many of its leads are the kind wanted.
+// Enrichment has not run yet, so only the scraped category and the name can be used here.
+export async function eligibleByImport(db: Db, topic: Topic = DEFAULT_TOPIC): Promise<WaitingScrape[]> {
+  const rows = await many<{ id: number; name: string; business_name: string | null; category: string | null }>(
     db,
-    `SELECT r.id, s.name, count(*)::int AS n FROM leads l JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
-     WHERE ${ELIGIBLE} GROUP BY r.id, s.name ORDER BY r.id DESC LIMIT 100`,
+    `SELECT r.id, s.name, l.business_name, l.category FROM leads l JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
+     WHERE ${ELIGIBLE} ORDER BY r.id DESC, l.id`,
   );
+  const scrapes = new Map<number, WaitingScrape>();
+  for (const row of rows) {
+    let scrape = scrapes.get(row.id);
+    if (!scrape) {
+      if (scrapes.size >= 100) continue;
+      scrape = { id: row.id, name: row.name, n: 0, kinds: { on: 0, off: 0, unknown: 0 } };
+      scrapes.set(row.id, scrape);
+    }
+    scrape.n += 1;
+    scrape.kinds[judgeTopic(topic, { categories: [row.category], name: row.business_name })] += 1;
+  }
+  return [...scrapes.values()];
 }
 
 // Which scrapes the leads of each run came from, so a run says what it enriched.
@@ -176,19 +201,32 @@ export async function describeEnrichRun(db: Db, runId: number): Promise<{ hash: 
 // Puts eligible leads into a run that waits for an admin. Nothing is sent or spent here.
 export async function createEnrichRun(
   db: Db,
-  input: { user: User; importId: number | null; limit: number | null; auto?: boolean },
+  // kind: a topic key (topics.ts) to enrich only the leads whose scraped category, or failing
+  // that their name, says they are that kind of business. Null: every waiting lead of the choice.
+  input: { user: User; importId: number | null; limit: number | null; kind?: string | null; auto?: boolean },
 ): Promise<{ runId: number; leads: number; maxCostUsd: number }> {
   const settings = await loadSettings(db);
   // Leads with too few reviews leave the queue first, so the run is not made of them.
   await holdLowReviewLeads(db);
   const limit = input.limit && input.limit > 0 ? Math.min(input.limit, 5000) : 5000;
+  const topic = input.kind ? topicByKey(input.kind) : null;
+  if (input.kind && !topic) throw new EnrichError(`"${input.kind}" is not a kind of business this app knows.`);
   return await db.tx(async (tx) => {
-    const leads = await many<{ id: number }>(
+    const candidates = await many<{ id: number; business_name: string | null; category: string | null }>(
       tx,
-      `SELECT l.id FROM leads l WHERE ${ELIGIBLE} AND ($1::int IS NULL OR l.run_id = $1::int) ORDER BY l.id LIMIT ${limit}`,
+      `SELECT l.id, l.business_name, l.category FROM leads l WHERE ${ELIGIBLE} AND ($1::int IS NULL OR l.run_id = $1::int) ORDER BY l.id${topic ? "" : ` LIMIT ${limit}`}`,
       [input.importId],
     );
-    if (leads.length === 0) throw new EnrichError("There are no leads waiting to be enriched.");
+    const leads = topic
+      ? candidates.filter((lead) => judgeTopic(topic, { categories: [lead.category], name: lead.business_name }) === "on").slice(0, limit)
+      : candidates;
+    if (leads.length === 0) {
+      throw new EnrichError(
+        topic && candidates.length > 0
+          ? `None of the ${candidates.length} waiting lead(s) here has a scraped category that says ${topic.label}.`
+          : "There are no leads waiting to be enriched.",
+      );
+    }
     const maxCostUsd = Math.max(0.05, Math.ceil(leads.length * perLeadMaxUsd(settings) * 100) / 100 + 0.01);
     const spent = await monthSpend(tx);
     if (spent + maxCostUsd > settings.enrichMonthlyCapUsd + 1e-9) {
@@ -206,7 +244,7 @@ export async function createEnrichRun(
       run!.id,
       JSON.stringify(leads.map((lead) => lead.id)),
     ]);
-    await logAudit(tx, input.user, "enrich.requested", `enrich_run:${run!.id}`, { leads: leads.length, maxCostUsd, auto: Boolean(input.auto), reviewsPerLead: settings.enrichReviewsPerLead });
+    await logAudit(tx, input.user, "enrich.requested", `enrich_run:${run!.id}`, { leads: leads.length, maxCostUsd, auto: Boolean(input.auto), reviewsPerLead: settings.enrichReviewsPerLead, importId: input.importId, kind: topic?.key ?? null });
     return { runId: run!.id, leads: leads.length, maxCostUsd };
   });
 }

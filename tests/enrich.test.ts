@@ -7,6 +7,7 @@ import { batchCsv, createBatch, getBatchLeads } from "../src/exports.js";
 import { decideLeads } from "../src/reviews.js";
 import { createApp } from "../src/server/app.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
+import { many } from "../src/db/db.js";
 import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
 
 const ID = (letter: string) => `ChIJ${letter.repeat(23)}`;
@@ -345,4 +346,52 @@ describe("enrichment through the pages", () => {
     expect(message(await post(app, ann, "/enrich/1/cancel"))).toContain("Run cancelled");
     await db.close();
   });
+
+    // A mixed upload (several cities in one file) is "Other" by its name, so nothing told a
+    // reviewer which of its leads were beauty businesses before paying to enrich them all.
+    const MIXED =
+      "Name,Phone,Address,City,State,Zip,Category\n" +
+      "Glow Lash Studio,314-555-0101,12 Main St,St. Louis,MO,63101,Eyelash salon\n" +
+      "Iron Gym,314-555-0102,34 Oak Ave,St. Louis,MO,63102,Gym\n" +
+      "Serenity Med Spa,516-555-0103,56 Elm St,Hempstead,NY,11550,Medical clinic\n" +
+      "Grand Hotel,410-555-0104,78 Pine St,Baltimore,MD,21201,Hotel\n" +
+      "Mystery Place,951-555-0105,90 Fir St,Riverside,CA,92501,\n";
+
+    it("counts each scrape's leads as beauty, not beauty or no category, and can enrich only the beauty ones", async () => {
+      const db = await freshDb();
+      const reviewer = await addUser(db, "Rita", "reviewer");
+      const admin = await addUser(db, "Ann", "admin");
+      await saveSettings(db, MANUAL, admin.id);
+      const { runId } = await importCsv(db, reviewer, MIXED, "Referrizer Vol 2026-11-20 St. Louis + Long Island + Baltimore + Riverside");
+      const app = createApp({ db, config: testConfig(), fetchImpl: fakeApify([]).fetchImpl });
+      const rita = await signIn(app, "rita");
+
+      const page = await get(app, rita, "/enrich");
+      // The scrape is not a beauty scrape by name, yet its leads are told apart by their category:
+      // the lash studio and the med spa (by name) are beauty, the gym and the hotel are not, and
+      // the one with no category cannot be told.
+      expect(page).toContain('<span class="chip">Other</span>');
+      expect(page).toContain('<td data-kind="on">2</td>');
+      expect(page).toContain('<td data-kind="off"><strong>2</strong></td>');
+      expect(page).toContain('<td data-kind="unknown">1</td>');
+      expect(page).toContain("Only its 2 beauty leads");
+      expect(page).toContain(`/enrich?import=${runId}&amp;kind=beauty#new-run`);
+      expect(page).toContain("2 beauty by category)");
+      expect(await get(app, rita, `/enrich?import=${runId}&kind=beauty`)).toMatch(/<option value="beauty" selected(="")?>/);
+
+      // The run holds only the two beauty leads; the others stay waiting.
+      expect(message(await post(app, rita, "/enrich", { import_id: String(runId), kind: "beauty", limit: "" }))).toContain("Asked for approval to enrich 2 lead(s)");
+      const picked = await many<{ business_name: string }>(
+        db,
+        "SELECT l.business_name FROM enrich_run_leads x JOIN leads l ON l.id = x.lead_id WHERE x.run_id = 1 ORDER BY l.business_name",
+      );
+      expect(picked.map((lead) => lead.business_name)).toEqual(["Glow Lash Studio", "Serenity Med Spa"]);
+      expect(await countEligible(db, runId)).toBe(3);
+      // Asking again for the beauty leads finds none left, and says so without making a run.
+      expect(message(await post(app, rita, "/enrich", { import_id: String(runId), kind: "beauty", limit: "" }))).toContain("None of the 3 waiting lead(s) here has a scraped category that says beauty.");
+      // A kind the app does not know is refused, not treated as "all".
+      expect(message(await post(app, rita, "/enrich", { import_id: String(runId), kind: "plumbing", limit: "" }))).toContain('"plumbing" is not a kind of business this app knows.');
+      await db.close();
+    });
+
 });

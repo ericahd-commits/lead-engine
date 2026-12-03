@@ -156,6 +156,12 @@ lash, brow, skin care, med spa, spa, massage, tanning). Scrapes for anything els
 checked. The words are in `src/topics.ts`; the switch is "Check the category of beauty leads"
 in Settings.
 
+Before any of that, the Enrich page's "Waiting, by scrape" table counts every waiting lead by
+the category in its scraped file (Beauty / Not beauty / No category), whatever the scrape is
+called, so a mixed upload says how many of its leads are beauty businesses before money is
+spent on them. "Only its N beauty leads" makes a run of just those; the leads with no category
+are left for a full run, since only enrichment can read a category for them.
+
 ## Loading a batch into VICIdial (step 6)
 
 `src/viciLoad.ts`, the only place the app writes to an outside system. On an approved batch an admin names a

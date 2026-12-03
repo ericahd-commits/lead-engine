@@ -17,7 +17,7 @@ import {
 } from "../../enrich.js";
 import { many } from "../../db/db.js";
 import { loadSettings } from "../../settings.js";
-import { topicFor } from "../../topics.js";
+import { DEFAULT_TOPIC, topicByKey, topicFor } from "../../topics.js";
 import { can, idParam, need, ok, str, type App, type Deps } from "../http.js";
 import { getViciState } from "../../viciCheck.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
@@ -70,6 +70,9 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     // Which scrape each waiting lead and each run belongs to, so it is clear what is being paid for.
     const runSources = await enrichRunSources(db);
     const chosenImport = Number(c.req.query("import")) || null;
+    // "Only the beauty leads": a kind chosen from the table, carried into the form below.
+    const chosenKind = topicByKey(c.req.query("kind"))?.key ?? null;
+    const kindLabel = DEFAULT_TOPIC.label;
     const scrapeName = (name: string) => name.replace(/^Octoparse: /, "");
     const handsFree = settings.handsFree;
     const discarded = await many<Discarded>(
@@ -137,7 +140,10 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
           <div class="card flush">
             <div class="card-h">
               <h2>Waiting, by scrape</h2>
-              <span class="muted small">Which scrapes the {count(eligible)} waiting lead(s) came from. Pick one to enrich only that scrape.</span>
+              <span class="muted small">
+                Which scrapes the {count(eligible)} waiting lead(s) came from, and what the category in the scraped file says each lead is.
+                Pick a scrape to enrich all of it, or only its {kindLabel} leads.
+              </span>
             </div>
             <div class="scroll">
               <table>
@@ -146,6 +152,9 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                     <th>Scrape</th>
                     <th title="Beauty scrapes get the category check when the export batch is made. Other scrapes are not checked.">Kind</th>
                     <th>Waiting</th>
+                    <th title="Leads whose category in the scraped file (or, failing that, their name) says a beauty business.">Beauty</th>
+                    <th title="Leads whose scraped category says something else: a gym, a hotel, a medical clinic with no beauty in its name.">Not beauty</th>
+                    <th title="The file gave these leads no category, so it cannot be told until enrichment reads one from Google.">No category</th>
                     <th>Would cost at most</th>
                     <th></th>
                   </tr>
@@ -161,12 +170,25 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                       </td>
                       <td>{topicFor(item.name) ? <span class="chip ok">Beauty</span> : <span class="chip">Other</span>}</td>
                       <td>{count(item.n)}</td>
-                      <td>{usd(item.n * perLead)}</td>
+                      <td data-kind="on">{count(item.kinds.on)}</td>
+                      <td data-kind="off">{item.kinds.off > 0 ? <strong>{count(item.kinds.off)}</strong> : "0"}</td>
+                      <td data-kind="unknown">{count(item.kinds.unknown)}</td>
+                      <td>
+                        {usd(item.n * perLead)}
+                        {item.kinds.on > 0 && item.kinds.on < item.n ? <div class="tiny muted">{usd(item.kinds.on * perLead)} for the {kindLabel} leads</div> : null}
+                      </td>
                       <td class="num">
                         {can(session, "reviewer") ? (
-                          <a class="small" href={`/enrich?import=${item.id}#new-run`}>
-                            {item.id === chosenImport ? "Chosen below" : "Enrich this scrape"}
-                          </a>
+                          <div style="display:grid;gap:4px;justify-items:end">
+                            <a class="small" href={`/enrich?import=${item.id}#new-run`}>
+                              {item.id === chosenImport && !chosenKind ? "Chosen below" : "Enrich this scrape"}
+                            </a>
+                            {item.kinds.on > 0 && item.kinds.on < item.n ? (
+                              <a class="small" href={`/enrich?import=${item.id}&kind=${DEFAULT_TOPIC.key}#new-run`}>
+                                {item.id === chosenImport && chosenKind ? "Chosen below" : `Only its ${count(item.kinds.on)} ${kindLabel} leads`}
+                              </a>
+                            ) : null}
+                          </div>
                         ) : null}
                       </td>
                     </tr>
@@ -195,9 +217,19 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                     {imports.map((item) => (
                       <option value={String(item.id)} selected={item.id === chosenImport}>
                         {scrapeName(item.name)}
-                        {topicFor(item.name) ? " · beauty" : ""} · import #{item.id} ({count(item.n)})
+                        {topicFor(item.name) ? " · beauty" : ""} · import #{item.id} ({count(item.n)}
+                        {item.kinds.on < item.n ? `, ${count(item.kinds.on)} ${kindLabel} by category` : ""})
                       </option>
                     ))}
+                  </select>
+                </label>
+                <label>
+                  Which of them
+                  <select id="kind" name="kind">
+                    <option value="">All of them</option>
+                    <option value={DEFAULT_TOPIC.key} selected={chosenKind === DEFAULT_TOPIC.key}>
+                      Only the {kindLabel} leads, by the category in the scraped file
+                    </option>
                   </select>
                 </label>
                 <label>
@@ -408,9 +440,10 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     const form = c.get("form");
     const importId = Number(str(form, "import_id")) || null;
     const limit = Number(str(form, "limit")) || null;
+    const kind = str(form, "kind").trim() || null;
     // Hands-free: no per-run approval. The run is made within the monthly limit and started now.
     if ((await loadSettings(db)).handsFree) {
-      const run = await createEnrichRun(db, { user: session.user, importId, limit, auto: true });
+      const run = await createEnrichRun(db, { user: session.user, importId, limit, kind, auto: true });
       try {
         await startEnrichRun(db, config, http, { user: session.user, runId: run.runId });
       } catch (error) {
@@ -420,7 +453,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
       return ok(c, "/enrich", `Enrichment of ${count(run.leads)} lead(s) has started. It can cost up to ${usd(run.maxCostUsd)}.`);
     }
     const made = await db.tx(async (tx) => {
-      const run = await createEnrichRun(tx, { user: session.user, importId, limit });
+      const run = await createEnrichRun(tx, { user: session.user, importId, limit, kind });
       await requestApproval(tx, { user: session.user, subjectType: "enrich_run", subjectId: run.runId });
       return run;
     });

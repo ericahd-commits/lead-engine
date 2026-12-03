@@ -44,6 +44,16 @@ export function topicFor(sourceName: string | null | undefined): Topic | null {
   return TOPICS.find((topic) => topic.scrapes.test(sourceName)) ?? null;
 }
 
+// The kind of business the pipeline is after (the only one described so far). The Enrich page
+// counts every waiting lead against it, whatever its scrape is called, so a mixed file says how
+// many of its leads are that kind before any money is spent on them.
+export const DEFAULT_TOPIC: Topic = TOPICS[0]!;
+
+/** A topic by its key, for a choice made on a page ("only the beauty leads"). Null: no such topic. */
+export function topicByKey(key: string | null | undefined): Topic | null {
+  return TOPICS.find((topic) => topic.key === key) ?? null;
+}
+
 export type TopicVerdict = "on" | "off" | "unknown";
 
 const known = (value: string | null | undefined) => (value && !/^(null|undefined|none|n\/a)$/i.test(value.trim()) ? value.trim() : "");
