@@ -69,6 +69,20 @@ export async function eligibleByImport(db: Db): Promise<{ id: number; name: stri
   );
 }
 
+// Which scrapes the leads of each run came from, so a run says what it enriched.
+export async function enrichRunSources(db: Db): Promise<Map<number, { name: string; leads: number }[]>> {
+  const rows = await many<{ run_id: number; name: string; leads: number }>(
+    db,
+    `SELECT x.run_id, s.name, count(*)::int AS leads
+       FROM enrich_run_leads x JOIN leads l ON l.id = x.lead_id JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
+      WHERE x.run_id IN (SELECT id FROM enrich_runs ORDER BY id DESC LIMIT 50)
+      GROUP BY x.run_id, s.name ORDER BY x.run_id, count(*) DESC`,
+  );
+  const by = new Map<number, { name: string; leads: number }[]>();
+  for (const row of rows) by.set(row.run_id, [...(by.get(row.run_id) ?? []), { name: row.name, leads: row.leads }]);
+  return by;
+}
+
 // What this month's runs cost, counting a run that has not finished at its full limit.
 export async function monthSpend(db: Db): Promise<number> {
   const row = await one<{ usd: number | null }>(

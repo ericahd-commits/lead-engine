@@ -8,6 +8,7 @@ import {
   createEnrichRun,
   EnrichError,
   eligibleByImport,
+  enrichRunSources,
   listEnrichRuns,
   monthSpend,
   perLeadMaxUsd,
@@ -16,6 +17,7 @@ import {
 } from "../../enrich.js";
 import { many } from "../../db/db.js";
 import { loadSettings } from "../../settings.js";
+import { topicFor } from "../../topics.js";
 import { can, idParam, need, ok, str, type App, type Deps } from "../http.js";
 import { getViciState } from "../../viciCheck.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
@@ -65,6 +67,10 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
       "SELECT id, subject_id, requested_by FROM approvals WHERE subject_type = 'enrich_run' AND status = 'pending'",
     );
     const perLead = perLeadMaxUsd(settings);
+    // Which scrape each waiting lead and each run belongs to, so it is clear what is being paid for.
+    const runSources = await enrichRunSources(db);
+    const chosenImport = Number(c.req.query("import")) || null;
+    const scrapeName = (name: string) => name.replace(/^Octoparse: /, "");
     const handsFree = settings.handsFree;
     const discarded = await many<Discarded>(
       db,
@@ -127,8 +133,52 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
           </div>
         </div>
 
+        {imports.length > 0 ? (
+          <div class="card flush">
+            <div class="card-h">
+              <h2>Waiting, by scrape</h2>
+              <span class="muted small">Which scrapes the {count(eligible)} waiting lead(s) came from. Pick one to enrich only that scrape.</span>
+            </div>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Scrape</th>
+                    <th title="Beauty scrapes get the category check when the export batch is made. Other scrapes are not checked.">Kind</th>
+                    <th>Waiting</th>
+                    <th>Would cost at most</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {imports.map((item) => (
+                    <tr style={item.id === chosenImport ? "background:var(--primary-100)" : ""}>
+                      <td>
+                        <strong>{scrapeName(item.name)}</strong>
+                        <div class="tiny muted">
+                          <a href={`/imports/${item.id}`}>Import #{item.id}</a>
+                        </div>
+                      </td>
+                      <td>{topicFor(item.name) ? <span class="chip ok">Beauty</span> : <span class="chip">Other</span>}</td>
+                      <td>{count(item.n)}</td>
+                      <td>{usd(item.n * perLead)}</td>
+                      <td class="num">
+                        {can(session, "reviewer") ? (
+                          <a class="small" href={`/enrich?import=${item.id}#new-run`}>
+                            {item.id === chosenImport ? "Chosen below" : "Enrich this scrape"}
+                          </a>
+                        ) : null}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : null}
+
         {can(session, "reviewer") && eligible > 0 ? (
-          <form method="post" action="/enrich" class="card flush">
+          <form id="new-run" method="post" action="/enrich" class="card flush">
             <Csrf session={session} />
             <div class="pad" style="display:grid;gap:14px">
               <div style="display:grid;gap:2px">
@@ -143,8 +193,9 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                   <select id="import" name="import_id">
                     <option value="">All {count(eligible)} waiting leads</option>
                     {imports.map((item) => (
-                      <option value={String(item.id)}>
-                        Import #{item.id}: {item.name} ({count(item.n)})
+                      <option value={String(item.id)} selected={item.id === chosenImport}>
+                        {scrapeName(item.name)}
+                        {topicFor(item.name) ? " · beauty" : ""} · import #{item.id} ({count(item.n)})
                       </option>
                     ))}
                   </select>
@@ -201,6 +252,16 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                           <div class="tiny muted">
                             {when(run.created_at)} {run.auto ? "· started automatically" : `by ${run.requester}`}
                           </div>
+                          {runSources.get(run.id) ? (
+                            <div class="tiny" style="max-width:320px;white-space:normal">
+                              {runSources
+                                .get(run.id)!
+                                .slice(0, 4)
+                                .map((from) => `${scrapeName(from.name)} (${count(from.leads)})`)
+                                .join(", ")}
+                              {runSources.get(run.id)!.length > 4 ? `, and ${count(runSources.get(run.id)!.length - 4)} more` : ""}
+                            </div>
+                          ) : null}
                         </td>
                         <td>
                           <Chip value={run.status} label={run.status === "approved" ? "Approved, not started" : run.status === "done" ? "Done" : undefined} />

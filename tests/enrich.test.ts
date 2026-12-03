@@ -246,6 +246,9 @@ describe("enrichment through the pages", () => {
     const before = await get(app, rita, "/enrich");
     expect(before).toContain("New enrichment run");
     expect(before).toContain("All 4 waiting leads");
+    // The waiting leads are listed by the scrape they came from, and one scrape can be chosen.
+    expect(before).toContain("Waiting, by scrape");
+    expect(await get(app, rita, "/enrich?import=1")).toContain("Chosen below");
     expect(before).not.toContain("apify_test");
     expect((await post(app, vic, "/enrich")).status).toBe(403);
 
