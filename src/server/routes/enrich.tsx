@@ -18,7 +18,7 @@ import {
 } from "../../enrich.js";
 import { many } from "../../db/db.js";
 import { loadSettings } from "../../settings.js";
-import { DEFAULT_TOPIC, topicByKey, topicFor } from "../../topics.js";
+import { topicByKey, TOPICS } from "../../topics.js";
 import { can, idParam, list, need, ok, str, type App, type Deps } from "../http.js";
 import { getViciState } from "../../viciCheck.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
@@ -78,9 +78,8 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     // Which scrape each waiting lead and each run belongs to, so it is clear what is being paid for.
     const runSources = await enrichRunSources(db);
     const chosenImport = Number(c.req.query("import")) || null;
-    // "Only the beauty leads": a kind chosen from the table, carried into the form below.
+    // "Only its fitness leads": an industry chosen from the table, carried into the form below.
     const chosenKind = topicByKey(c.req.query("kind"))?.key ?? null;
-    const kindLabel = DEFAULT_TOPIC.label;
     const scrapeName = (name: string) => name.replace(/^Octoparse: /, "");
     const handsFree = settings.handsFree;
     const discarded = await many<Discarded>(
@@ -150,7 +149,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
               <h2>Waiting, by scrape</h2>
               <span class="muted small">
                 Which scrapes the {count(eligible)} waiting lead(s) came from, and what the category in the scraped file says each lead is.
-                Pick a scrape to enrich all of it, or only its {kindLabel} leads.
+                Each scrape is checked against its own industry. Pick a scrape to enrich all of it, or only the leads that fit.
               </span>
             </div>
             <div class="scroll">
@@ -158,10 +157,10 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                 <thead>
                   <tr>
                     <th>Scrape</th>
-                    <th title="Beauty scrapes get the category check when the export batch is made. Other scrapes are not checked.">Kind</th>
+                    <th title="The industry the scrape was looking for, read from its name. Mixed: the name says no single industry, so its leads are sorted by the industry each one belongs to.">Industry</th>
                     <th>Waiting</th>
-                    <th title="Leads whose category in the scraped file (or, failing that, their name) says a beauty business.">Beauty</th>
-                    <th title="Leads whose scraped category says something else: a gym, a hotel, a medical clinic with no beauty in its name.">Not beauty</th>
+                    <th title="Leads whose category in the scraped file (or, failing that, their name) says the scrape's industry. For a mixed scrape: leads that belong to any of the industries.">Fits</th>
+                    <th title="Leads whose scraped category says something else: a hotel in a beauty scrape, a pet store in a vet scrape.">Does not fit</th>
                     <th title="The file gave these leads no category, so it cannot be told until enrichment reads one from Google.">No category</th>
                     <th>Would cost at most</th>
                     <th></th>
@@ -176,14 +175,17 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                           <a href={`/imports/${item.id}`}>Import #{item.id}</a>
                         </div>
                       </td>
-                      <td>{topicFor(item.name) ? <span class="chip ok">Beauty</span> : <span class="chip">Other</span>}</td>
+                      <td>
+                        {item.topic ? <span class="chip ok">{item.topic.name}</span> : <span class="chip">Mixed</span>}
+                        {!item.topic && item.mix.length > 0 ? <div class="tiny muted">{item.mix.map((part) => `${count(part.n)} ${part.label}`).join(", ")}</div> : null}
+                      </td>
                       <td>{count(item.n)}</td>
                       <td data-kind="on">{count(item.kinds.on)}</td>
                       <td data-kind="off">{item.kinds.off > 0 ? <strong>{count(item.kinds.off)}</strong> : "0"}</td>
                       <td data-kind="unknown">{count(item.kinds.unknown)}</td>
                       <td>
                         {usd(item.n * perLead)}
-                        {item.kinds.on > 0 && item.kinds.on < item.n ? <div class="tiny muted">{usd(item.kinds.on * perLead)} for the {kindLabel} leads</div> : null}
+                        {item.kinds.on > 0 && item.kinds.on < item.n ? <div class="tiny muted">{usd(item.kinds.on * perLead)} for the ones that fit</div> : null}
                       </td>
                       <td class="num">
                         {can(session, "reviewer") ? (
@@ -191,11 +193,13 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                             <a class="small" href={`/enrich?import=${item.id}#new-run`}>
                               {item.id === chosenImport && !chosenKind ? "Chosen below" : "Enrich this scrape"}
                             </a>
-                            {item.kinds.on > 0 && item.kinds.on < item.n ? (
-                              <a class="small" href={`/enrich?import=${item.id}&kind=${DEFAULT_TOPIC.key}#new-run`}>
-                                {item.id === chosenImport && chosenKind ? "Chosen below" : `Only its ${count(item.kinds.on)} ${kindLabel} leads`}
-                              </a>
-                            ) : null}
+                            {item.mix
+                              .filter((part) => part.n < item.n)
+                              .map((part) => (
+                                <a class="small" href={`/enrich?import=${item.id}&kind=${part.key}#new-run`}>
+                                  {item.id === chosenImport && chosenKind === part.key ? "Chosen below" : `Only its ${count(part.n)} ${part.label} leads`}
+                                </a>
+                              ))}
                           </div>
                         ) : null}
                       </td>
@@ -215,7 +219,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
               <h2>Waiting, by category</h2>
               <span class="muted small">
                 The same {count(eligible)} waiting lead(s), sorted by the category in their scraped file, whatever scrape they came from.
-                The leads a {kindLabel}-only run leaves behind gather here by kind; once a kind has enough of them, tick it and enrich it
+                The leads a one-industry run leaves behind gather here by kind; once a kind has enough of them, tick it and enrich it
                 in one run. Several can be ticked together.
               </span>
             </div>
@@ -225,7 +229,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                   <tr>
                     {can(session, "reviewer") ? <th></th> : null}
                     <th>Category in the file</th>
-                    <th title="Whether this category alone says a beauty business. A lead's name can still rescue it in a beauty-only run.">Kind</th>
+                    <th title="The industry this category belongs to. Other: none of the industries the app knows. A lead's name can still rescue it in a one-industry run.">Industry</th>
                     <th>Waiting</th>
                     <th>From</th>
                     <th>Would cost at most</th>
@@ -240,7 +244,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                         </td>
                       ) : null}
                       <td>{item.key ? <strong>{item.label}</strong> : <span class="muted">No category in the file</span>}</td>
-                      <td>{item.kind === "on" ? <span class="chip ok">Beauty</span> : item.kind === "off" ? <span class="chip">Other</span> : <span class="chip">Unknown</span>}</td>
+                      <td>{item.industry ? <span class="chip ok">{item.industry}</span> : item.kind === "off" ? <span class="chip">Other</span> : <span class="chip">Unknown</span>}</td>
                       <td>{count(item.n)}</td>
                       <td class="small muted">{count(item.scrapes)} scrape(s)</td>
                       <td>{usd(item.n * perLead)}</td>
@@ -288,8 +292,8 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                     {imports.map((item) => (
                       <option value={String(item.id)} selected={item.id === chosenImport}>
                         {scrapeName(item.name)}
-                        {topicFor(item.name) ? " · beauty" : ""} · import #{item.id} ({count(item.n)}
-                        {item.kinds.on < item.n ? `, ${count(item.kinds.on)} ${kindLabel} by category` : ""})
+                        {item.topic ? ` · ${item.topic.label}` : ""} · import #{item.id} ({count(item.n)}
+                        {item.kinds.on < item.n && item.mix.length > 0 ? `, ${item.mix.map((part) => `${count(part.n)} ${part.label}`).join(", ")} by category` : ""})
                       </option>
                     ))}
                   </select>
@@ -298,9 +302,11 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                   Which of them
                   <select id="kind" name="kind">
                     <option value="">All of them</option>
-                    <option value={DEFAULT_TOPIC.key} selected={chosenKind === DEFAULT_TOPIC.key}>
-                      Only the {kindLabel} leads, by the category in the scraped file
-                    </option>
+                    {TOPICS.map((topic) => (
+                      <option value={topic.key} selected={chosenKind === topic.key}>
+                        Only the {topic.label} leads, by the category in the scraped file
+                      </option>
+                    ))}
                   </select>
                 </label>
                 <label>

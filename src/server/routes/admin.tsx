@@ -139,10 +139,11 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
               <input type="hidden" name="categoryCheckShown" value="1" />
               <input type="checkbox" name="categoryCheck" value="1" checked={settings.categoryCheck} style="margin-top:3px" />
               <span>
-                <b>Check the category of beauty leads.</b> When an export batch is made, leads from a beauty scrape whose
-                Google category is not beauty related (a gym, a hotel, a medical clinic) are put into a separate batch, which
-                is not sent for approval by itself. Scrapes for other kinds of business are not checked. Switched off, every
-                approved lead goes into the one batch.
+                <b>Check each lead's category against its scrape.</b> When an export batch is made, leads whose Google
+                category is not what their scrape was looking for (a hotel in a beauty scrape, a pet store in a vet scrape)
+                are put into a separate batch, which is not sent for approval by itself. Covers beauty, fitness, pet care,
+                wellness, home services and medical imaging scrapes; a scrape whose name says none of them is not checked.
+                Switched off, every approved lead goes into the one batch.
               </span>
             </label>
             <label>

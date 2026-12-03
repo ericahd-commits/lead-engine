@@ -6,7 +6,7 @@ import { many, one, type Db } from "./db/db.js";
 import { assertApproved, snapshotHash } from "./gate.js";
 import { normalizeDomain, normalizeEmail, normalizePhone } from "./pipeline/normalize.js";
 import { loadSettings, type Settings } from "./settings.js";
-import { DEFAULT_TOPIC, judgeTopic, topicByKey, type Topic, type TopicVerdict } from "./topics.js";
+import { industryOf, judgeTopic, topicByKey, topicFor, TOPICS, type Topic, type TopicVerdict } from "./topics.js";
 
 export class EnrichError extends Error {}
 
@@ -115,15 +115,23 @@ export type WaitingScrape = {
   id: number;
   name: string;
   n: number;
-  // What the scraped Google category says each waiting lead is (see topics.ts): on = that kind
-  // of business, off = something else, unknown = the file gave it no category.
+  // The industry the scrape was looking for, read from its name (topics.ts). Null: a mixed file.
+  topic: Topic | null;
+  // What the scraped Google category says each waiting lead is: on = it fits the scrape's
+  // industry (for a mixed file: it fits one of the industries), off = it is something else,
+  // unknown = the file gave it no category.
   kinds: Record<TopicVerdict, number>;
+  // The fitting leads by industry, largest first. One entry for a scrape with an industry;
+  // for a mixed file, one for each industry found in it.
+  mix: { key: string; label: string; name: string; n: number }[];
 };
 
-// The waiting leads by the scrape they came from, each lead judged by its scraped category so a
-// mixed file (an upload of several cities, say) says how many of its leads are the kind wanted.
-// Enrichment has not run yet, so only the scraped category and the name can be used here.
-export async function eligibleByImport(db: Db, topic: Topic = DEFAULT_TOPIC): Promise<WaitingScrape[]> {
+// The waiting leads by the scrape they came from, each lead judged by its scraped category
+// against the industry its own scrape was looking for (4 Dec 2026: every industry, not only
+// beauty). A mixed file (an upload of several cities, say) has no industry of its own, so its
+// leads are sorted by the industry each one belongs to. Enrichment has not run yet, so only the
+// scraped category and the name can be used here.
+export async function eligibleByImport(db: Db): Promise<WaitingScrape[]> {
   const rows = await many<{ id: number; name: string; business_name: string | null; category: string | null }>(
     db,
     `SELECT r.id, s.name, l.business_name, l.category FROM leads l JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
@@ -134,12 +142,21 @@ export async function eligibleByImport(db: Db, topic: Topic = DEFAULT_TOPIC): Pr
     let scrape = scrapes.get(row.id);
     if (!scrape) {
       if (scrapes.size >= 100) continue;
-      scrape = { id: row.id, name: row.name, n: 0, kinds: { on: 0, off: 0, unknown: 0 } };
+      scrape = { id: row.id, name: row.name, n: 0, topic: topicFor(row.name), kinds: { on: 0, off: 0, unknown: 0 }, mix: [] };
       scrapes.set(row.id, scrape);
     }
     scrape.n += 1;
-    scrape.kinds[judgeTopic(topic, { categories: [row.category], name: row.business_name })] += 1;
+    const lead = { categories: [row.category], name: row.business_name };
+    const industry = scrape.topic ?? industryOf(lead);
+    // With no industry found, any topic tells whether the lead has a category at all.
+    const verdict = scrape.topic ? judgeTopic(scrape.topic, lead) : industry ? "on" : judgeTopic(TOPICS[0]!, lead) === "unknown" ? "unknown" : "off";
+    scrape.kinds[verdict] += 1;
+    if (verdict !== "on" || !industry) continue;
+    const entry = scrape.mix.find((item) => item.key === industry.key);
+    if (entry) entry.n += 1;
+    else scrape.mix.push({ key: industry.key, label: industry.label, name: industry.name, n: 1 });
   }
+  for (const scrape of scrapes.values()) scrape.mix.sort((a, b) => b.n - a.n || a.name.localeCompare(b.name));
   return [...scrapes.values()];
 }
 
@@ -155,25 +172,32 @@ export type WaitingCategory = {
   label: string;
   n: number;
   scrapes: number;
+  // on = the category belongs to one of the industries (named in industry), off = to none of
+  // them, unknown = the leads have no category.
   kind: TopicVerdict;
+  industry: string | null;
 };
 
 // Every waiting lead sorted by the category in its scraped file, whatever scrape it came from.
-// Asked for on 3 Dec 2026: the leads a beauty-only run leaves behind gather here by kind, and a
+// Asked for on 3 Dec 2026: the leads a one-industry run leaves behind gather here by kind, and a
 // kind with enough of them is enriched in one run from this table.
-export async function eligibleByCategory(db: Db, topic: Topic = DEFAULT_TOPIC): Promise<WaitingCategory[]> {
+export async function eligibleByCategory(db: Db): Promise<WaitingCategory[]> {
   const rows = await many<{ key: string; label: string | null; n: number; scrapes: number }>(
     db,
     `SELECT ${CATEGORY_KEY_SQL} AS key, min(btrim(l.category)) AS label, count(*)::int AS n, count(DISTINCT l.run_id)::int AS scrapes
        FROM leads l WHERE ${ELIGIBLE} GROUP BY 1 ORDER BY 3 DESC, 1`,
   );
-  return rows.map((row) => ({
-    key: row.key,
-    label: row.label ?? "",
-    n: row.n,
-    scrapes: row.scrapes,
-    kind: judgeTopic(topic, { categories: [row.label], name: null }),
-  }));
+  return rows.map((row) => {
+    const industry = industryOf({ categories: [row.label], name: null });
+    return {
+      key: row.key,
+      label: row.label ?? "",
+      n: row.n,
+      scrapes: row.scrapes,
+      kind: industry ? "on" : row.key ? "off" : "unknown",
+      industry: industry?.name ?? null,
+    };
+  });
 }
 
 // Which scrapes the leads of each run came from, so a run says what it enriched.

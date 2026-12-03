@@ -3,7 +3,7 @@ import { createBatch, getBatch, getBatchLeads } from "../src/exports.js";
 import { notEligible, notFit } from "../src/notFit.js";
 import { decideLeads } from "../src/reviews.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
-import { judgeTopic, topicFor } from "../src/topics.js";
+import { industryOf, judgeTopic, topicFor } from "../src/topics.js";
 import { addUser, freshDb, importCsv } from "./helpers.js";
 
 const CSV =
@@ -15,13 +15,50 @@ const CSV =
   "Mystery Place,416-555-0105,90 Fir St,Toronto,ON,M5V 1A5,\n";
 
 describe("the category check", () => {
-  it("knows a beauty scrape by its name, and leaves other scrapes alone", () => {
+  it("knows the industry of a scrape by its name, and leaves a mixed scrape alone", () => {
     for (const name of ["Octoparse: Beauty Salon – CA", "Octoparse: Lash / Brow – CA", "Octoparse: Hair Salon / Barber – CA", "Octoparse: Med Spa – CA", "Octoparse: Spa / Massage – CA"]) {
       expect(topicFor(name)?.key, name).toBe("beauty");
     }
-    for (const name of ["Octoparse: Plumbing – CA", "Octoparse: Referrizer Vet 2026-11-09 VET-P1-T05 Dallas-Fort Worth", "Octoparse: Fitness / Gym – CA", "Test source", null]) {
+    for (const [name, key] of [
+      ["Octoparse: Plumbing – CA", "home"],
+      ["Octoparse: Referrizer HVAC Verified Gaps 2026-10-27 Pacific", "home"],
+      ["Octoparse: Referrizer Vet 2026-11-09 VET-P1-T05 Dallas-Fort Worth", "pets"],
+      ["Octoparse: Pet Grooming – CA", "pets"],
+      ["Octoparse: Fitness / Gym – CA", "fitness"],
+      ["Octoparse: Personal Training – CA", "fitness"],
+      ["Octoparse: Pilates / Barre – CA", "fitness"],
+      ["Octoparse: Chiropractic – CA", "wellness"],
+      ["Octoparse: Weight Loss – CA", "wellness"],
+      ["Octoparse: Referrizer Imaging 2026-11-09 IMG-P1-T15 Denver", "imaging"],
+    ] as const) {
+      expect(topicFor(name)?.key, name).toBe(key);
+    }
+    for (const name of ["Octoparse: Booking CRM Leads Pilot 2026-11-10", "Test source", null]) {
       expect(topicFor(name), String(name)).toBeNull();
     }
+  });
+
+  it("judges each industry by its own categories, and sorts a lead of a mixed file by industry", () => {
+    const fits = (scrape: string, category: string, name = "Some Business") => judgeTopic(topicFor(scrape)!, { categories: [category], name });
+    expect(fits("Referrizer Vet", "Veterinarian")).toBe("on");
+    expect(fits("Referrizer Vet", "Pet groomer")).toBe("on");
+    expect(fits("Referrizer Vet", "Pet supply store")).toBe("off");
+    expect(fits("Referrizer Vet", "Veterans center")).toBe("off");
+    expect(fits("Personal Training – CA", "Personal trainer")).toBe("on");
+    expect(fits("Personal Training – CA", "Fitness equipment wholesaler")).toBe("off");
+    expect(fits("Personal Training – CA", "Hotel")).toBe("off");
+    expect(fits("HVAC – CA", "Air conditioning contractor")).toBe("on");
+    expect(fits("HVAC – CA", "Heating equipment supplier")).toBe("off");
+    expect(fits("Chiropractic – CA", "Chiropractor")).toBe("on");
+    expect(fits("Referrizer Imaging", "X-ray lab")).toBe("on");
+    expect(fits("Referrizer Imaging", "Medical clinic")).toBe("off");
+    expect(fits("Referrizer Imaging", "Medical clinic", "Denver Imaging Center")).toBe("on");
+    expect(industryOf({ categories: ["Gym"], name: "Iron Gym" })?.key).toBe("fitness");
+    expect(industryOf({ categories: ["Plumber"], name: "X" })?.key).toBe("home");
+    // Two industries share massage; sorted by industry it counts as beauty.
+    expect(industryOf({ categories: ["Massage therapist"], name: "X" })?.key).toBe("beauty");
+    expect(industryOf({ categories: ["Hotel"], name: "Grand Hotel" })).toBeNull();
+    expect(industryOf({ categories: [null], name: "Glow Lash Studio" })).toBeNull();
   });
 
   it("judges a lead by its Google category, with the name as a second chance", () => {
@@ -88,16 +125,16 @@ describe("the category check", () => {
     await db.close();
   });
 
-  it("does nothing when it is switched off, or when the scrape is not a beauty scrape", async () => {
+  it("does nothing when it is switched off, or when the name of the scrape says no industry", async () => {
     const db = await freshDb();
     const rita = await addUser(db, "Rita", "reviewer");
     const ann = await addUser(db, "Ann", "admin");
     const approveAll = async (source: string) => {
-      const { runId } = await importCsv(db, rita, CSV.replace(/416-555-01/g, source === "Octoparse: Plumbing – CA" ? "416-555-02" : "416-555-01"), source);
+      const { runId } = await importCsv(db, rita, CSV.replace(/416-555-01/g, source === "Octoparse: Booking CRM Leads Pilot" ? "416-555-02" : "416-555-01"), source);
       const ids = (await db.query<{ id: number }>("SELECT id FROM leads WHERE run_id = $1 ORDER BY id", [runId])).rows.map((row) => row.id);
       await decideLeads(db, { user: rita, leadIds: ids, decision: "approve", reason: null });
     };
-    await approveAll("Octoparse: Plumbing – CA");
+    await approveAll("Octoparse: Booking CRM Leads Pilot");
     const plumbing = await createBatch(db, { user: rita, name: "Plumbing", targetRef: null, runId: null });
     expect(plumbing).toMatchObject({ leadCount: 5, other: null });
     expect((await getBatch(db, plumbing.batchId)).topic_json).toBeNull();

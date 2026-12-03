@@ -144,26 +144,31 @@ found there, in any list, holds the lead back as "already in VICIdial", with the
 
 ## The category check (step 6)
 
-When an export batch is made, leads from a beauty scrape are checked against their Google
-category (the one enrichment read, and the one in the scraped file; the business name is a
-second chance). Leads that are not beauty related go into a second batch named
-"... (not beauty related)". That batch stays a draft: it is not sent for approval by itself, and
+When an export batch is made, each lead is checked against the industry its scrape was looking
+for, by its Google category (the one enrichment read, and the one in the scraped file; the
+business name is a second chance). Leads that do not fit go into a second batch named after the
+industry, "... (not beauty related)" or "... (not pet care related)". That batch stays a draft: it is not sent for approval by itself, and
 a person asks for approval on it if they want that file too. The batch page says what the check
 found. A lead with no category cannot be checked and stays in the main batch.
 
-A scrape counts as a beauty scrape when its name says so (beauty, salon, hair, barber, nail,
-lash, brow, skin care, med spa, spa, massage, tanning). Scrapes for anything else are not
-checked. The words are in `src/topics.ts`; the switch is "Check the category of beauty leads"
+The industry is read from the scrape's name. Six are described: beauty (salon, hair, barber,
+nail, lash, brow, skin care, med spa, spa, massage, tanning), fitness (gym, personal training,
+yoga, pilates, barre, dance, martial arts, gymnastics), pet care (vet, pet, animal, dog),
+wellness (chiropractic, recovery, holistic, weight loss, acupuncture), home services (HVAC,
+plumbing, heating, air conditioning) and medical imaging. A scrape whose name says none of them
+(a mixed file) is not checked. The words, and the Google categories that count for each
+industry, are in `src/topics.ts`; the switch is "Check each lead's category against its scrape"
 in Settings.
 
 Before any of that, the Enrich page's "Waiting, by scrape" table counts every waiting lead by
-the category in its scraped file (Beauty / Not beauty / No category), whatever the scrape is
-called, so a mixed upload says how many of its leads are beauty businesses before money is
-spent on them. "Only its N beauty leads" makes a run of just those; the leads with no category
-are left for a full run, since only enrichment can read a category for them.
+the category in its scraped file (Fits / Does not fit / No category) against the scrape's own
+industry, before money is spent on them. A mixed upload has no industry of its own, so it shows
+how many of its leads belong to each industry instead. "Only its N beauty leads" (or fitness,
+pet care, ...) makes a run of just those; the leads with no category are left for a full run,
+since only enrichment can read a category for them.
 
 Under it, "Waiting, by category" sorts the same waiting leads by the category in their scraped
-file, across every scrape (Gym 412, Hotel 88, ...). The leads a beauty-only run leaves behind
+file, across every scrape (Gym 412, Hotel 88, ...). The leads a one-industry run leaves behind
 gather there by kind; when a kind has enough of them, tick it (several at once if wanted) and
 "Enrich the ticked categories" makes one run of them. A long list is folded to the categories
 with five leads or more.

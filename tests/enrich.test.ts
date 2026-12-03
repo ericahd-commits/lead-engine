@@ -357,7 +357,7 @@ describe("enrichment through the pages", () => {
       "Grand Hotel,410-555-0104,78 Pine St,Baltimore,MD,21201,Hotel\n" +
       "Mystery Place,951-555-0105,90 Fir St,Riverside,CA,92501,\n";
 
-    it("counts each scrape's leads as beauty, not beauty or no category, and can enrich only the beauty ones", async () => {
+    it("counts a mixed scrape's leads by industry, and can enrich only the ones of one industry", async () => {
       const db = await freshDb();
       const reviewer = await addUser(db, "Rita", "reviewer");
       const admin = await addUser(db, "Ann", "admin");
@@ -367,16 +367,20 @@ describe("enrichment through the pages", () => {
       const rita = await signIn(app, "rita");
 
       const page = await get(app, rita, "/enrich");
-      // The scrape is not a beauty scrape by name, yet its leads are told apart by their category:
-      // the lash studio and the med spa (by name) are beauty, the gym and the hotel are not, and
-      // the one with no category cannot be told.
-      expect(page).toContain('<span class="chip">Other</span>');
-      expect(page).toContain('<td data-kind="on">2</td>');
-      expect(page).toContain('<td data-kind="off"><strong>2</strong></td>');
+      // The name of the scrape says no industry, so its leads are sorted by their own: the lash
+      // studio and the med spa (by name) are beauty, the gym is fitness, the hotel is none of the
+      // industries, and the one with no category cannot be told.
+      expect(page).toContain('<span class="chip">Mixed</span>');
+      expect(page).toContain('<div class="tiny muted">2 beauty, 1 fitness</div>');
+      expect(page).toContain('<td data-kind="on">3</td>');
+      expect(page).toContain('<td data-kind="off"><strong>1</strong></td>');
       expect(page).toContain('<td data-kind="unknown">1</td>');
       expect(page).toContain("Only its 2 beauty leads");
       expect(page).toContain(`/enrich?import=${runId}&amp;kind=beauty#new-run`);
-      expect(page).toContain("2 beauty by category)");
+      expect(page).toContain("Only its 1 fitness leads");
+      expect(page).toContain(`/enrich?import=${runId}&amp;kind=fitness#new-run`);
+      expect(page).toContain("2 beauty, 1 fitness by category)");
+      expect(page).toContain("Only the pet care leads, by the category in the scraped file");
       expect(await get(app, rita, `/enrich?import=${runId}&kind=beauty`)).toMatch(/<option value="beauty" selected(="")?>/);
 
       // The run holds only the two beauty leads; the others stay waiting.
@@ -392,7 +396,8 @@ describe("enrichment through the pages", () => {
       // be made of the ticked categories together.
       const left = await get(app, rita, "/enrich");
       expect(left).toContain("Waiting, by category");
-      expect(left).toMatch(/<tr data-category="gym">[\s\S]*?<strong>Gym<\/strong>[\s\S]*?<span class="chip">Other<\/span><\/td><td>1<\/td><td class="small muted">1 scrape\(s\)<\/td>/);
+      expect(left).toMatch(/<tr data-category="gym">[\s\S]*?<strong>Gym<\/strong>[\s\S]*?<span class="chip ok">Fitness<\/span><\/td><td>1<\/td><td class="small muted">1 scrape\(s\)<\/td>/);
+      expect(left).toMatch(/<tr data-category="hotel">[\s\S]*?<span class="chip">Other<\/span>/);
       expect(left).toMatch(/<tr data-category="hotel">/);
       expect(left).toMatch(/<tr data-category="">[\s\S]*?No category in the file/);
       expect(left).not.toMatch(/<tr data-category="eyelash salon">/);
