@@ -44,6 +44,18 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
     // Octoparse); until a task has been looked at, its cell says so and the page looks again.
     const checking = config.octoparseApiKey && !failure && !busy ? await refreshScrapeDays(db, http, config.octoparseApiKey, tasks) : false;
     const days = await scrapeDays(db);
+    // Sorted by the day of the scrape, newest first unless ?sort=oldest. Tasks without a day
+    // come last either way, and tasks of the same day keep Octoparse's order.
+    const oldestFirst = c.req.query("sort") === "oldest";
+    tasks = tasks
+      .map((task, at) => ({ task, at, on: days.get(task.taskId)?.scrapedOn ?? "" }))
+      .sort((a, b) => {
+        if (a.on === b.on) return a.at - b.at;
+        if (!a.on) return 1;
+        if (!b.on) return -1;
+        return (a.on < b.on ? -1 : 1) * (oldestFirst ? 1 : -1);
+      })
+      .map((item) => item.task);
 
     return render(
       c,
@@ -100,7 +112,11 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                     <tr>
                       <th>Task</th>
                       <th>Group</th>
-                      <th title="The day Octoparse collected the rows, read from the rows themselves. A task that ran over several days shows the day it started.">Scraped</th>
+                      <th title="The day Octoparse collected the rows, read from the rows themselves. A task that ran over several days shows the day it started.">
+                        <a href={oldestFirst ? "/scrape" : "/scrape?sort=oldest"} style="color:inherit;white-space:nowrap" title={oldestFirst ? "Oldest first. Click for newest first." : "Newest first. Click for oldest first."}>
+                          Scraped {oldestFirst ? "↑" : "↓"}
+                        </a>
+                      </th>
                       <th>Pulled</th>
                       <th></th>
                     </tr>
