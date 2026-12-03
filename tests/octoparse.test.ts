@@ -130,6 +130,23 @@ describe("pulling from Octoparse through the pages", () => {
     expect(page).toContain("Checking");
     await scrapeDaysIdle();
     expect(await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: rita.cookie } })).text()).toContain("Not in the rows");
+    // A reviewer ticks the task as completed; everyone sees who did it. Unticking clears it.
+    const tick = (who: { cookie: string; csrf: string }, done: boolean) => {
+      const body = new FormData();
+      body.set("_csrf", who.csrf);
+      body.set("task_id", "t1");
+      body.set("task_name", "Google Maps gyms Dayton");
+      if (done) body.set("done", "1");
+      return app.request(`http://${HOST}/scrape/done`, { method: "POST", body, headers: { host: HOST, cookie: who.cookie, origin: `https://${HOST}`, referer: `https://${HOST}/scrape` } });
+    };
+    expect((await tick(vic, true)).status).toBe(403);
+    expect((await tick(rita, true)).status).toBe(303);
+    const ticked = await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: vic.cookie } })).text();
+    expect(ticked).toContain("by Rita");
+    expect(ticked).toContain("Not in the rows");
+    expect((await tick(rita, false)).status).toBe(303);
+    expect(await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: vic.cookie } })).text()).not.toContain("by Rita");
+    expect((await db.query<{ action: string }>("SELECT action FROM audit_log WHERE action LIKE 'octoparse.task_%' ORDER BY id")).rows.map((row) => row.action)).toEqual(["octoparse.task_completed", "octoparse.task_reopened"]);
     // Refresh makes the app read the scrape dates again.
     const refreshForm = new FormData();
     refreshForm.set("_csrf", rita.csrf);

@@ -1,6 +1,6 @@
 import { getTaskInputs, listTasks, OctoparseError, type FetchLike, type OctoparseTask } from "../../adapters/octoparse.js";
 import { latestPulls, startPull, type PullJob } from "../../pulls.js";
-import { forgetScrapeDays, refreshScrapeDays, scrapeDays } from "../../scrapeDays.js";
+import { forgetScrapeDays, markTaskDone, refreshScrapeDays, scrapeDays } from "../../scrapeDays.js";
 import { can, need, ok, str, type App, type Deps } from "../http.js";
 import { count, Csrf, day, Page, render } from "../views.js";
 
@@ -135,6 +135,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                 <table id="tasks">
                   <thead>
                     <tr>
+                      <th title="Tick a task when it has been dealt with, so the others using the app can see it. It changes nothing else.">Done</th>
                       <th>Task</th>
                       <th>Group</th>
                       <th title="The day Octoparse collected the rows, read from the rows themselves. A task that ran over several days shows the day it started.">
@@ -148,15 +149,44 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                   </thead>
                   <tbody>
                     {tasks.map((task) => (
-                      <tr>
-                        <td style="font-weight:600">{task.taskName}</td>
+                      <tr style={days.get(task.taskId)?.doneAt ? "background:var(--soft)" : ""}>
+                        <td>
+                          {can(session, "reviewer") ? (
+                            <form method="post" action="/scrape/done" class="inline">
+                              <Csrf session={session} />
+                              <input type="hidden" name="task_id" value={task.taskId} />
+                              <input type="hidden" name="task_name" value={task.taskName} />
+                              <input type="hidden" name="sort" value={oldestFirst ? "oldest" : ""} />
+                              <input
+                                type="checkbox"
+                                name="done"
+                                value="1"
+                                checked={Boolean(days.get(task.taskId)?.doneAt)}
+                                onchange="this.form.submit()"
+                                aria-label={`Completed: ${task.taskName}`}
+                                title={days.get(task.taskId)?.doneAt ? "Completed. Untick to reopen." : "Tick when this task has been dealt with."}
+                              />
+                            </form>
+                          ) : (
+                            <input type="checkbox" checked={Boolean(days.get(task.taskId)?.doneAt)} disabled aria-label={`Completed: ${task.taskName}`} />
+                          )}
+                        </td>
+                        <td style="font-weight:600">
+                          {task.taskName}
+                          {days.get(task.taskId)?.doneAt ? (
+                            <div class="tiny" style="font-weight:400;color:var(--ok)">
+                              Completed {day(days.get(task.taskId)!.doneAt)}
+                              {days.get(task.taskId)!.doneBy ? ` by ${days.get(task.taskId)!.doneBy}` : ""}
+                            </div>
+                          ) : null}
+                        </td>
                         <td class="muted">{task.group || "—"}</td>
                         <td class="small" style="white-space:nowrap">
                           {days.get(task.taskId)?.scrapedOn ? (
                             day(`${days.get(task.taskId)!.scrapedOn}T00:00:00Z`)
                           ) : (
                             <span class="muted">
-                              {!days.has(task.taskId)
+                              {!days.get(task.taskId)?.checked
                                 ? checking
                                   ? "Checking…"
                                   : "—"
@@ -272,6 +302,18 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
     need(c, "viewer");
     await forgetScrapeDays(db);
     return ok(c, "/scrape", "Reading the tasks and their scrape dates from Octoparse again. It takes about half a minute; the page updates by itself.");
+  });
+
+  // The Done tick: a note for the people using the app. An unticked box sends no "done" field.
+  app.post("/scrape/done", async (c) => {
+    const session = need(c, "reviewer");
+    const form = c.get("form");
+    const taskId = str(form, "task_id");
+    if (!taskId) throw new OctoparseError("Choose a task.");
+    const taskName = str(form, "task_name") || taskId;
+    const done = str(form, "done") === "1";
+    await markTaskDone(db, { user: session.user, taskId, taskName, done });
+    return ok(c, str(form, "sort") === "oldest" ? "/scrape?sort=oldest" : "/scrape", done ? `"${taskName}" is marked as completed.` : `"${taskName}" is no longer marked as completed.`);
   });
 
   app.post("/scrape", async (c) => {

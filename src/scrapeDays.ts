@@ -1,4 +1,5 @@
 import { OctoparseError, taskScrapeDay, type FetchLike, type OctoparseTask } from "./adapters/octoparse.js";
+import { logAudit } from "./audit.js";
 import { many, type Db } from "./db/db.js";
 
 // When each Octoparse task was scraped, for the Scrape page (asked for by Ericah on 2 Dec 2026).
@@ -7,7 +8,10 @@ import { many, type Db } from "./db/db.js";
 // rows or no day is looked at again after ten minutes, because it is probably about to run, and
 // the Refresh button on the page (forgetScrapeDays) makes every task due at once.
 
-export type ScrapeDay = { scrapedOn: string | null; rowsTotal: number | null };
+// "Completed" is a tick a person sets on the Scrape page so the others can see a task has been
+// dealt with (asked for by Ericah on 3 Dec 2026). It is a note between people: nothing in the
+// app or in Octoparse reads it or changes because of it.
+export type ScrapeDay = { scrapedOn: string | null; rowsTotal: number | null; checked: boolean; doneAt: Date | null; doneBy: string | null };
 
 const FRESH_HOURS = 6;
 const FRESH_MINUTES_WITHOUT_DAY = 10;
@@ -29,8 +33,23 @@ export async function forgetScrapeDays(db: Db): Promise<void> {
 }
 
 export async function scrapeDays(db: Db): Promise<Map<string, ScrapeDay>> {
-  const rows = await many<{ task_id: string; scraped_on: string | null; rows_total: number | null }>(db, "SELECT task_id, scraped_on, rows_total FROM octoparse_tasks");
-  return new Map(rows.map((row) => [row.task_id, { scrapedOn: row.scraped_on, rowsTotal: row.rows_total }]));
+  const rows = await many<{ task_id: string; scraped_on: string | null; rows_total: number | null; checked: boolean; done_at: Date | null; done_by: string | null }>(
+    db,
+    `SELECT t.task_id, t.scraped_on, t.rows_total, t.checked_at > 'epoch' OR t.scraped_on IS NOT NULL AS checked, t.done_at, u.name AS done_by
+       FROM octoparse_tasks t LEFT JOIN users u ON u.id = t.done_by`,
+  );
+  return new Map(rows.map((row) => [row.task_id, { scrapedOn: row.scraped_on, rowsTotal: row.rows_total, checked: row.checked, doneAt: row.done_at, doneBy: row.done_by }]));
+}
+
+/** Ticks or unticks a task as completed. */
+export async function markTaskDone(db: Db, input: { user: { id: number; email: string }; taskId: string; taskName: string; done: boolean }): Promise<void> {
+  // A task the date check has not reached yet gets its row here, still due for that check.
+  await db.query(
+    `INSERT INTO octoparse_tasks (task_id, checked_at, done_at, done_by) VALUES ($1, 'epoch', CASE WHEN $2 THEN now() END, CASE WHEN $2 THEN $3::int END)
+     ON CONFLICT (task_id) DO UPDATE SET done_at = EXCLUDED.done_at, done_by = EXCLUDED.done_by`,
+    [input.taskId, input.done, input.user.id],
+  );
+  await logAudit(db, input.user, input.done ? "octoparse.task_completed" : "octoparse.task_reopened", `task:${input.taskId}`, { taskName: input.taskName });
 }
 
 /**
