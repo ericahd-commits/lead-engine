@@ -2,12 +2,12 @@ import { describe, expect, it } from "vitest";
 import type { FetchLike } from "../src/adapters/octoparse.js";
 import { decideApproval, requestApproval } from "../src/approvals.js";
 import { testConfig } from "../src/config.js";
-import { collectEnrichRun, countEligible, createEnrichRun, getEnrichRun, judge, monthSpend, sameName, startEnrichRun } from "../src/enrich.js";
+import { collectEnrichRun, countEligible, createEnrichRun, getEnrichRun, holdLowReviewLeads, judge, monthSpend, sameName, startEnrichRun } from "../src/enrich.js";
 import { batchCsv, createBatch, getBatchLeads } from "../src/exports.js";
 import { decideLeads } from "../src/reviews.js";
 import { createApp } from "../src/server/app.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
-import { addUser, freshDb, importCsv } from "./helpers.js";
+import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
 
 const ID = (letter: string) => `ChIJ${letter.repeat(23)}`;
 
@@ -233,6 +233,42 @@ describe("enrichment through the pages", () => {
   };
   const get = async (app: App, who: { cookie: string }, path: string) => await (await app.request(`http://${HOST}${path}`, { headers: { host: HOST, cookie: who.cookie } })).text();
   const message = (response: Response) => decodeURIComponent((response.headers.get("location") ?? "").replace(/\+/g, " "));
+
+  it("keeps a lead with fewer than 9 Google reviews out of enrichment, and says why", async () => {
+    const db = await freshDb();
+    const rita = await addUser(db, "Rita", "reviewer");
+    const ann = await addUser(db, "Ann", "admin");
+    const { runId } = await importCsv(
+      db,
+      rita,
+      "Name,Phone,City,State,Reviews\n" +
+        "Busy Salon,937-555-0201,Dayton,OH,\"1,492\"\n" +
+        "Nine Salon,937-555-0202,Dayton,OH,9\n" +
+        "Quiet Salon,937-555-0203,Dayton,OH,8\n" +
+        "New Salon,937-555-0204,Dayton,OH,0\n" +
+        "Unknown Salon,937-555-0205,Dayton,OH,null\n",
+    );
+    expect(await countEligible(db, null)).toBe(5);
+    expect(await holdLowReviewLeads(db)).toBe(2);
+    expect(await leadStatuses(db, runId)).toEqual([
+      { name: "Busy Salon", status: "in_review", reason: null },
+      { name: "Nine Salon", status: "in_review", reason: null },
+      { name: "Quiet Salon", status: "rejected", reason: "Fewer than 9 Google reviews (it has 8)." },
+      { name: "New Salon", status: "rejected", reason: "Fewer than 9 Google reviews (it has 0)." },
+      // The row does not say, so it cannot be told before enrichment.
+      { name: "Unknown Salon", status: "in_review", reason: null },
+    ]);
+    expect(await countEligible(db, null)).toBe(3);
+    // A lead a reviewer approves anyway is not rejected again, and 0 switches the rule off.
+    await db.query("UPDATE leads SET status = 'approved', status_reason = NULL WHERE business_name = 'Quiet Salon'");
+    await db.query("UPDATE leads SET status = 'in_review', status_reason = NULL WHERE business_name = 'New Salon'");
+    await saveSettings(db, { ...DEFAULT_SETTINGS, enrichMinReviews: 0 }, ann.id);
+    expect(await holdLowReviewLeads(db)).toBe(0);
+    await saveSettings(db, DEFAULT_SETTINGS, ann.id);
+    expect(await holdLowReviewLeads(db)).toBe(1);
+    expect((await leadStatuses(db, runId)).map((lead) => lead.status)).toEqual(["in_review", "in_review", "approved", "rejected", "in_review"]);
+    await db.close();
+  });
 
   it("asks, shows the cost to the admin, starts on approval and shows the results", async () => {
     const { db } = await setup();

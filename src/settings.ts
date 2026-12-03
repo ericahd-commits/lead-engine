@@ -35,6 +35,9 @@ const settingsSchema = z.object({
   // How many of each place's newest Google reviews enrichment reads, for the review columns of
   // the export (owner responses, recent and bad reviews). 0 reads none. Each review costs money.
   enrichReviewsPerLead: z.number().int().min(0).max(500),
+  // A lead needs at least this many Google reviews to be enriched (asked for by Ericah on
+  // 3 Dec 2026: 9 or more). A lead with fewer is rejected with that reason. 0 switches it off.
+  enrichMinReviews: z.number().int().min(0).max(10000),
   // Hands-free (decided 2 Dec 2026): enrichment starts by itself within the monthly cap, leads
   // that passed every check are approved without a reviewer, and the export batch is prepared.
   // The one approval left is an admin's, on the batch.
@@ -86,6 +89,7 @@ export const DEFAULT_SETTINGS: Settings = {
   enrichMaxPerLeadUsd: 0.012,
   // The lead team's own Apify task read 100 reviews per place.
   enrichReviewsPerLead: 100,
+  enrichMinReviews: 9,
   // Off until an admin ticks it in Settings, so the first automatic spend is a person's choice.
   handsFree: false,
   autoApprove: true,

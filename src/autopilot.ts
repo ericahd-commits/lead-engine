@@ -4,7 +4,7 @@ import { ApprovalError, requestApproval } from "./approvals.js";
 import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
 import { many, one, type Db } from "./db/db.js";
-import { collectEnrichRun, countEligible, createEnrichRun, EnrichError, monthSpend, perLeadMaxUsd, startEnrichRun } from "./enrich.js";
+import { collectEnrichRun, countEligible, createEnrichRun, EnrichError, holdLowReviewLeads, monthSpend, perLeadMaxUsd, startEnrichRun } from "./enrich.js";
 import { createBatch, ExportError } from "./exports.js";
 import { GateError } from "./gate.js";
 import { loadSettings } from "./settings.js";
@@ -56,9 +56,11 @@ export async function pipelineTick(db: Db, config: Config, fetchImpl: FetchLike)
     }
 
     const settings = await loadSettings(db);
+    // The minimum-reviews rule keeps leads out of enrichment, whoever starts the run.
+    await holdLowReviewLeads(db);
     // Review. It spends nothing and sends nothing out, so it has its own switch and runs whether
     // or not hands-free is on.
-    if (settings.autoApprove) result.approved = await reviewByRule(db);
+    if (settings.autoApprove) result.approved = await reviewByRule(db, settings.enrichMinReviews);
     if (!settings.handsFree) return result;
     const who = await actor(db);
     if (!who) return result;
@@ -151,7 +153,7 @@ export const CLOSED_REASON = "Google lists this business as permanently closed."
  * from the Rejected tab). Left for a person: leads someone asked for more information on.
  * Returns how many were approved.
  */
-async function reviewByRule(db: Db): Promise<number> {
+async function reviewByRule(db: Db, minReviews: number): Promise<number> {
   const READY = `l.status = 'in_review' AND l.phone_e164 IS NOT NULL AND l.vici_checked_at IS NOT NULL
          AND NOT EXISTS (SELECT 1 FROM audit_decisions d WHERE d.lead_id = l.id AND d.decision = 'needs_info')`;
   const closed = await many<{ id: number }>(
@@ -163,6 +165,18 @@ async function reviewByRule(db: Db): Promise<number> {
   );
   if (closed.length > 0) {
     await logAudit(db, "system", "autopilot.leads_rejected", null, { count: closed.length, reason: CLOSED_REASON, leads: closed.map((row) => row.id) });
+  }
+  // The minimum-reviews rule again, now with the count Google itself returned (the scraped row
+  // may not have had one, or it changed).
+  if (minReviews > 0) {
+    const few = await many<{ id: number }>(
+      db,
+      `UPDATE leads l SET status = 'rejected', status_reason = 'Fewer than ${minReviews} Google reviews (it has ' || e.reviews_count || ').', updated_at = now()
+         FROM lead_enrichment e
+        WHERE e.lead_id = l.id AND ${READY} AND e.outcome = 'matched' AND e.reviews_count < ${minReviews}
+        RETURNING l.id`,
+    );
+    if (few.length > 0) await logAudit(db, "system", "autopilot.leads_rejected", null, { count: few.length, reason: `Fewer than ${minReviews} Google reviews.`, leads: few.map((row) => row.id) });
   }
   const approved = await many<{ id: number }>(
     db,

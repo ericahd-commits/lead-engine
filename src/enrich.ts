@@ -56,6 +56,37 @@ const ELIGIBLE = `l.status IN ('in_review', 'approved')
   AND NOT EXISTS (SELECT 1 FROM enrich_run_leads x JOIN enrich_runs r ON r.id = x.run_id
                   WHERE x.lead_id = l.id AND r.status IN ('awaiting_approval', 'approved', 'running'))`;
 
+// The number of Google reviews in the scraped row, read from the columns the scrapers use for it
+// (Octoparse's Google Maps template calls it "Reviews"; seen on the live account on 3 Dec 2026).
+// NULL when the file has no such column or the cell is not a whole number, so it cannot be told.
+const SCRAPED_REVIEWS = `(SELECT CASE WHEN v.text ~ '^[[:space:]]*[0-9][0-9,]{0,8}[[:space:]]*$' THEN replace(btrim(v.text), ',', '')::int END
+    FROM raw_records w,
+         LATERAL (SELECT coalesce(w.payload_json->>'Reviews', w.payload_json->>'Review_count', w.payload_json->>'Reviews_count',
+                                  w.payload_json->>'reviewsCount', w.payload_json->>'GOOGLE_REVIEWSCOUNT') AS text) v
+   WHERE w.id = l.source_record_id)`;
+
+export const fewReviewsReason = (min: number, has: number) => `Fewer than ${min} Google reviews (it has ${has}).`;
+
+/**
+ * The minimum-reviews rule, before any money is spent: a lead waiting for enrichment whose
+ * scraped row says it has fewer Google reviews than the minimum is rejected with that reason
+ * (a reviewer can still approve it from the Rejected tab). A lead whose row does not say is left
+ * alone; it is judged after enrichment, by the count Google returns. Returns how many were rejected.
+ */
+export async function holdLowReviewLeads(db: Db): Promise<number> {
+  const min = (await loadSettings(db)).enrichMinReviews;
+  if (min <= 0) return 0;
+  const held = await many<{ id: number }>(
+    db,
+    `UPDATE leads l SET status = 'rejected', status_reason = 'Fewer than ${min} Google reviews (it has ' || x.reviews || ').', updated_at = now()
+       FROM (SELECT l.id, ${SCRAPED_REVIEWS} AS reviews FROM leads l WHERE l.status = 'in_review' AND ${ELIGIBLE}) x
+      WHERE x.id = l.id AND x.reviews < ${min}
+      RETURNING l.id`,
+  );
+  if (held.length > 0) await logAudit(db, "system", "enrich.few_reviews_rejected", null, { count: held.length, minReviews: min, leads: held.map((row) => row.id) });
+  return held.length;
+}
+
 export async function countEligible(db: Db, importId: number | null): Promise<number> {
   const row = await one<{ n: number }>(db, `SELECT count(*)::int AS n FROM leads l WHERE ${ELIGIBLE} AND ($1::int IS NULL OR l.run_id = $1::int)`, [importId]);
   return row?.n ?? 0;
@@ -130,6 +161,8 @@ export async function createEnrichRun(
   input: { user: User; importId: number | null; limit: number | null; auto?: boolean },
 ): Promise<{ runId: number; leads: number; maxCostUsd: number }> {
   const settings = await loadSettings(db);
+  // Leads with too few reviews leave the queue first, so the run is not made of them.
+  await holdLowReviewLeads(db);
   const limit = input.limit && input.limit > 0 ? Math.min(input.limit, 5000) : 5000;
   return await db.tx(async (tx) => {
     const leads = await many<{ id: number }>(

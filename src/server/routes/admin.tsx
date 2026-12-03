@@ -112,6 +112,10 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
                 Enrichment: Google reviews read per lead (0 for none, $0.0005 each)
                 <input id="reviews" type="number" name="enrichReviewsPerLead" value={String(settings.enrichReviewsPerLead)} min="0" max="500" step="1" required />
               </label>
+              <label>
+                Enrichment: fewest Google reviews a lead needs (0 for no minimum)
+                <input id="minreviews" type="number" name="enrichMinReviews" value={String(settings.enrichMinReviews)} min="0" max="10000" step="1" required />
+              </label>
             </div>
             <label style="display:flex;gap:10px;align-items:flex-start">
               <input type="hidden" name="handsFreeShown" value="1" />
@@ -232,6 +236,7 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
       enrichMonthlyCapUsd: str(form, "enrichMonthlyCapUsd") ? Number(str(form, "enrichMonthlyCapUsd")) : current.enrichMonthlyCapUsd,
       enrichMaxPerLeadUsd: str(form, "enrichMaxPerLeadUsd") ? Number(str(form, "enrichMaxPerLeadUsd")) : current.enrichMaxPerLeadUsd,
       enrichReviewsPerLead: str(form, "enrichReviewsPerLead") !== "" ? Number(str(form, "enrichReviewsPerLead")) : current.enrichReviewsPerLead,
+      enrichMinReviews: str(form, "enrichMinReviews") !== "" ? Number(str(form, "enrichMinReviews")) : current.enrichMinReviews,
       // An unticked box is not sent, so the hidden field says the box was on the form.
       handsFree: "handsFreeShown" in form ? "handsFree" in form : current.handsFree,
       autoApprove: "autoApproveShown" in form ? "autoApprove" in form : current.autoApprove,

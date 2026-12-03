@@ -45,7 +45,7 @@ const ALPHA = {
 };
 const ITEMS = [
   ALPHA,
-  { title: "Beta Animal Hospital", address: "40 Oak Ave, Dayton, OH 45402", placeId: ID("B"), totalScore: 5, reviewsCount: 0, reviews: [] },
+  { title: "Beta Animal Hospital", address: "40 Oak Ave, Dayton, OH 45402", placeId: ID("B"), totalScore: 5, reviewsCount: 12, reviews: [] },
   { title: "Gone Grooming", address: "3 Ash St, Dayton, OH 45402", placeId: ID("G"), permanentlyClosed: true },
 ];
 
@@ -148,6 +148,12 @@ describe("hands-free", () => {
       ["Gone Grooming", "rejected"],
     ]);
     expect((await db.query("SELECT status_reason FROM leads WHERE business_name = 'Gone Grooming'")).rows).toEqual([{ status_reason: "Google lists this business as permanently closed." }]);
+    // The minimum-reviews rule after enrichment: a lead back in review whose Google count is under 9 is rejected, not approved.
+    await db.query("UPDATE lead_enrichment SET reviews_count = 3 WHERE lead_id = (SELECT id FROM leads WHERE business_name = 'Gone Grooming')");
+    await db.query("UPDATE lead_enrichment SET permanently_closed = false WHERE lead_id = (SELECT id FROM leads WHERE business_name = 'Gone Grooming')");
+    await db.query("UPDATE leads SET status = 'in_review', status_reason = NULL WHERE business_name = 'Gone Grooming'");
+    expect((await pipelineTick(db, config, fetchImpl)).approved).toBe(0);
+    expect((await db.query("SELECT status, status_reason FROM leads WHERE business_name = 'Gone Grooming'")).rows).toEqual([{ status: "rejected", status_reason: "Fewer than 9 Google reviews (it has 3)." }]);
     expect((await db.query<{ status: string }>("SELECT status FROM export_batches")).rows).toEqual([{ status: "awaiting_approval" }]);
     await expect(downloadBatch(db, config, { user: admin, batchId: 1 })).rejects.toThrow("not been approved");
 
