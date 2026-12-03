@@ -7,6 +7,18 @@ import { count, Csrf, day, Page, render } from "../views.js";
 // While a pull is running the page looks again every 6 seconds, so the progress moves by itself.
 const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 6000);";
 
+// The search box hides the task rows that do not hold every word typed (task name, group, dates).
+// What was typed is kept in the browser tab, so it survives the page looking again by itself.
+const SEARCH_SCRIPT =
+  "(function(){var q=document.getElementById('tq'),n=document.getElementById('tqn');if(!q)return;" +
+  "var rows=[].slice.call(document.querySelectorAll('#tasks tbody tr'));" +
+  "function f(){var words=q.value.toLowerCase().split(/\\s+/).filter(Boolean),shown=0;" +
+  "rows.forEach(function(r){var t=r.textContent.toLowerCase(),ok=words.every(function(w){return t.indexOf(w)>=0});r.style.display=ok?'':'none';if(ok)shown++});" +
+  "n.textContent=words.length?(shown?shown+' of '+rows.length+' shown':'No task matches'):'';" +
+  "try{sessionStorage.setItem('tq',q.value)}catch(e){}}" +
+  "try{q.value=sessionStorage.getItem('tq')||''}catch(e){}" +
+  "q.addEventListener('input',f);f()})();";
+
 const progress = (job: PullJob) =>
   job.rows_total ? `${count(job.rows_fetched)} of ${count(job.rows_total)} rows` : job.rows_fetched ? `${count(job.rows_fetched)} rows so far` : "starting";
 
@@ -107,7 +119,11 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
               <div class="empty">The connected Octoparse account has no tasks.</div>
             ) : (
               <div class="scroll">
-                <table>
+                <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 24px;border-bottom:1px solid var(--line)">
+                  <input id="tq" type="search" placeholder="Search tasks by name, e.g. vet or Dallas" aria-label="Search tasks" autocomplete="off" style="flex:1;min-width:220px;max-width:420px" />
+                  <span id="tqn" class="muted small" aria-live="polite"></span>
+                </div>
+                <table id="tasks">
                   <thead>
                     <tr>
                       <th>Task</th>
@@ -184,6 +200,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                     ))}
                   </tbody>
                 </table>
+                <script dangerouslySetInnerHTML={{ __html: SEARCH_SCRIPT }} />
               </div>
             )}
           </div>
