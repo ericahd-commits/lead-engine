@@ -178,11 +178,16 @@ runs only with `EXTERNAL_WRITES_ENABLED=true`, the batch's admin approval still 
   has is not added; that lead is marked `in_vici`. A lead VICIdial will not take is marked rejected with the reason.
 - Standard fields: phone, street, city, state, ZIP, email, owner name, `vendor_lead_code` = `LE<lead id>`. The
   business name and Google details go to the list's custom fields by label (`business`, `website`,
-  `googlestars`, `googlereviewscount`, `Last30Days`, `1StarReviews`, `GmapLink`, or a field named like an export
-  column). A list without those fields gets the standard fields only.
+  `googlestars`, `googlereviewscount`, `Last30Days`, `1StarReviews`, `category`, `GmapLink`, or a field named
+  like an export column).
+- A list that lacks any of those eight fields gets them added, through the API (`update_list` with
+  `custom_fields_add=Y`, one call per field), before the first lead is sent; the batch page says which ones
+  beforehand. A list that already holds the same value under another label (`googlerating`) is left alone. For
+  this the API user needs the "Custom Fields Modify" option as well; without it the load stops before any lead
+  is sent and says so.
 - The result per lead is kept on `export_batch_leads`. A load that stops half way leaves the batch approved;
   starting it again sends only the leads not yet sent. A list kept as a do-not-call list is refused.
-- The API user needs `modify_leads` = 1 and user level 8. Not yet run against the live dialer (2 Dec 2026).
+- The API user needs `modify_leads` = 1, `modify_lists` = 1, "Custom Fields Modify" and user level 8.
 
 ## Enrichment (step 4)
 

@@ -1,5 +1,5 @@
 import type { FetchLike } from "./adapters/octoparse.js";
-import { ViciError, viciAddLead, viciAllLists, viciListCustomFields, viciListInfo, viciNumber, type ViciApi, type ViciList } from "./adapters/vicidial.js";
+import { ViciError, viciAddLead, viciAddListCustomField, viciAllLists, viciListCustomFields, viciListInfo, viciNumber, type ViciApi, type ViciList } from "./adapters/vicidial.js";
 import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
 import { many, type Db } from "./db/db.js";
@@ -64,6 +64,30 @@ const BY_NAME = new Map(SOURCES.map((header) => [plain(header), header]));
 
 const sourceFor = (label: string): string | null => ALIASES[plain(label)] ?? BY_NAME.get(plain(label)) ?? null;
 
+// The custom fields every list should have, named as the team's own lists name them (list
+// 400003, read 2 Dec 2026). A list that lacks one gets it added, through the API, before the
+// first lead is sent (asked for on 3 Dec 2026: no list set-up by hand). A list that already has
+// a field for the same value under another label (googlerating for googlestars, say) is left as
+// it is.
+export type WantedField = { label: string; name: string; source: string; size: number };
+const WANTED: WantedField[] = [
+  { label: "business", name: "Business", source: "GOOGLE_TITLE", size: 40 },
+  { label: "website", name: "Website", source: "WEBSITE", size: 40 },
+  { label: "googlestars", name: "Google stars", source: "GOOGLE_TOTALSCORE", size: 10 },
+  { label: "googlereviewscount", name: "Google reviews count", source: "GOOGLE_REVIEWSCOUNT", size: 10 },
+  { label: "Last30Days", name: "Reviews in the last 30 days", source: "NUMBER_OF_REVIEWS_IN_LAST_30_DAYS", size: 10 },
+  { label: "1StarReviews", name: "1 star reviews", source: "NUMBER_OF_ONE_STAR_REVIEWS", size: 10 },
+  { label: "category", name: "Google category", source: "GOOGLE_CATEGORYNAME", size: 40 },
+  { label: "GmapLink", name: "Google Maps link", source: "GMAP_LINK", size: 60 },
+].filter((field) => SOURCES.includes(field.source));
+
+/** The wanted fields a list does not have, by value: a field under any label that gets the same value counts. */
+export function missingFields(listFields: string[]): WantedField[] {
+  const have = new Set(listFields.map(plain));
+  const covered = new Set(listFields.map(sourceFor).filter(Boolean));
+  return WANTED.filter((field) => !have.has(plain(field.label)) && !covered.has(field.source));
+}
+
 // VICIdial's own fields that are filled, with what goes in them. Shown to the admin before a load.
 const STANDARD: [string, string][] = [
   ["phone_number", "phone, ten digits"],
@@ -85,6 +109,8 @@ export type LoadPlan = {
   filled: [string, string][];
   // Custom fields of the list this app has nothing for.
   empty: string[];
+  // Fields the app wants that the list lacks; they are added before the first lead is sent.
+  missing: WantedField[];
 };
 
 // The lists are read from VICIdial at most once every five minutes.
@@ -128,7 +154,7 @@ export async function planViciLoad(db: Db, fetchImpl: FetchLike, api: ViciApi, l
       if (source) filled.push([field, source]);
       else empty.push(field);
     }
-    return { listId, listName: info.name, campaignId: info.campaignId, standard: STANDARD, filled, empty };
+    return { listId, listName: info.name, campaignId: info.campaignId, standard: STANDARD, filled, empty, missing: missingFields(fields) };
   } catch (error) {
     if (error instanceof ViciError) throw new ViciLoadError(error.message);
     throw error;
@@ -209,11 +235,11 @@ export async function startViciLoad(
   config: Pick<Config, "viciApi" | "externalWritesEnabled" | "requireSecondApprover">,
   fetchImpl: FetchLike,
   input: { user: User; batchId: number; listId: string },
-): Promise<{ leads: number; plan: LoadPlan }> {
+): Promise<{ leads: number; plan: LoadPlan; fieldsAdded: string[] }> {
   assertExternalWritesEnabled(config);
   const api = config.viciApi;
   if (!api) throw new ViciLoadError("VICIdial is not connected.");
-  const plan = await planViciLoad(db, fetchImpl, api, input.listId);
+  let plan = await planViciLoad(db, fetchImpl, api, input.listId);
   const batchId = input.batchId;
 
   const { approvalId, backTo, skip } = await db.tx(async (tx) => {
@@ -250,6 +276,39 @@ export async function startViciLoad(
     await logAudit(tx, input.user, "export.vici_load_started", `export_batch:${batchId}`, { listId: plan.listId, listName: plan.listName, approvalId: approval.id, leads: check.leadCount });
     return { approvalId: approval.id, backTo: batch.status, skip };
   });
+
+  // The list gets the custom fields it lacks before the first lead is sent, so every value has
+  // somewhere to go. This is the first write to VICIdial, so it comes after every check on the
+  // batch above. A refusal puts the batch back as it was and says what to turn on.
+  const fieldsAdded: string[] = [];
+  if (plan.missing.length > 0) {
+    const have = plan.filled.length + plan.empty.length;
+    try {
+      for (const [at, field] of plan.missing.entries()) {
+        await viciAddListCustomField(fetchImpl, api, { listId: plan.listId, label: field.label, name: field.name, size: field.size, rank: have + at + 1 });
+        fieldsAdded.push(field.label);
+      }
+      await logAudit(db, input.user, "export.vici_fields_added", `export_batch:${batchId}`, { listId: plan.listId, fields: fieldsAdded });
+      // Read the list again, so the new fields are filled from the first lead on.
+      plan = await planViciLoad(db, fetchImpl, api, input.listId);
+      const still = plan.missing.map((field) => field.label);
+      if (still.length > 0) throw new ViciError(`VICIdial said it added ${still.join(", ")} to list ${plan.listId}, but the list still does not show them. Check the list in VICIdial, then load again.`);
+    } catch (error) {
+      const message = error instanceof ViciError || error instanceof ViciLoadError
+        ? `${error.message}${fieldsAdded.length > 0 && !(error instanceof ViciLoadError) ? ` (${fieldsAdded.join(", ")} were added before it stopped.)` : ""} No lead was sent.`
+        : "Something went wrong on our side, and it has been logged.";
+      if (fieldsAdded.length > 0 && !(error instanceof ViciLoadError)) {
+        await logAudit(db, input.user, "export.vici_fields_added", `export_batch:${batchId}`, { listId: plan.listId, fields: fieldsAdded, stoppedAt: message });
+      }
+      await db.query("UPDATE export_batches SET status = $2, result_json = (result_json - 'backTo') || $3::jsonb WHERE id = $1 AND status = 'running'", [
+        batchId,
+        backTo,
+        JSON.stringify({ lastError: message }),
+      ]);
+      if (error instanceof ViciError) throw new ViciLoadError(message);
+      throw error;
+    }
+  }
 
   const leads = await getBatchLeads(db, batchId);
   const rows = batchRows(leads, await getBatchOriginals(db, batchId));
@@ -308,5 +367,5 @@ export async function startViciLoad(
   })();
   inFlight.add(work);
   void work.finally(() => inFlight.delete(work));
-  return { leads: leads.length - done.size, plan };
+  return { leads: leads.length - done.size, plan, fieldsAdded };
 }

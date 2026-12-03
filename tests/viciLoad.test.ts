@@ -5,7 +5,7 @@ import { testConfig } from "../src/config.js";
 import { one, type Db } from "../src/db/db.js";
 import { createBatch, downloadBatch } from "../src/exports.js";
 import { decideLeads } from "../src/reviews.js";
-import { loadTargets, planViciLoad, releaseInterruptedViciLoads, startViciLoad, viciLoadsIdle } from "../src/viciLoad.js";
+import { loadTargets, missingFields, planViciLoad, releaseInterruptedViciLoads, startViciLoad, viciLoadsIdle } from "../src/viciLoad.js";
 import { taskLoads } from "../src/scrapeDays.js";
 import type { User } from "../src/auth.js";
 import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
@@ -20,8 +20,11 @@ const CSV =
   "Gamma Salon,937-555-0103,9 Elm Rd,Dayton,OH,45402,\n";
 
 // A stand-in for the dialer. Beta's number is already there; Gamma's is one VICIdial will not take.
-function fakeVici(options: { failAt?: number } = {}): { fetchImpl: FetchLike; added: Record<string, string>[] } {
+function fakeVici(options: { failAt?: number; refuseFields?: boolean } = {}): { fetchImpl: FetchLike; added: Record<string, string>[]; fields: Record<string, string>[] } {
   const added: Record<string, string>[] = [];
+  const fields: Record<string, string>[] = [];
+  // The list's custom fields, which grow as the app adds the ones it wants.
+  const listFields = ["business", "website", "googlestars", "fbadlink", "GmapLink"];
   let adds = 0;
   const fetchImpl: FetchLike = async (url) => {
     const query = new URL(String(url)).searchParams;
@@ -29,7 +32,15 @@ function fakeVici(options: { failAt?: number } = {}): { fetchImpl: FetchLike; ad
     if (fn === "list_info") {
       return new Response(query.get("list_id") === "400003" ? "400003|Gyms Ohio|C005|N||2026-12-01 10:34:05|2099-12-31|0|" : `ERROR: list_info LIST DOES NOT EXIST: |leadengine|${query.get("list_id")}`, { status: 200 });
     }
-    if (fn === "list_custom_fields") return new Response("400003|Gyms Ohio|C005|N|||business website googlestars fbadlink GmapLink", { status: 200 });
+    if (fn === "list_custom_fields") return new Response(`400003|Gyms Ohio|C005|N|||${listFields.join(" ")}`, { status: 200 });
+    if (fn === "update_list") {
+      fields.push(Object.fromEntries(query));
+      if (options.refuseFields) {
+        return new Response("NOTICE: update_list USER DOES NOT HAVE PERMISSION TO MODIFY CUSTOM FIELDS, THIS IS AN OPTIONAL FIELD - leadengine|400003||0", { status: 200 });
+      }
+      listFields.push(query.get("field_label")!);
+      return new Response(`NOTICE: update_list ADD CUSTOM FIELD COMMAND SENT - leadengine|400003|${query.get("field_label")}|TEXT|SUCCESS: Field added|`, { status: 200 });
+    }
     expect(fn).toBe("add_lead");
     adds += 1;
     if (options.failAt === adds) return new Response("down", { status: 502 });
@@ -39,7 +50,7 @@ function fakeVici(options: { failAt?: number } = {}): { fetchImpl: FetchLike; ad
     if (phone === "9375550103") return new Response(`ERROR: add_lead INVALID PHONE NUMBER PREFIX - ${phone}|leadengine`, { status: 200 });
     return new Response(`SUCCESS: add_lead LEAD HAS BEEN ADDED - ${phone}|leadengine|400003|193715|-5\nNOTICE: add_lead CUSTOM FIELDS VALUES ADDED - ${phone}|193715|400003`, { status: 200 });
   };
-  return { fetchImpl, added };
+  return { fetchImpl, added, fields };
 }
 
 async function batch(db: Db, reviewer: User): Promise<{ batchId: number; runId: number }> {
@@ -76,9 +87,10 @@ describe("loading a batch into VICIdial", () => {
     const reviewer = await addUser(db, "Rita", "reviewer");
     const admin = await addUser(db, "Ann", "admin");
     const { batchId, runId } = await batch(db, reviewer);
-    const { fetchImpl, added } = fakeVici();
+    const { fetchImpl, added, fields } = fakeVici();
 
-    // Reading the list changes nothing and shows where the fields go.
+    // Reading the list changes nothing and shows where the fields go, and which fields the list
+    // still lacks for the values the app sends.
     const plan = await planViciLoad(db, fetchImpl, api, "400003");
     expect(plan).toMatchObject({ listId: "400003", listName: "Gyms Ohio", campaignId: "C005", empty: ["fbadlink"] });
     expect(plan.filled).toEqual([
@@ -87,6 +99,11 @@ describe("loading a batch into VICIdial", () => {
       ["googlestars", "GOOGLE_TOTALSCORE"],
       ["GmapLink", "GMAP_LINK"],
     ]);
+    expect(plan.missing.map((field) => field.label)).toEqual(["googlereviewscount", "Last30Days", "1StarReviews", "category"]);
+    expect(fields).toHaveLength(0);
+    // A list that holds the same value under another label is not given a second field for it.
+    expect(missingFields(["Business_Name", "googlerating", "reviewscount", "GoogleCategory"]).map((field) => field.label)).toEqual(["website", "Last30Days", "1StarReviews", "GmapLink"]);
+    expect(missingFields(["business", "website", "googlestars", "googlereviewscount", "Last30Days", "1StarReviews", "category", "GmapLink"])).toEqual([]);
     await expect(planViciLoad(db, fetchImpl, api, "123")).rejects.toThrow("VICIdial has no list 123");
     // 999901 is one of the lists kept as do-not-call lists.
     await expect(planViciLoad(db, fetchImpl, api, "999901")).rejects.toThrow("do-not-call list");
@@ -98,7 +115,26 @@ describe("loading a batch into VICIdial", () => {
     expect(added).toHaveLength(0);
 
     await decideApproval(db, ON, { user: admin, approvalId, approve: true });
-    expect((await startViciLoad(db, ON, fetchImpl, { user: admin, batchId, listId: "400003" })).leads).toBe(3);
+    // An API user without "Custom Fields Modify" is told so before any lead goes; the batch is untouched.
+    const refusing = fakeVici({ refuseFields: true });
+    await expect(startViciLoad(db, ON, refusing.fetchImpl, { user: admin, batchId, listId: "400003" })).rejects.toThrow(
+      'the API user does not have the "Custom Fields Modify" option',
+    );
+    expect(refusing.added).toHaveLength(0);
+    expect(refusing.fields).toHaveLength(1);
+
+    // The missing fields are added to the list first, one call each, ranked after the fields it has.
+    const started = await startViciLoad(db, ON, fetchImpl, { user: admin, batchId, listId: "400003" });
+    expect(started.leads).toBe(3);
+    expect(started.fieldsAdded).toEqual(["googlereviewscount", "Last30Days", "1StarReviews", "category"]);
+    expect(fields.map((call) => [call.function, call.custom_fields_add, call.list_id, call.field_label, call.field_type, call.field_rank])).toEqual([
+      ["update_list", "Y", "400003", "googlereviewscount", "TEXT", "6"],
+      ["update_list", "Y", "400003", "Last30Days", "TEXT", "7"],
+      ["update_list", "Y", "400003", "1StarReviews", "TEXT", "8"],
+      ["update_list", "Y", "400003", "category", "TEXT", "9"],
+    ]);
+    expect(started.plan.missing).toEqual([]);
+    expect(started.plan.filled.map(([field]) => field)).toContain("category");
     await viciLoadsIdle();
 
     expect(added).toHaveLength(3);

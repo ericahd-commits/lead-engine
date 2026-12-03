@@ -455,6 +455,12 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                   </dd>
                   <dt>Custom fields left empty</dt>
                   <dd>{plan.empty.length > 0 ? plan.empty.join(" · ") : "None"}</dd>
+                  <dt>Custom fields added first</dt>
+                  <dd>
+                    {plan.missing.length > 0
+                      ? `${plan.missing.map((field) => `${field.label} ← ${field.source}`).join(" · ")}. The list lacks these, so they are added to it before the first lead is sent. The API user needs VICIdial's "Custom Fields Modify" option for that.`
+                      : "None needed: the list already has a field for every value the app sends."}
+                  </dd>
                 </dl>
                 {config.externalWritesEnabled ? (
                   <form method="post" action={`/exports/${batch.id}/load-vici`} style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
@@ -616,7 +622,11 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const session = need(c, "admin");
     const batchId = idParam(c);
     const started = await startViciLoad(db, config, http, { user: session.user, batchId, listId: str(c.get("form"), "list") });
-    return ok(c, `/exports/${batchId}`, `Loading ${count(started.leads)} lead(s) into VICIdial list ${started.plan.listId} "${started.plan.listName}" has started.`);
+    return ok(
+      c,
+      `/exports/${batchId}`,
+      `${started.fieldsAdded.length > 0 ? `Added ${started.fieldsAdded.length} custom field(s) to the list first (${started.fieldsAdded.join(", ")}). ` : ""}Loading ${count(started.leads)} lead(s) into VICIdial list ${started.plan.listId} "${started.plan.listName}" has started.`,
+    );
   });
 
   app.post("/exports/:id/download", async (c) => {

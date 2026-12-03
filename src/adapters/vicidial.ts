@@ -115,6 +115,42 @@ export async function viciAddLead(fetchImpl: FetchLike, api: ViciApi, fields: Re
   return { result: "refused", leadId: null, note: reason };
 }
 
+export type ViciNewField = { listId: string; label: string; name: string; size: number; rank: number };
+
+// Adds one custom field to a list, through update_list (NON-AGENT_API document updated
+// 2026-11-02; custom_fields_add exists since 2021). The user needs user level 8, "modify lists"
+// and the "Custom Fields Modify" option. Answers seen in the document:
+//   NOTICE: update_list ADD CUSTOM FIELD COMMAND SENT - 6666|1101|new_field|TEXT|SUCCESS: Field added|
+//   NOTICE: update_list ADD CUSTOM FIELD COMMAND SENT - 6666|1101|new_field|TEXT|ERROR: Field not added|
+//   NOTICE: update_list USER DOES NOT HAVE PERMISSION TO MODIFY CUSTOM FIELDS, THIS IS AN OPTIONAL FIELD - ...
+//   NOTICE: update_list REQUIRED CUSTOM FIELDS VARIABLES ARE MISSING, FIELD NOT ADDED, ...
+//   ERROR: update_list USER DOES NOT HAVE PERMISSION TO UPDATE LISTS - 6666
+//   ERROR: update_list NOT AN ALLOWED LIST ID - 98762
+// Anything but a clear "Field added" is thrown, so no lead is sent to a list that cannot hold
+// its values.
+export async function viciAddListCustomField(fetchImpl: FetchLike, api: ViciApi, field: ViciNewField): Promise<void> {
+  const text = await call(fetchImpl, api, {
+    function: "update_list",
+    list_id: field.listId,
+    custom_fields_add: "Y",
+    field_label: field.label,
+    field_name: field.name,
+    field_size: String(field.size),
+    field_type: "TEXT",
+    field_rank: String(field.rank),
+  });
+  if (/SUCCESS: Field added/i.test(text)) return;
+  const what = `the custom field "${field.label}" to list ${field.listId}`;
+  if (/PERMISSION TO MODIFY CUSTOM FIELDS/i.test(text)) {
+    throw new ViciError(`VICIdial would not add ${what}: the API user does not have the "Custom Fields Modify" option. Turn it on for that user in VICIdial (Users > Modify User), or add the field to the list by hand, then load again.`);
+  }
+  if (/PERMISSION TO UPDATE LISTS/i.test(text)) {
+    throw new ViciError(`VICIdial would not add ${what}: the API user does not have "modify lists" enabled. Turn it on for that user in VICIdial, or add the field to the list by hand, then load again.`);
+  }
+  const line = text.split(/\r?\n/).find((entry) => /ERROR|NOTICE/i.test(entry)) ?? text;
+  throw new ViciError(`VICIdial did not add ${what}: ${line.split(" - ")[0]!.replace(/^(ERROR|NOTICE):\s*(update_list)?\s*/i, "").slice(0, 160)}. Add it by hand in VICIdial, then load again.`);
+}
+
 export async function viciLeadSearch(fetchImpl: FetchLike, api: ViciApi, phone: string): Promise<{ found: boolean; leadIds: string[] }> {
   const text = await call(fetchImpl, api, { function: "lead_search", phone_number: phone, header: "YES", records: "10" });
   if (/^ERROR: lead_search NO MATCHES FOUND/i.test(text)) return { found: false, leadIds: [] };
