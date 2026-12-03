@@ -162,6 +162,12 @@ called, so a mixed upload says how many of its leads are beauty businesses befor
 spent on them. "Only its N beauty leads" makes a run of just those; the leads with no category
 are left for a full run, since only enrichment can read a category for them.
 
+Under it, "Waiting, by category" sorts the same waiting leads by the category in their scraped
+file, across every scrape (Gym 412, Hotel 88, ...). The leads a beauty-only run leaves behind
+gather there by kind; when a kind has enough of them, tick it (several at once if wanted) and
+"Enrich the ticked categories" makes one run of them. A long list is folded to the categories
+with five leads or more.
+
 ## Loading a batch into VICIdial (step 6)
 
 `src/viciLoad.ts`, the only place the app writes to an outside system. On an approved batch an admin names a

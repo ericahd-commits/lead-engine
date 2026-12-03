@@ -143,6 +143,39 @@ export async function eligibleByImport(db: Db, topic: Topic = DEFAULT_TOPIC): Pr
   return [...scrapes.values()];
 }
 
+// The category as the waiting table and a run key it: trimmed, lower case, "" for none.
+export function categoryKey(value: string | null | undefined): string {
+  return (value ?? "").trim().toLowerCase();
+}
+const CATEGORY_KEY_SQL = "lower(btrim(coalesce(l.category, '')))";
+
+export type WaitingCategory = {
+  // The key a run is asked for; label is the category as written in the file.
+  key: string;
+  label: string;
+  n: number;
+  scrapes: number;
+  kind: TopicVerdict;
+};
+
+// Every waiting lead sorted by the category in its scraped file, whatever scrape it came from.
+// Asked for on 3 Dec 2026: the leads a beauty-only run leaves behind gather here by kind, and a
+// kind with enough of them is enriched in one run from this table.
+export async function eligibleByCategory(db: Db, topic: Topic = DEFAULT_TOPIC): Promise<WaitingCategory[]> {
+  const rows = await many<{ key: string; label: string | null; n: number; scrapes: number }>(
+    db,
+    `SELECT ${CATEGORY_KEY_SQL} AS key, min(btrim(l.category)) AS label, count(*)::int AS n, count(DISTINCT l.run_id)::int AS scrapes
+       FROM leads l WHERE ${ELIGIBLE} GROUP BY 1 ORDER BY 3 DESC, 1`,
+  );
+  return rows.map((row) => ({
+    key: row.key,
+    label: row.label ?? "",
+    n: row.n,
+    scrapes: row.scrapes,
+    kind: judgeTopic(topic, { categories: [row.label], name: null }),
+  }));
+}
+
 // Which scrapes the leads of each run came from, so a run says what it enriched.
 export async function enrichRunSources(db: Db): Promise<Map<number, { name: string; leads: number }[]>> {
   const rows = await many<{ run_id: number; name: string; leads: number }>(
@@ -202,8 +235,10 @@ export async function describeEnrichRun(db: Db, runId: number): Promise<{ hash: 
 export async function createEnrichRun(
   db: Db,
   // kind: a topic key (topics.ts) to enrich only the leads whose scraped category, or failing
-  // that their name, says they are that kind of business. Null: every waiting lead of the choice.
-  input: { user: User; importId: number | null; limit: number | null; kind?: string | null; auto?: boolean },
+  // that their name, says they are that kind of business. categories: category keys
+  // (categoryKey) to enrich only the leads filed under those in their scraped file. Null: every
+  // waiting lead of the choice.
+  input: { user: User; importId: number | null; limit: number | null; kind?: string | null; categories?: string[] | null; auto?: boolean },
 ): Promise<{ runId: number; leads: number; maxCostUsd: number }> {
   const settings = await loadSettings(db);
   // Leads with too few reviews leave the queue first, so the run is not made of them.
@@ -211,11 +246,14 @@ export async function createEnrichRun(
   const limit = input.limit && input.limit > 0 ? Math.min(input.limit, 5000) : 5000;
   const topic = input.kind ? topicByKey(input.kind) : null;
   if (input.kind && !topic) throw new EnrichError(`"${input.kind}" is not a kind of business this app knows.`);
+  const categories = input.categories && input.categories.length > 0 ? [...new Set(input.categories.map(categoryKey))] : null;
   return await db.tx(async (tx) => {
     const candidates = await many<{ id: number; business_name: string | null; category: string | null }>(
       tx,
-      `SELECT l.id, l.business_name, l.category FROM leads l WHERE ${ELIGIBLE} AND ($1::int IS NULL OR l.run_id = $1::int) ORDER BY l.id${topic ? "" : ` LIMIT ${limit}`}`,
-      [input.importId],
+      `SELECT l.id, l.business_name, l.category FROM leads l
+        WHERE ${ELIGIBLE} AND ($1::int IS NULL OR l.run_id = $1::int) AND ($2::text[] IS NULL OR ${CATEGORY_KEY_SQL} = ANY($2::text[]))
+        ORDER BY l.id${topic ? "" : ` LIMIT ${limit}`}`,
+      [input.importId, categories],
     );
     const leads = topic
       ? candidates.filter((lead) => judgeTopic(topic, { categories: [lead.category], name: lead.business_name }) === "on").slice(0, limit)
@@ -224,7 +262,9 @@ export async function createEnrichRun(
       throw new EnrichError(
         topic && candidates.length > 0
           ? `None of the ${candidates.length} waiting lead(s) here has a scraped category that says ${topic.label}.`
-          : "There are no leads waiting to be enriched.",
+          : categories
+            ? "No waiting lead is filed under the ticked categories any more."
+            : "There are no leads waiting to be enriched.",
       );
     }
     const maxCostUsd = Math.max(0.05, Math.ceil(leads.length * perLeadMaxUsd(settings) * 100) / 100 + 0.01);
@@ -244,7 +284,7 @@ export async function createEnrichRun(
       run!.id,
       JSON.stringify(leads.map((lead) => lead.id)),
     ]);
-    await logAudit(tx, input.user, "enrich.requested", `enrich_run:${run!.id}`, { leads: leads.length, maxCostUsd, auto: Boolean(input.auto), reviewsPerLead: settings.enrichReviewsPerLead, importId: input.importId, kind: topic?.key ?? null });
+    await logAudit(tx, input.user, "enrich.requested", `enrich_run:${run!.id}`, { leads: leads.length, maxCostUsd, auto: Boolean(input.auto), reviewsPerLead: settings.enrichReviewsPerLead, importId: input.importId, kind: topic?.key ?? null, categories });
     return { runId: run!.id, leads: leads.length, maxCostUsd };
   });
 }

@@ -226,10 +226,10 @@ describe("enrichment through the pages", () => {
     const page = await (await app.request(`http://${HOST}/imports`, { headers: { host: HOST, cookie } })).text();
     return { cookie, csrf: page.match(/name="_csrf" value="([^"]+)"/)?.[1] ?? "" };
   }
-  const post = (app: App, who: { cookie: string; csrf: string }, path: string, fields: Record<string, string> = {}) => {
+  const post = (app: App, who: { cookie: string; csrf: string }, path: string, fields: Record<string, string | string[]> = {}) => {
     const body = new FormData();
     body.set("_csrf", who.csrf);
-    for (const [key, value] of Object.entries(fields)) body.set(key, value);
+    for (const [key, value] of Object.entries(fields)) for (const one of Array.isArray(value) ? value : [value]) body.append(key, one);
     return app.request(`http://${HOST}${path}`, { method: "POST", body, headers: { host: HOST, cookie: who.cookie, origin: `https://${HOST}`, referer: `https://${HOST}/enrich` } });
   };
   const get = async (app: App, who: { cookie: string }, path: string) => await (await app.request(`http://${HOST}${path}`, { headers: { host: HOST, cookie: who.cookie } })).text();
@@ -387,8 +387,29 @@ describe("enrichment through the pages", () => {
       );
       expect(picked.map((lead) => lead.business_name)).toEqual(["Glow Lash Studio", "Serenity Med Spa"]);
       expect(await countEligible(db, runId)).toBe(3);
+
+      // The leads left behind are sorted by their scraped category, across scrapes, and a run can
+      // be made of the ticked categories together.
+      const left = await get(app, rita, "/enrich");
+      expect(left).toContain("Waiting, by category");
+      expect(left).toMatch(/<tr data-category="gym">[\s\S]*?<strong>Gym<\/strong>[\s\S]*?<span class="chip">Other<\/span><\/td><td>1<\/td><td class="small muted">1 scrape\(s\)<\/td>/);
+      expect(left).toMatch(/<tr data-category="hotel">/);
+      expect(left).toMatch(/<tr data-category="">[\s\S]*?No category in the file/);
+      expect(left).not.toMatch(/<tr data-category="eyelash salon">/);
+      expect(left).toContain("Enrich the ticked categories");
+      // Nothing ticked makes no run: the table is never read as "every waiting lead".
+      expect(message(await post(app, rita, "/enrich", { from: "categories" }))).toContain("Tick at least one category to enrich.");
+      expect(message(await post(app, rita, "/enrich", { from: "categories", category: ["gym", "hotel"] }))).toContain("Asked for approval to enrich 2 lead(s)");
+      const ticked = await many<{ business_name: string }>(
+        db,
+        "SELECT l.business_name FROM enrich_run_leads x JOIN leads l ON l.id = x.lead_id WHERE x.run_id = 2 ORDER BY l.business_name",
+      );
+      expect(ticked.map((lead) => lead.business_name)).toEqual(["Grand Hotel", "Iron Gym"]);
+      expect(await countEligible(db, runId)).toBe(1);
+      expect(message(await post(app, rita, "/enrich", { from: "categories", category: ["gym"] }))).toContain("No waiting lead is filed under the ticked categories any more.");
+
       // Asking again for the beauty leads finds none left, and says so without making a run.
-      expect(message(await post(app, rita, "/enrich", { import_id: String(runId), kind: "beauty", limit: "" }))).toContain("None of the 3 waiting lead(s) here has a scraped category that says beauty.");
+      expect(message(await post(app, rita, "/enrich", { import_id: String(runId), kind: "beauty", limit: "" }))).toContain("None of the 1 waiting lead(s) here has a scraped category that says beauty.");
       // A kind the app does not know is refused, not treated as "all".
       expect(message(await post(app, rita, "/enrich", { import_id: String(runId), kind: "plumbing", limit: "" }))).toContain('"plumbing" is not a kind of business this app knows.');
       await db.close();
