@@ -163,7 +163,7 @@ export async function createBatch(
       }
     }
     if (!label) return { batchId, leadCount: added.length, offTopic: false, other: null };
-    const categories = [...offCategories].sort((a, b) => b[1] - a[1]).map(([category, leads]) => ({ category, leads }));
+    const categories = [...offCategories].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([category, leads]) => ({ category, leads }));
     const note = (topic: BatchTopic) => JSON.stringify(topic);
     if (off.length === 0) {
       await tx.query("UPDATE export_batches SET topic_json = $2::jsonb WHERE id = $1", [batchId, note({ label, offTopic: false, checked, unknown, moved: 0, otherBatchId: null, categories: [] })]);
