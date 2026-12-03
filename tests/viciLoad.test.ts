@@ -6,6 +6,7 @@ import { one, type Db } from "../src/db/db.js";
 import { createBatch, downloadBatch } from "../src/exports.js";
 import { decideLeads } from "../src/reviews.js";
 import { loadTargets, planViciLoad, releaseInterruptedViciLoads, startViciLoad, viciLoadsIdle } from "../src/viciLoad.js";
+import { taskLoads } from "../src/scrapeDays.js";
 import type { User } from "../src/auth.js";
 import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
 
@@ -154,6 +155,9 @@ describe("loading a batch into VICIdial", () => {
     await decideApproval(db, ON, { user: admin, approvalId, approve: true });
     expect((await downloadBatch(db, ON, { user: admin, batchId })).csv).toContain("Alpha Gym");
     expect((await leadStatuses(db, runId)).map((lead) => lead.status)).toEqual(["exported", "exported", "exported"]);
+    // The leads came from an Octoparse task. A downloaded file alone does not tick the task as completed.
+    await db.query("UPDATE runs SET file_name = 'octoparse-t9.csv' WHERE id = $1", [runId]);
+    expect((await taskLoads(db)).get("t9")).toEqual({ leads: 3, waiting: 0, sent: 0, done: false });
     // Gamma was found on a do-not-call list after the download.
     await db.query("UPDATE leads SET status = 'blocked_dnc', status_reason = 'On a DNC list' WHERE business_name = 'Gamma Salon'");
 
@@ -168,6 +172,11 @@ describe("loading a batch into VICIdial", () => {
     expect(done.result_json).toMatchObject({ exportedBy: admin.email, loadedBy: admin.email, listId: "400003", added: 1, duplicate: 1, refused: 1 });
     await expect(startViciLoad(db, ON, fetchImpl, { user: admin, batchId, listId: "400003" })).rejects.toThrow("already been loaded");
     expect((await downloadBatch(db, ON, { user: admin, batchId })).csv).toContain("Alpha Gym");
+    // Loaded into VICIdial with nothing left on the way: the task ticks itself. A newer pull that
+    // still needs its columns matched, or a lead back in review, unticks it.
+    expect((await taskLoads(db)).get("t9")).toEqual({ leads: 3, waiting: 0, sent: 2, done: true });
+    await db.query("UPDATE leads SET status = 'in_review' WHERE business_name = 'Gamma Salon'");
+    expect((await taskLoads(db)).get("t9")).toEqual({ leads: 3, waiting: 1, sent: 2, done: false });
     await db.close();
   });
 

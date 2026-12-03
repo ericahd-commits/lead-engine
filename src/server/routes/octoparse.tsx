@@ -1,6 +1,6 @@
 import { getTaskInputs, listTasks, OctoparseError, type FetchLike, type OctoparseTask } from "../../adapters/octoparse.js";
 import { latestPulls, startPull, type PullJob } from "../../pulls.js";
-import { forgetScrapeDays, markTaskDone, refreshScrapeDays, scrapeDays } from "../../scrapeDays.js";
+import { forgetScrapeDays, markTaskDone, refreshScrapeDays, scrapeDays, taskLoads } from "../../scrapeDays.js";
 import { can, need, ok, str, type App, type Deps } from "../http.js";
 import { count, Csrf, day, Page, render } from "../views.js";
 
@@ -56,6 +56,8 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
     // Octoparse); until a task has been looked at, its cell says so and the page looks again.
     const checking = config.octoparseApiKey && !failure && !busy ? await refreshScrapeDays(db, http, config.octoparseApiKey, tasks) : false;
     const days = await scrapeDays(db);
+    // How far each task's leads have come; a task whose leads are loaded into VICIdial ticks itself.
+    const loads = await taskLoads(db);
     // Sorted by the day of the scrape, newest first unless ?sort=oldest. Tasks without a day
     // come last either way, and tasks of the same day keep Octoparse's order.
     const oldestFirst = c.req.query("sort") === "oldest";
@@ -135,7 +137,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                 <table id="tasks">
                   <thead>
                     <tr>
-                      <th title="Tick a task when it has been dealt with, so the others using the app can see it. It changes nothing else.">Done</th>
+                      <th title="Ticks itself when the task's leads have been loaded into VICIdial. It can also be ticked by hand, so the others using the app can see a task has been dealt with.">Done</th>
                       <th>Task</th>
                       <th>Group</th>
                       <th title="The day Octoparse collected the rows, read from the rows themselves. A task that ran over several days shows the day it started.">
@@ -149,9 +151,11 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                   </thead>
                   <tbody>
                     {tasks.map((task) => (
-                      <tr style={days.get(task.taskId)?.doneAt ? "background:var(--soft)" : ""}>
+                      <tr style={days.get(task.taskId)?.doneAt || loads.get(task.taskId)?.done ? "background:var(--soft)" : ""}>
                         <td>
-                          {can(session, "reviewer") ? (
+                          {loads.get(task.taskId)?.done && !days.get(task.taskId)?.doneAt ? (
+                            <input type="checkbox" checked disabled aria-label={`Completed: ${task.taskName}`} title="Ticked by the app: this task's leads are loaded into VICIdial." />
+                          ) : can(session, "reviewer") ? (
                             <form method="post" action="/scrape/done" class="inline">
                               <Csrf session={session} />
                               <input type="hidden" name="task_id" value={task.taskId} />
@@ -177,6 +181,15 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                             <div class="tiny" style="font-weight:400;color:var(--ok)">
                               Completed {day(days.get(task.taskId)!.doneAt)}
                               {days.get(task.taskId)!.doneBy ? ` by ${days.get(task.taskId)!.doneBy}` : ""}
+                            </div>
+                          ) : null}
+                          {loads.get(task.taskId)?.done ? (
+                            <div class="tiny" style="font-weight:400;color:var(--ok)">
+                              Loaded into VICIdial: {count(loads.get(task.taskId)!.sent)} of {count(loads.get(task.taskId)!.leads)} leads sent, the rest were not eligible
+                            </div>
+                          ) : loads.get(task.taskId)?.sent ? (
+                            <div class="tiny muted" style="font-weight:400">
+                              {count(loads.get(task.taskId)!.sent)} of {count(loads.get(task.taskId)!.leads)} leads sent to VICIdial so far, {count(loads.get(task.taskId)!.waiting)} still on the way
                             </div>
                           ) : null}
                         </td>

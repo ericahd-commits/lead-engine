@@ -41,6 +41,36 @@ export async function scrapeDays(db: Db): Promise<Map<string, ScrapeDay>> {
   return new Map(rows.map((row) => [row.task_id, { scrapedOn: row.scraped_on, rowsTotal: row.rows_total, checked: row.checked, doneAt: row.done_at, doneBy: row.done_by }]));
 }
 
+// How far a task's leads have come, worked out from the leads themselves each time the page
+// opens (nothing is stored). A task ticks itself as completed when its leads have been loaded
+// into VICIdial (asked for by Ericah on 3 Dec 2026), which here means all three of:
+//   - at least one of its leads was sent to VICIdial by a batch load (added, or already there);
+//   - none of its leads is still on the way (being enriched, in review, or approved but not loaded);
+//   - none of its pulls is still waiting to have its columns matched or to be processed.
+// A batch that was only downloaded as a file does not count: the app cannot see it reach VICIdial.
+export type TaskLoad = { leads: number; waiting: number; sent: number; done: boolean };
+
+export async function taskLoads(db: Db): Promise<Map<string, TaskLoad>> {
+  const rows = await many<{ file_name: string; leads: number; waiting: number; sent: number; unfinished: number }>(
+    db,
+    `SELECT r.file_name,
+            count(l.id)::int AS leads,
+            (count(l.id) FILTER (WHERE l.status IN ('enriching', 'in_review', 'approved')))::int AS waiting,
+            (count(l.id) FILTER (WHERE EXISTS (
+               SELECT 1 FROM export_batch_leads b WHERE b.lead_id = l.id AND b.vici_result IN ('added', 'duplicate'))))::int AS sent,
+            (count(DISTINCT r.id) FILTER (WHERE r.status <> 'done'))::int AS unfinished
+       FROM runs r LEFT JOIN leads l ON l.run_id = r.id
+      WHERE r.file_name LIKE 'octoparse-%.csv' AND r.status <> 'failed'
+      GROUP BY r.file_name`,
+  );
+  return new Map(
+    rows.map((row) => [
+      row.file_name.slice("octoparse-".length, -".csv".length),
+      { leads: row.leads, waiting: row.waiting, sent: row.sent, done: row.sent > 0 && row.waiting === 0 && row.unfinished === 0 },
+    ]),
+  );
+}
+
 /** Ticks or unticks a task as completed. */
 export async function markTaskDone(db: Db, input: { user: { id: number; email: string }; taskId: string; taskName: string; done: boolean }): Promise<void> {
   // A task the date check has not reached yet gets its row here, still due for that check.
