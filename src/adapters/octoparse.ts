@@ -61,6 +61,15 @@ async function call(fetchImpl: FetchLike, apiKey: string, path: string, post?: u
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
+// The rows of a /data/all answer. A task that has never collected anything answers with
+// "data": null and "total": 0 instead of an empty list (seen on the live account on 3 Dec 2026,
+// task "Recovery - CA"); that is no rows, not an unknown answer.
+function pageRows(data: unknown): unknown[] | null {
+  if (!isRecord(data)) return null;
+  if (Array.isArray(data.data)) return data.data;
+  return data.data === null || data.data === undefined ? [] : null;
+}
+
 export async function listTasks(fetchImpl: FetchLike, apiKey: string): Promise<OctoparseTask[]> {
   const groups = await call(fetchImpl, apiKey, "/taskGroup");
   if (!isRecord(groups) || !Array.isArray(groups.data)) throw new OctoparseError("Octoparse sent a task group list in a shape this app does not know.");
@@ -107,9 +116,10 @@ export async function fetchTaskRows(
   for (let page = 0; page < Math.ceil(maxRows / PAGE_SIZE) + 2; page += 1) {
     const answer = await page_(`/data/all?taskId=${encodeURIComponent(taskId)}&offset=${offset}&size=${PAGE_SIZE}`);
     const data = isRecord(answer) ? answer.data : null;
-    if (!isRecord(data) || !Array.isArray(data.data)) throw new OctoparseError("Octoparse sent task data in a shape this app does not know. Nothing was imported.");
+    const listed = pageRows(data);
+    if (!isRecord(data) || !listed) throw new OctoparseError("Octoparse sent task data in a shape this app does not know. Nothing was imported.");
     if (typeof data.total === "number" && data.total > maxRows) throw tooMany(data.total);
-    const batch = data.data.filter(isRecord);
+    const batch = listed.filter(isRecord);
     if (batch.length === 0) return rows;
     rows.push(...batch);
     if (rows.length > maxRows) throw tooMany(rows.length);
@@ -131,7 +141,8 @@ export async function fetchTaskRows(
 export async function taskScrapeDay(fetchImpl: FetchLike, apiKey: string, taskId: string): Promise<{ day: string | null; total: number | null }> {
   const answer = await call(fetchImpl, apiKey, `/data/all?taskId=${encodeURIComponent(taskId)}&offset=0&size=20`);
   const data = isRecord(answer) ? answer.data : null;
-  if (!isRecord(data) || !Array.isArray(data.data)) throw new OctoparseError("Octoparse sent task data in a shape this app does not know.");
+  const listed = pageRows(data);
+  if (!isRecord(data) || !listed) throw new OctoparseError("Octoparse sent task data in a shape this app does not know.");
   const total = typeof data.total === "number" ? data.total : null;
   const iso = (text: string): string | null => {
     const found = /(\d{4})-(\d{1,2})-(\d{1,2})/.exec(text);
@@ -139,7 +150,7 @@ export async function taskScrapeDay(fetchImpl: FetchLike, apiKey: string, taskId
     const day = `${found[1]}-${found[2]!.padStart(2, "0")}-${found[3]!.padStart(2, "0")}`;
     return Number.isNaN(new Date(`${day}T00:00:00Z`).getTime()) ? null : day;
   };
-  for (const row of data.data.filter(isRecord)) {
+  for (const row of listed.filter(isRecord)) {
     for (const [name, value] of Object.entries(row)) {
       if (typeof value !== "string" || !/^(scraped?|crawled|collected|extracted)[_ ]?(at|on|time|date)$/i.test(name)) continue;
       const day = iso(value);

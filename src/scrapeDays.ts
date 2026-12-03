@@ -52,9 +52,22 @@ export async function refreshScrapeDays(db: Db, fetchImpl: FetchLike, apiKey: st
   const due = tasks.filter((task) => !fresh.has(task.taskId));
   if (due.length === 0) return false;
   const run = (async () => {
+    // One task that cannot be read must not leave the tasks after it without a day (on 3 Dec
+    // 2026 one odd answer stopped the check for the 29 tasks behind it). It is skipped; only
+    // three failures in a row, which means Octoparse itself is refusing, end the check.
+    let failures = 0;
     try {
       for (const task of due) {
-        const found = await taskScrapeDay(fetchImpl, apiKey, task.taskId);
+        let found: Awaited<ReturnType<typeof taskScrapeDay>>;
+        try {
+          found = await taskScrapeDay(fetchImpl, apiKey, task.taskId);
+          failures = 0;
+        } catch (error) {
+          if (!(error instanceof OctoparseError)) throw error;
+          failures += 1;
+          if (failures >= 3) throw error;
+          continue;
+        }
         await db.query(
           `INSERT INTO octoparse_tasks (task_id, scraped_on, rows_total) VALUES ($1, $2, $3)
            ON CONFLICT (task_id) DO UPDATE SET scraped_on = EXCLUDED.scraped_on, rows_total = EXCLUDED.rows_total, checked_at = now()`,

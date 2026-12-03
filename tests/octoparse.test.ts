@@ -57,6 +57,10 @@ describe("the Octoparse client", () => {
     expect(await day([{ Name: "Bloc Fitness", Scraped_at: "2026-10-31 17:05:46" }])).toEqual({ day: "2026-10-31", total: 1 });
     expect(await day(ROWS)).toEqual({ day: null, total: 2 });
     expect(await day([])).toEqual({ day: null, total: 0 });
+    // A task that never collected anything answers with null instead of an empty list.
+    const never: FetchLike = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ data: { offset: 0, total: 0, restTotal: 0, data: null } }) });
+    expect(await taskScrapeDay(never, "k", "t1")).toEqual({ day: null, total: 0 });
+    expect(await fetchTaskRows(never, "k", "t1", 100)).toEqual([]);
   });
 
   it("says so when the key is refused", async () => {
