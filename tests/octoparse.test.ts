@@ -126,6 +126,17 @@ describe("pulling from Octoparse through the pages", () => {
     expect(page).toContain("Checking");
     await scrapeDaysIdle();
     expect(await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: rita.cookie } })).text()).toContain("Not in the rows");
+    // Refresh makes the app read the scrape dates again.
+    const refreshForm = new FormData();
+    refreshForm.set("_csrf", rita.csrf);
+    const refreshed = await app.request(`http://${HOST}/scrape/refresh`, {
+      method: "POST",
+      body: refreshForm,
+      headers: { host: HOST, cookie: rita.cookie, origin: `https://${HOST}`, referer: `https://${HOST}/scrape` },
+    });
+    expect(refreshed.status).toBe(303);
+    expect(await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: rita.cookie } })).text()).toContain("Refreshing");
+    await scrapeDaysIdle();
     expect((await pull(app, vic)).status).toBe(403);
 
     // A task's inputs are shown as received, to admins only.

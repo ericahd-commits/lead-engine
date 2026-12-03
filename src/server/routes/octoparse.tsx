@@ -1,6 +1,6 @@
 import { getTaskInputs, listTasks, OctoparseError, type FetchLike, type OctoparseTask } from "../../adapters/octoparse.js";
 import { latestPulls, startPull, type PullJob } from "../../pulls.js";
-import { refreshScrapeDays, scrapeDays } from "../../scrapeDays.js";
+import { forgetScrapeDays, refreshScrapeDays, scrapeDays } from "../../scrapeDays.js";
 import { can, need, ok, str, type App, type Deps } from "../http.js";
 import { count, Csrf, day, Page, render } from "../views.js";
 
@@ -111,9 +111,18 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
             {busy || checking ? <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} /> : null}
             <div class="card-h">
               <h2>Tasks</h2>
-              <span class="muted small">
-                {count(tasks.length)} in the connected Octoparse account, {count(donePulls)} already pulled
-              </span>
+              <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
+                <span class="muted small">
+                  {count(tasks.length)} in the connected Octoparse account, {count(donePulls)} already pulled
+                  {checking ? ". Reading the scrape dates…" : ""}
+                </span>
+                <form method="post" action="/scrape/refresh" class="inline">
+                  <Csrf session={session} />
+                  <button class="sm" type="submit" disabled={busy || checking} title="Reads the task list and every task's scrape date from Octoparse again.">
+                    {checking ? "Refreshing…" : "Refresh"}
+                  </button>
+                </form>
+              </div>
             </div>
             {tasks.length === 0 ? (
               <div class="empty">The connected Octoparse account has no tasks.</div>
@@ -255,6 +264,14 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
         </div>
       </Page>,
     );
+  });
+
+  // The task list is read from Octoparse every time the page opens; this also makes the app read
+  // every task's scrape date again, which it otherwise keeps for a few hours.
+  app.post("/scrape/refresh", async (c) => {
+    need(c, "viewer");
+    await forgetScrapeDays(db);
+    return ok(c, "/scrape", "Reading the tasks and their scrape dates from Octoparse again. It takes about half a minute; the page updates by itself.");
   });
 
   app.post("/scrape", async (c) => {

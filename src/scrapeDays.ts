@@ -3,11 +3,14 @@ import { many, type Db } from "./db/db.js";
 
 // When each Octoparse task was scraped, for the Scrape page (asked for by Ericah on 2 Dec 2026).
 // Octoparse refuses the API user its run history, so the day is read from the task's own rows,
-// one small request per task, in the background, and kept for six hours.
+// one small request per task, in the background, and kept for six hours. A task that had no
+// rows or no day is looked at again after ten minutes, because it is probably about to run, and
+// the Refresh button on the page (forgetScrapeDays) makes every task due at once.
 
 export type ScrapeDay = { scrapedOn: string | null; rowsTotal: number | null };
 
 const FRESH_HOURS = 6;
+const FRESH_MINUTES_WITHOUT_DAY = 10;
 // After Octoparse refuses or cannot be reached, it is left alone for a while.
 const PAUSE_MS = 5 * 60_000;
 
@@ -17,6 +20,12 @@ let pausedUntil = 0;
 /** For tests: resolves when no check is running in this process. */
 export async function scrapeDaysIdle(): Promise<void> {
   while (work) await work;
+}
+
+/** The Refresh button: every task is due again. The days already known stay on the page meanwhile. */
+export async function forgetScrapeDays(db: Db): Promise<void> {
+  pausedUntil = 0;
+  await db.query("UPDATE octoparse_tasks SET checked_at = 'epoch'");
 }
 
 export async function scrapeDays(db: Db): Promise<Map<string, ScrapeDay>> {
@@ -32,7 +41,13 @@ export async function refreshScrapeDays(db: Db, fetchImpl: FetchLike, apiKey: st
   if (work) return true;
   if (Date.now() < pausedUntil) return false;
   const fresh = new Set(
-    (await many<{ task_id: string }>(db, `SELECT task_id FROM octoparse_tasks WHERE checked_at > now() - interval '${FRESH_HOURS} hours'`)).map((row) => row.task_id),
+    (
+      await many<{ task_id: string }>(
+        db,
+        `SELECT task_id FROM octoparse_tasks
+          WHERE checked_at > now() - (CASE WHEN scraped_on IS NULL THEN interval '${FRESH_MINUTES_WITHOUT_DAY} minutes' ELSE interval '${FRESH_HOURS} hours' END)`,
+      )
+    ).map((row) => row.task_id),
   );
   const due = tasks.filter((task) => !fresh.has(task.taskId));
   if (due.length === 0) return false;
