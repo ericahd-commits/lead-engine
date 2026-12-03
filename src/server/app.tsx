@@ -18,6 +18,7 @@ import { registerEnrichRoutes } from "./routes/enrich.js";
 import { registerExportRoutes } from "./routes/exports.js";
 import { registerImportRoutes } from "./routes/imports.js";
 import { registerKnownRoutes } from "./routes/known.js";
+import { registerNotFitRoutes } from "./routes/notFit.js";
 import { registerOctoparseRoutes } from "./routes/octoparse.js";
 import { HELD, NEEDS_INFO, registerLeadRoutes } from "./routes/leads.js";
 import { registerSetupRoutes, registerUserRoutes } from "./routes/users.js";
@@ -397,6 +398,7 @@ export function createApp(deps: Deps): Hono<Env> {
   registerKnownRoutes(app, deps);
   registerEnrichRoutes(app, deps);
   registerExportRoutes(app, deps);
+  registerNotFitRoutes(app, deps);
   registerApprovalRoutes(app, deps);
   registerAdminRoutes(app, deps);
   registerUserRoutes(app, deps);

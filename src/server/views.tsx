@@ -333,6 +333,7 @@ export const Page: FC<{
     { href: "/exports", label: "Export", key: "exports", tag: "6", hint: "Batches and downloads" },
   ];
   const more: NavItem[] = [
+    { href: "/not-eligible", label: "Not eligible", key: "noteligible", tag: "Ne" },
     { href: "/audit-log", label: "Audit log", key: "audit", tag: "Lg" },
     { href: "/users", label: "Users", key: "users", tag: "Us", admin: true },
     { href: "/settings", label: "Settings", key: "settings", tag: "St", admin: true },

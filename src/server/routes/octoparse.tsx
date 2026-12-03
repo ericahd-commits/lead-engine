@@ -185,7 +185,10 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                           ) : null}
                           {loads.get(task.taskId)?.done ? (
                             <div class="tiny" style="font-weight:400;color:var(--ok)">
-                              Loaded into VICIdial: {count(loads.get(task.taskId)!.sent)} of {count(loads.get(task.taskId)!.leads)} leads sent, the rest were not eligible
+                              Loaded into VICIdial: {count(loads.get(task.taskId)!.sent)} of {count(loads.get(task.taskId)!.leads)} leads sent,{" "}
+                              <a href="/not-eligible" style="color:inherit;text-decoration:underline">
+                                the rest were not eligible
+                              </a>
                             </div>
                           ) : loads.get(task.taskId)?.sent ? (
                             <div class="tiny muted" style="font-weight:400">

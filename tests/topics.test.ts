@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createBatch, getBatch, getBatchLeads } from "../src/exports.js";
+import { notEligible, notFit } from "../src/notFit.js";
 import { decideLeads } from "../src/reviews.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
 import { judgeTopic, topicFor } from "../src/topics.js";
@@ -48,6 +49,29 @@ describe("the category check", () => {
     const { runId } = await importCsv(db, rita, CSV, "Octoparse: Beauty Salon – CA");
     const ids = (await db.query<{ id: number }>("SELECT id FROM leads WHERE run_id = $1 ORDER BY id", [runId])).rows.map((row) => row.id);
     await decideLeads(db, { user: rita, leadIds: ids, decision: "approve", reason: null });
+
+    // The "Not a fit" page lists the same leads, before any batch exists.
+    const window = await notFit(db);
+    expect(window).toMatchObject({ checked: 4, unknown: 1, categories: [{ category: "Gym", leads: 1 }, { category: "Hotel", leads: 1 }] });
+    expect(window.leads.map((lead) => lead.business_name).sort()).toEqual(["Grand Hotel", "Iron Gym"]);
+    expect(window.scrapes).toEqual([{ name: "Octoparse: Beauty Salon – CA", runId, leads: 2 }]);
+    // A lead the checks held back goes nowhere, so it is left out unless asked for.
+    await db.query("UPDATE leads SET status = 'in_vici' WHERE business_name = 'Iron Gym'");
+    expect((await notFit(db)).leads.map((lead) => lead.business_name)).toEqual(["Grand Hotel"]);
+    expect((await notFit(db, { includeHeld: true })).leads).toHaveLength(2);
+    // The "Not eligible" page sorts every lead that was set aside by the reason.
+    await db.query("UPDATE leads SET status = 'in_vici', status_reason = 'Already in VICIdial list 500220' WHERE business_name = 'Iron Gym'");
+    await db.query("UPDATE leads SET status = 'rejected', status_reason = 'Fewer than 9 Google reviews (it has 2).' WHERE business_name = 'Mystery Place'");
+    const aside = await notEligible(db);
+    expect(aside.leads.map((lead) => [lead.business_name, lead.reason, lead.detail]).sort()).toEqual([
+      ["Grand Hotel", "category", "Not beauty related"],
+      ["Iron Gym", "vici", "Already in VICIdial list 500220"],
+      ["Mystery Place", "reviews", "Fewer than 9 Google reviews (it has 2)."],
+    ]);
+    expect(aside.counts).toMatchObject({ vici: 1, reviews: 1, category: 1, dnc: 0 });
+    expect(aside.scrapes).toEqual([{ name: "Octoparse: Beauty Salon – CA", runId, leads: 3 }]);
+    await db.query("UPDATE leads SET status = 'approved', status_reason = NULL WHERE business_name IN ('Mystery Place', 'Iron Gym')");
+    await db.query("UPDATE leads SET status = 'approved' WHERE business_name = 'Iron Gym'");
 
     const made = await createBatch(db, { user: rita, name: "Week 49", targetRef: null, runId: null });
     expect(made).toMatchObject({ leadCount: 3, offTopic: false, other: { leadCount: 2, label: "beauty" } });
