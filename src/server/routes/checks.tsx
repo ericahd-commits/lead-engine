@@ -4,7 +4,7 @@ import { many } from "../../db/db.js";
 import { getDncState } from "../../pipeline/dnc.js";
 import { getKnownState, KNOWN_KINDS, KNOWN_LABEL, type KnownKind } from "../../pipeline/known.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
-import { countEligible } from "../../enrich.js";
+import { countEligible, holdLowReviewLeads, reviewRuleState } from "../../enrich.js";
 import { loadSettings } from "../../settings.js";
 import { getViciState, startViciCheck } from "../../viciCheck.js";
 import { can, need, ok, type App, type Deps } from "../http.js";
@@ -125,6 +125,13 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
     return ok(c, "/checks", "Looking up every lead in review or approved again. It runs in the background.");
   });
 
+  // The minimum-reviews rule runs by itself; this runs it at once and says what it found.
+  app.post("/checks/reviews", async (c) => {
+    need(c, "reviewer");
+    const held = await holdLowReviewLeads(db);
+    return ok(c, "/checks", held > 0 ? `${count(held)} lead(s) with too few Google reviews were rejected.` : "Checked: no waiting lead has too few Google reviews.");
+  });
+
   app.get("/checks", async (c) => {
     const session = c.get("session");
     const dnc = await getDncState(db);
@@ -132,6 +139,7 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
     const settings = await loadSettings(db);
     const vici = await getViciState(db, config);
     const toEnrich = await countEligible(db, null);
+    const reviewRule = await reviewRuleState(db);
     const dncLists = await many<FileRow>(
       db,
       `SELECT d.id, d.name, d.file_name, d.number_count, d.uploaded_at, u.name AS uploader,
@@ -159,7 +167,7 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
         title="Checks"
         active="checks"
         step="Step 3"
-        sub="Leads are checked by phone number only: looked up live in VICIdial, and matched against the files you upload here. Each file is a snapshot as of the day it was exported."
+        sub="Leads are checked by phone number: looked up live in VICIdial, and matched against the files you upload here (each file is a snapshot as of the day it was exported). They are also checked for enough Google reviews."
       >
         <div class="card" style="display:grid;gap:12px">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
@@ -271,6 +279,59 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
               An admin of the server has to add the variables <code>VICI_API_URL</code>, <code>VICI_API_USER</code> and{" "}
               <code>VICI_API_PASS</code> (in Railway, or in the local .env file) and restart. Until then leads are compared with
               VICIdial only through an export file uploaded below.
+            </span>
+          )}
+        </div>
+        <div class="card" style="display:grid;gap:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+            <h2 style="margin:0">Google reviews, {reviewRule.min > 0 ? `${count(reviewRule.min)} or more` : "no minimum"}</h2>
+            {reviewRule.min > 0 ? <Chip value="loaded" label="On" /> : <Chip value="missing" label="Off" />}
+          </div>
+          {reviewRule.min > 0 ? (
+            <>
+              <span class="muted small" style="text-wrap:pretty;max-width:none">
+                A lead needs at least {count(reviewRule.min)} Google reviews to be enriched. The number is read from the scraped row; a lead
+                with fewer is rejected with that reason before any money is spent, and a reviewer can still approve it from the
+                Rejected tab. This runs by itself about twice a minute.{" "}
+                {can(session, "admin") ? <a href="/settings">Change the minimum</a> : "An admin changes the minimum in Settings."}
+              </span>
+              <div class="tiles">
+                <div>
+                  <span>Waiting, with {count(reviewRule.min)} or more</span>
+                  <strong>{count(reviewRule.passed)}</strong>
+                </div>
+                <div>
+                  <span>Fewer than {count(reviewRule.min)}, rejected</span>
+                  <strong>
+                    {reviewRule.rejected > 0 ? <a href="/leads?tab=rejected">{count(reviewRule.rejected)}</a> : count(reviewRule.rejected)}
+                  </strong>
+                </div>
+                <div>
+                  <span>No review count in the file</span>
+                  <strong>{count(reviewRule.unknown)}</strong>
+                </div>
+              </div>
+              {reviewRule.unknown > 0 ? (
+                <span class="muted small">
+                  {count(reviewRule.unknown)} waiting lead(s) came from a file without a review count. They are enriched, and then judged by the
+                  count Google returns.
+                </span>
+              ) : null}
+              {can(session, "reviewer") ? (
+                <div>
+                  <form method="post" action="/checks/reviews" class="inline">
+                    <Csrf session={session} />
+                    <button class="sm" type="submit">
+                      Check now
+                    </button>
+                  </form>
+                </div>
+              ) : null}
+            </>
+          ) : (
+            <span class="small">
+              No minimum is set, so leads are enriched whatever their number of reviews.{" "}
+              {can(session, "admin") ? <a href="/settings">Set a minimum</a> : "An admin sets one in Settings."}
             </span>
           )}
         </div>

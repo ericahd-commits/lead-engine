@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { FetchLike } from "../src/adapters/octoparse.js";
 import { decideApproval, requestApproval } from "../src/approvals.js";
 import { testConfig } from "../src/config.js";
-import { collectEnrichRun, countEligible, createEnrichRun, getEnrichRun, holdLowReviewLeads, judge, monthSpend, sameName, startEnrichRun } from "../src/enrich.js";
+import { collectEnrichRun, countEligible, createEnrichRun, getEnrichRun, holdLowReviewLeads, judge, reviewRuleState, monthSpend, sameName, startEnrichRun } from "../src/enrich.js";
 import { batchCsv, createBatch, getBatchLeads } from "../src/exports.js";
 import { decideLeads } from "../src/reviews.js";
 import { createApp } from "../src/server/app.js";
@@ -259,6 +259,8 @@ describe("enrichment through the pages", () => {
       { name: "Unknown Salon", status: "in_review", reason: null },
     ]);
     expect(await countEligible(db, null)).toBe(3);
+    // The Checks page shows the same three numbers.
+    expect(await reviewRuleState(db)).toEqual({ min: 9, passed: 2, unknown: 1, rejected: 2 });
     // A lead a reviewer approves anyway is not rejected again, and 0 switches the rule off.
     await db.query("UPDATE leads SET status = 'approved', status_reason = NULL WHERE business_name = 'Quiet Salon'");
     await db.query("UPDATE leads SET status = 'in_review', status_reason = NULL WHERE business_name = 'New Salon'");
