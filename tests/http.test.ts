@@ -352,29 +352,35 @@ describe("the live VICIdial check on the pages", () => {
 
     const before = await browser.get("/checks");
     expect(before.text).toContain("VICIdial, checked live");
-    expect(before.text).toContain("Check 2 lead(s) now");
+    // One button for every check on the page, which says what it will do for this person.
+    expect(before.text).toContain("Run every check again");
+    expect(before.text).toContain("looks up the 2 lead(s) not yet looked up in VICIdial.");
+    expect(before.text).not.toContain("Check now");
+    expect(before.text).not.toContain("Look up every lead again");
     expect(before.text).not.toContain("Upload VICIdial export");
     expect(before.text).toContain("Upload Close export");
     expect(before.text).not.toContain("s3cret-pass");
     expect((await browser.get("/enrich")).text).toContain("have not been looked up in VICIdial yet");
     expect((await browser.get("/")).text).not.toContain("not compared with VICIdial");
 
-    const started = await browser.post("/checks/vici", {});
-    expect(message(started.location, "ok")).toContain("The VICIdial check has started on 2 lead(s)");
+    const started = await browser.post("/checks/run", {});
+    expect(message(started.location, "ok")).toBe("No waiting lead has too few Google reviews. The VICIdial check has started on 2 lead(s). It runs in the background.");
     await viciChecksIdle();
     expect(asked.sort()).toEqual(["9375550101", "9375550102"]);
 
     const after = await browser.get("/checks");
     expect(after.text).toContain("Last check finished");
-    expect(after.text).not.toContain("lead(s) now");
+    expect(after.text).not.toContain("not yet looked up in VICIdial.");
     expect((await browser.get(`/imports/${runId}`)).text).toContain("Looked up live in VICIdial");
     expect((await browser.get("/leads?tab=all&lead=1")).text).toContain("Not in VICIdial when looked up live");
     expect((await browser.get("/leads?tab=all&lead=2")).text).toContain("list 400003");
     expect(after.text).toContain("999901 List 999901");
     expect((await browser.get("/enrich")).text).not.toContain("have not been looked up in VICIdial yet");
 
-    // Only an admin can send every lead through the lookup again.
-    expect((await browser.post("/checks/vici/again", {})).status).toBe(403);
+    // A reviewer's press does not send looked-up leads through again; nothing new is asked of VICIdial.
+    expect(message((await browser.post("/checks/run", {})).location, "ok")).toContain("Every lead that can be exported has already been looked up in VICIdial.");
+    await viciChecksIdle();
+    expect(asked).toHaveLength(2);
     await db.close();
   });
 
@@ -386,7 +392,7 @@ describe("the live VICIdial check on the pages", () => {
     expect(page.text).toContain("Not connected");
     expect(page.text).toContain("VICI_API_URL");
     expect(page.text).toContain("Upload VICIdial export");
-    expect(message((await browser.post("/checks/vici", {})).location, "ok")).toBe("VICIdial is not connected, so nothing was checked.");
+    expect(message((await browser.post("/checks/run", {})).location, "ok")).toBe("No waiting lead has too few Google reviews. VICIdial is not connected, so nothing was looked up there.");
     await db.close();
   });
 });

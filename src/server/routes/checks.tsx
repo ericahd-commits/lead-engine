@@ -99,37 +99,40 @@ const CheckCard: FC<{
 export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): void {
   const http: FetchLike = fetchImpl ?? ((url, init) => fetch(url, init));
 
-  app.post("/checks/vici", async (c) => {
+  // The one button on the page (asked for on 3 Dec 2026: one button, not one per check). Both
+  // checks run by themselves, so this only runs them again at once: the minimum-reviews rule, then
+  // the VICIdial lookup. An admin's press sends every lead in review or approved through VICIdial
+  // again, which catches a lead added there since its lookup; a reviewer's press looks up only
+  // the leads that have not been looked up yet.
+  app.post("/checks/run", async (c) => {
     const session = need(c, "reviewer");
-    if (!config.viciApi) return ok(c, "/checks", "VICIdial is not connected, so nothing was checked.");
-    const started = await startViciCheck(db, config, http, { user: session.user });
-    const state = await getViciState(db, config);
-    return ok(
-      c,
-      "/checks",
-      started
-        ? `The VICIdial check has started on ${count(state.waiting)} lead(s). It runs in the background.`
-        : state.running
-          ? "A VICIdial check is already running."
-          : "Every lead that can be exported has already been looked up in VICIdial.",
-    );
-  });
-
-  app.post("/checks/vici/again", async (c) => {
-    const session = need(c, "admin");
-    if (!config.viciApi) return ok(c, "/checks", "VICIdial is not connected, so nothing was checked.");
-    if ((await getViciState(db, config)).running) return ok(c, "/checks", "A VICIdial check is already running.");
-    // Leads that passed an earlier lookup are looked up again; a lead added to VICIdial since then is caught.
-    await db.query("UPDATE leads SET vici_checked_at = NULL WHERE vici_checked_at IS NOT NULL AND status IN ('in_review', 'approved')");
-    await startViciCheck(db, config, http, { user: session.user });
-    return ok(c, "/checks", "Looking up every lead in review or approved again. It runs in the background.");
-  });
-
-  // The minimum-reviews rule runs by itself; this runs it at once and says what it found.
-  app.post("/checks/reviews", async (c) => {
-    need(c, "reviewer");
+    const told: string[] = [];
     const held = await holdLowReviewLeads(db);
-    return ok(c, "/checks", held > 0 ? `${count(held)} lead(s) with too few Google reviews were rejected.` : "Checked: no waiting lead has too few Google reviews.");
+    told.push(held > 0 ? `${count(held)} lead(s) with too few Google reviews were rejected.` : "No waiting lead has too few Google reviews.");
+    const before = config.viciApi ? await getViciState(db, config) : null;
+    if (!before) {
+      told.push("VICIdial is not connected, so nothing was looked up there.");
+    } else if (before.running) {
+      told.push("A VICIdial check is already running.");
+    } else if (can(session, "admin")) {
+      await db.query("UPDATE leads SET vici_checked_at = NULL WHERE vici_checked_at IS NOT NULL AND status IN ('in_review', 'approved')");
+      const started = await startViciCheck(db, config, http, { user: session.user });
+      const state = await getViciState(db, config);
+      told.push(
+        started
+          ? `Looking up ${count(state.waiting)} lead(s) in VICIdial${before.checked > 0 ? " again" : ""}, in the background.`
+          : "There is no lead to look up in VICIdial.",
+      );
+    } else {
+      const started = await startViciCheck(db, config, http, { user: session.user });
+      const state = await getViciState(db, config);
+      told.push(
+        started
+          ? `The VICIdial check has started on ${count(state.waiting)} lead(s). It runs in the background.`
+          : "Every lead that can be exported has already been looked up in VICIdial.",
+      );
+    }
+    return ok(c, "/checks", told.join(" "));
   });
 
   app.get("/checks", async (c) => {
@@ -169,6 +172,27 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
         step="Step 3"
         sub="Leads are checked by phone number: looked up live in VICIdial, and matched against the files you upload here (each file is a snapshot as of the day it was exported). They are also checked for enough Google reviews."
       >
+        {can(session, "reviewer") ? (
+          <form method="post" action="/checks/run" class="card" style="display:flex;align-items:center;gap:14px;flex-wrap:wrap" data-run-checks>
+            <Csrf session={session} />
+            <button class="primary" type="submit" disabled={vici.running}>
+              {vici.running ? "Checks are running" : "Run every check again"}
+            </button>
+            <span class="muted small fill" style="text-wrap:pretty;max-width:none">
+              Nothing here needs a click: the VICIdial lookup starts by itself after every import, and the reviews rule runs about
+              twice a minute. This runs both again at once: it rejects waiting leads with too few Google reviews, then{" "}
+              {!vici.connected
+                ? "would look leads up in VICIdial, once it is connected."
+                : vici.running
+                  ? "looks leads up in VICIdial, which is running now."
+                  : can(session, "admin")
+                    ? `looks up every lead in review or approved in VICIdial again (${count(vici.checked + vici.waiting)} lead(s), about ${Math.max(1, Math.ceil((vici.checked + vici.waiting) / 600))} minute(s)).`
+                    : vici.waiting > 0
+                      ? `looks up the ${count(vici.waiting)} lead(s) not yet looked up in VICIdial.`
+                      : "looks up any lead not yet looked up in VICIdial (none right now; an admin can send every lead through again)."}
+            </span>
+          </form>
+        ) : null}
         <div class="card" style="display:grid;gap:12px">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
             <h2 style="margin:0">VICIdial, checked live</h2>
@@ -253,26 +277,6 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
               ) : (
                 <span class="muted small">No check has run yet.</span>
               )}
-              {can(session, "reviewer") && !vici.running ? (
-                <div style="display:flex;gap:8px;flex-wrap:wrap">
-                  {vici.waiting > 0 ? (
-                    <form method="post" action="/checks/vici" class="inline">
-                      <Csrf session={session} />
-                      <button class="primary sm" type="submit">
-                        Check {count(vici.waiting)} lead(s) now
-                      </button>
-                    </form>
-                  ) : null}
-                  {can(session, "admin") && vici.checked > 0 ? (
-                    <form method="post" action="/checks/vici/again" class="inline">
-                      <Csrf session={session} />
-                      <button class="sm" type="submit">
-                        Look up every lead again
-                      </button>
-                    </form>
-                  ) : null}
-                </div>
-              ) : null}
             </>
           ) : (
             <span class="small" style="text-wrap:pretty;max-width:none">
@@ -316,16 +320,6 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
                   {count(reviewRule.unknown)} waiting lead(s) came from a file without a review count. They are enriched, and then judged by the
                   count Google returns.
                 </span>
-              ) : null}
-              {can(session, "reviewer") ? (
-                <div>
-                  <form method="post" action="/checks/reviews" class="inline">
-                    <Csrf session={session} />
-                    <button class="sm" type="submit">
-                      Check now
-                    </button>
-                  </form>
-                </div>
               ) : null}
             </>
           ) : (
