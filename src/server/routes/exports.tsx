@@ -131,23 +131,31 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
   app.post("/exports", async (c) => {
     const session = need(c, "reviewer");
     const form = c.get("form");
-    const { batchId, leadCount } = await createBatch(db, {
+    const { batchId, leadCount, offTopic, other } = await createBatch(db, {
       user: session.user,
       name: str(form, "name"),
       targetRef: str(form, "target_ref") || null,
       runId: null,
     });
+    // Leads that are not the kind of business their scrape looked for wait as a draft for a person.
+    if (offTopic) {
+      return c.redirect(
+        withMessage(`/exports/${batchId}`, "err", `None of the ${count(leadCount)} lead(s) passed the category check, so the batch was not sent for approval. Look at them here first.`),
+        303,
+      );
+    }
+    const split = other ? ` ${count(other.leadCount)} lead(s) that are not ${other.label} related were put into batch #${other.batchId}, which waits as a draft.` : "";
     try {
       await requestApproval(db, { user: session.user, subjectType: "export_batch", subjectId: batchId, note: "" });
     } catch (error) {
       if (!(error instanceof ApprovalError) && !(error instanceof ExportError)) throw error;
       // The batch exists; say plainly that approval was not requested and why.
       return c.redirect(
-        withMessage(`/exports/${batchId}`, "err", `Batch created with ${count(leadCount)} lead(s), but approval was not requested: ${error.message}`),
+        withMessage(`/exports/${batchId}`, "err", `Batch created with ${count(leadCount)} lead(s), but approval was not requested: ${error.message}${split}`),
         303,
       );
     }
-    return ok(c, "/exports", `Batch created with ${count(leadCount)} lead(s) and approval requested. An admin has to approve before the file can be downloaded.`);
+    return ok(c, "/exports", `Batch created with ${count(leadCount)} lead(s) and approval requested. An admin has to approve before the file can be downloaded.${split}`);
   });
 
   app.get("/exports/:id", async (c) => {
@@ -224,6 +232,42 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     return render(
       c,
       <Page c={c} title={`Batch #${batch.id}: ${batch.name}`} active="exports" step="Step 6" crumb={`Export / #${batch.id}`} sub={`${count(leads.length)} lead(s) · created ${when(batch.created_at)}`}>
+        {batch.topic_json ? (
+          <div class={batch.topic_json.offTopic ? "note warn" : "note ok"}>
+            <b>Category check.</b>{" "}
+            {batch.topic_json.offTopic ? (
+              <>
+                These {count(batch.topic_json.moved)} lead(s) came from a {batch.topic_json.label} scrape, but their Google category is not{" "}
+                {batch.topic_json.label} related, so they were kept out of the main file
+                {batch.topic_json.otherBatchId ? (
+                  <>
+                    {" "}
+                    (<a href={`/exports/${batch.topic_json.otherBatchId}`}>batch #{batch.topic_json.otherBatchId}</a>)
+                  </>
+                ) : null}
+                . This batch is not sent for approval by itself: ask for approval here if you want this file too.
+              </>
+            ) : batch.topic_json.moved > 0 ? (
+              <>
+                All {count(batch.topic_json.checked)} lead(s) checked here are {batch.topic_json.label} related. {count(batch.topic_json.moved)} that are not
+                were put into <a href={`/exports/${batch.topic_json.otherBatchId}`}>batch #{batch.topic_json.otherBatchId}</a>.
+              </>
+            ) : (
+              <>All {count(batch.topic_json.checked)} lead(s) checked are {batch.topic_json.label} related.</>
+            )}
+            {batch.topic_json.unknown > 0 ? ` ${count(batch.topic_json.unknown)} lead(s) have no category, so they could not be checked and were left in.` : ""}
+            {batch.topic_json.categories.length > 0 ? (
+              <div class="small" style="margin-top:6px">
+                Categories kept out:{" "}
+                {batch.topic_json.categories
+                  .slice(0, 12)
+                  .map((item) => `${item.category || "no category"} (${count(item.leads)})`)
+                  .join(", ")}
+                {batch.topic_json.categories.length > 12 ? `, and ${count(batch.topic_json.categories.length - 12)} more` : ""}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         <div class="card">
           <dl class="kv">
             <dt>Status</dt>

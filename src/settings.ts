@@ -44,6 +44,9 @@ const settingsSchema = z.object({
   // closed is rejected. Nothing is spent and nothing leaves the app, so this is separate from
   // hands-free. Review is then only for leads someone asked for more information on.
   autoApprove: z.boolean(),
+  // The category check (asked for by Ericah on 3 Dec 2026): when an export batch is made, leads
+  // that are not the kind of business their scrape was looking for go into a batch of their own.
+  categoryCheck: z.boolean(),
   // VICIdial list ids the team keeps as do-not-call lists. A lead whose number the live lookup
   // finds in one of them is blocked as DNC, not just held back as already in VICIdial.
   viciDncListIds: z.array(z.string().regex(/^\d{1,14}$/)).max(200),
@@ -86,6 +89,7 @@ export const DEFAULT_SETTINGS: Settings = {
   // Off until an admin ticks it in Settings, so the first automatic spend is a person's choice.
   handsFree: false,
   autoApprove: true,
+  categoryCheck: true,
   // The lists Ericah pointed out on 1 Dec 2026: Z-DNC, Z-DNC-MATCH, DNCC, DC DISCONNECTED, CORP,
   // DNC, DNCL, JAZZERCISE DNC, and the C007 copies of DC DISCONNECTED, CORP, DNC and DNCL (999920 to
   // 999923). Admins change the set in Settings.

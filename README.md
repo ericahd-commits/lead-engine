@@ -142,6 +142,20 @@ found there, in any list, holds the lead back as "already in VICIdial", with the
   (federal or state) has to be uploaded as a file.
 - The API user needs "Modify Leads" set to 1 in VICIdial for `lead_search` to be allowed.
 
+## The category check (step 6)
+
+When an export batch is made, leads from a beauty scrape are checked against their Google
+category (the one enrichment read, and the one in the scraped file; the business name is a
+second chance). Leads that are not beauty related go into a second batch named
+"... (not beauty related)". That batch stays a draft: it is not sent for approval by itself, and
+a person asks for approval on it if they want that file too. The batch page says what the check
+found. A lead with no category cannot be checked and stays in the main batch.
+
+A scrape counts as a beauty scrape when its name says so (beauty, salon, hair, barber, nail,
+lash, brow, skin care, med spa, spa, massage, tanning). Scrapes for anything else are not
+checked. The words are in `src/topics.ts`; the switch is "Check the category of beauty leads"
+in Settings.
+
 ## Loading a batch into VICIdial (step 6)
 
 `src/viciLoad.ts`, the only place the app writes to an outside system. On an approved batch an admin names a

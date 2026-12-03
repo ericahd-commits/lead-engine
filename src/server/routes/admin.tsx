@@ -131,6 +131,16 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
                 someone marked as needing info. Switched off, a reviewer approves every lead.
               </span>
             </label>
+            <label style="display:flex;gap:10px;align-items:flex-start">
+              <input type="hidden" name="categoryCheckShown" value="1" />
+              <input type="checkbox" name="categoryCheck" value="1" checked={settings.categoryCheck} style="margin-top:3px" />
+              <span>
+                <b>Check the category of beauty leads.</b> When an export batch is made, leads from a beauty scrape whose
+                Google category is not beauty related (a gym, a hotel, a medical clinic) are put into a separate batch, which
+                is not sent for approval by itself. Scrapes for other kinds of business are not checked. Switched off, every
+                approved lead goes into the one batch.
+              </span>
+            </label>
             <label>
               VICIdial lists kept as do-not-call lists (list IDs, one per line). A lead whose number is found in one of these is
               blocked as DNC. Saving re-sorts the leads already looked up.
@@ -225,6 +235,7 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
       // An unticked box is not sent, so the hidden field says the box was on the form.
       handsFree: "handsFreeShown" in form ? "handsFree" in form : current.handsFree,
       autoApprove: "autoApproveShown" in form ? "autoApprove" in form : current.autoApprove,
+      categoryCheck: "categoryCheckShown" in form ? "categoryCheck" in form : current.categoryCheck,
       viciDncListIds: "viciDncListIds" in form ? str(form, "viciDncListIds").split(/[\s,]+/) : current.viciDncListIds,
     } as unknown as Settings;
     let saved: Settings;

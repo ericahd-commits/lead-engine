@@ -6,6 +6,8 @@ import { assertApproved, snapshotHash } from "./gate.js";
 import { getDncState, phonesOnDnc } from "./pipeline/dnc.js";
 import type { GoogleFacts } from "./enrich.js";
 import { splitPhone } from "./pipeline/normalize.js";
+import { loadSettings } from "./settings.js";
+import { judgeTopic, topicFor } from "./topics.js";
 
 export class ExportError extends Error {}
 
@@ -22,7 +24,23 @@ export type BatchRow = {
   approved_by: number | null;
   approved_at: Date | null;
   result_json: Record<string, unknown> | null;
+  topic_json: BatchTopic | null;
   created_at: Date;
+};
+
+// What the category check found when the batch was made (see topics.ts).
+export type BatchTopic = {
+  label: string;
+  // True for the batch that holds the leads that are NOT that kind of business.
+  offTopic: boolean;
+  // Leads of this batch that were judged, and the ones with no category that could not be.
+  checked: number;
+  unknown: number;
+  // On the main batch: how many leads were moved out, and where to. On the other: where from.
+  moved: number;
+  otherBatchId: number | null;
+  // The categories of the leads that were moved out, most frequent first.
+  categories: { category: string; leads: number }[];
 };
 
 export type BatchLead = {
@@ -85,7 +103,7 @@ export async function getBatchLeads(db: Db, batchId: number): Promise<BatchLead[
 export async function createBatch(
   db: Db,
   input: { user: User; name: string; targetRef: string | null; runId: number | null },
-): Promise<{ batchId: number; leadCount: number }> {
+): Promise<{ batchId: number; leadCount: number; offTopic: boolean; other: { batchId: number; leadCount: number; label: string } | null }> {
   const name = input.name.replace(/\s+/g, " ").trim();
   if (!name) throw new ExportError("Give the batch a name.");
 
@@ -113,7 +131,68 @@ export async function createBatch(
       throw new ExportError("There are no approved leads waiting to be exported.");
     }
     await logAudit(tx, input.user, "export.batch_created", `export_batch:${batchId}`, { name, leads: added.length });
-    return { batchId, leadCount: added.length };
+
+    // The category check: leads that are not the kind of business their scrape was looking for
+    // go into a batch of their own, so the main file holds only what was asked for.
+    if (!(await loadSettings(tx)).categoryCheck) return { batchId, leadCount: added.length, offTopic: false, other: null };
+    const facts = await many<{ id: number; business_name: string | null; category: string | null; google_category: string | null; source_name: string }>(
+      tx,
+      `SELECT l.id, l.business_name, l.category, e.google_json->>'category' AS google_category, s.name AS source_name
+         FROM export_batch_leads b JOIN leads l ON l.id = b.lead_id
+         JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
+         LEFT JOIN lead_enrichment e ON e.lead_id = l.id
+        WHERE b.batch_id = $1`,
+      [batchId],
+    );
+    let label = "";
+    let checked = 0;
+    let unknown = 0;
+    const off: number[] = [];
+    const offCategories = new Map<string, number>();
+    for (const lead of facts) {
+      const topic = topicFor(lead.source_name);
+      if (!topic) continue;
+      label = label && label !== topic.label ? "on topic" : topic.label;
+      const verdict = judgeTopic(topic, { categories: [lead.google_category, lead.category], name: lead.business_name });
+      if (verdict === "unknown") unknown += 1;
+      else checked += 1;
+      if (verdict === "off") {
+        off.push(lead.id);
+        const category = (lead.google_category || lead.category || "").trim();
+        offCategories.set(category, (offCategories.get(category) ?? 0) + 1);
+      }
+    }
+    if (!label) return { batchId, leadCount: added.length, offTopic: false, other: null };
+    const categories = [...offCategories].sort((a, b) => b[1] - a[1]).map(([category, leads]) => ({ category, leads }));
+    const note = (topic: BatchTopic) => JSON.stringify(topic);
+    if (off.length === 0) {
+      await tx.query("UPDATE export_batches SET topic_json = $2::jsonb WHERE id = $1", [batchId, note({ label, offTopic: false, checked, unknown, moved: 0, otherBatchId: null, categories: [] })]);
+      return { batchId, leadCount: added.length, offTopic: false, other: null };
+    }
+    const otherName = label === "on topic" ? `${name} (other categories)` : `${name} (not ${label} related)`;
+    if (off.length === added.length) {
+      // Nothing is left for a main batch: this batch is the "other" one.
+      await tx.query("UPDATE export_batches SET name = $2, topic_json = $3::jsonb WHERE id = $1", [
+        batchId,
+        otherName,
+        note({ label, offTopic: true, checked, unknown: 0, moved: off.length, otherBatchId: null, categories }),
+      ]);
+      await logAudit(tx, input.user, "export.category_check", `export_batch:${batchId}`, { label, checked, offTopic: off.length, allOffTopic: true });
+      return { batchId, leadCount: added.length, offTopic: true, other: null };
+    }
+    const other = await one<{ id: number }>(
+      tx,
+      `INSERT INTO export_batches (name, target, target_ref, status, created_by, topic_json)
+       VALUES ($1, 'csv', $2, 'draft', $3, $4::jsonb) RETURNING id`,
+      [otherName, input.targetRef?.trim() || null, input.user.id, note({ label, offTopic: true, checked: off.length, unknown: 0, moved: off.length, otherBatchId: batchId, categories })],
+    );
+    await tx.query("UPDATE export_batch_leads SET batch_id = $2 WHERE batch_id = $1 AND lead_id = ANY($3::int[])", [batchId, other!.id, off]);
+    await tx.query("UPDATE export_batches SET topic_json = $2::jsonb WHERE id = $1", [
+      batchId,
+      note({ label, offTopic: false, checked: checked - off.length, unknown, moved: off.length, otherBatchId: other!.id, categories }),
+    ]);
+    await logAudit(tx, input.user, "export.category_check", `export_batch:${batchId}`, { label, checked, offTopic: off.length, otherBatchId: other!.id, leads: off });
+    return { batchId, leadCount: added.length - off.length, offTopic: false, other: { batchId: other!.id, leadCount: off.length, label } };
   });
 }
 

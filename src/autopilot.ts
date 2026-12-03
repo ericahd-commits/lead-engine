@@ -130,7 +130,7 @@ export async function pipelineTick(db: Db, config: Config, fetchImpl: FetchLike)
         await logAudit(db, "system", "autopilot.batch_prepared", `export_batch:${batch.batchId}`, { leads: batch.leadCount });
         // With two-person approval on, the request has to come from a person, so the batch is
         // left as a draft for someone to send for approval.
-        if (!config.requireSecondApprover) {
+        if (!config.requireSecondApprover && !batch.offTopic) {
           await requestApproval(db, { user: who, subjectType: "export_batch", subjectId: batch.batchId, note: "Prepared automatically (hands-free)." });
         }
       } catch (error) {
