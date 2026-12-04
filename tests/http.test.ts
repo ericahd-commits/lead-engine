@@ -217,7 +217,7 @@ describe("the whole path through the pages", () => {
       defaultCountry: "US",
       enrichMaxPerLeadUsd: 0.012,
       enrichMonthlyCapUsd: 25,
-      enrichReviewsPerLead: 100,
+      enrichReviewsPerLead: 0,
       enrichMinReviews: 9,
       autoApprove: true,
       categoryCheck: true,

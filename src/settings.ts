@@ -88,7 +88,9 @@ export const DEFAULT_SETTINGS: Settings = {
   // Place $0.003 + place details $0.002 + website contacts $0.002 + one named person $0.005.
   enrichMaxPerLeadUsd: 0.012,
   // The lead team's own Apify task read 100 reviews per place.
-  enrichReviewsPerLead: 100,
+  // 0 since 4 Dec 2026: reading 100 reviews a lead made a run cost about five times as much
+  // ($0.03 a lead against $0.006). An admin can turn it back on in Settings.
+  enrichReviewsPerLead: 0,
   enrichMinReviews: 9,
   // Off until an admin ticks it in Settings, so the first automatic spend is a person's choice.
   handsFree: false,

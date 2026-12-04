@@ -49,7 +49,7 @@ const ITEMS = [
   { title: "Gone Grooming", address: "3 Ash St, Dayton, OH 45402", placeId: ID("G"), permanentlyClosed: true },
 ];
 
-const ON = { ...DEFAULT_SETTINGS, handsFree: true };
+const ON = { ...DEFAULT_SETTINGS, handsFree: true, enrichReviewsPerLead: 100 };
 
 const VICI = { url: "https://dialer.example.test/vicidial/non_agent_api.php", user: "leadengine", pass: "s3cret-pass" };
 
