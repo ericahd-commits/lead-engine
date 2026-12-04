@@ -8,6 +8,7 @@ import { decideLeads } from "../src/reviews.js";
 import { createApp } from "../src/server/app.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
 import { many } from "../src/db/db.js";
+import { notEligible } from "../src/notFit.js";
 import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
 
 const ID = (letter: string) => `ChIJ${letter.repeat(23)}`;
@@ -415,6 +416,33 @@ describe("enrichment through the pages", () => {
 
       // Asking again for the beauty leads finds none left, and says so without making a run.
       expect(message(await post(app, rita, "/enrich", { import_id: String(runId), kind: "beauty", limit: "" }))).toContain("None of the 1 waiting lead(s) here has a scraped category that says beauty.");
+      // Ticked with "send the unticked ones to Not eligible": the other categories of the same
+      // scrape leave the queue with that reason; a lead with no category and other scrapes stay.
+      const spa = await importCsv(
+        db,
+        reviewer,
+        "Name,Phone,Address,City,State,Zip,Category\n" +
+          "Calm Hands,213-555-0101,1 A St,Los Angeles,CA,90001,Massage spa\n" +
+          "Cut Above,213-555-0102,2 B St,Los Angeles,CA,90002,Beauty salon\n" +
+          "Polish Bar,213-555-0103,3 C St,Los Angeles,CA,90003,Nail salon\n" +
+          "No Label,213-555-0104,4 D St,Los Angeles,CA,90004,\n",
+        "Octoparse: Spa / Massage – CA",
+      );
+      const vet = await importCsv(db, reviewer, "Name,Phone,Address,City,State,Zip,Category\nPaws Clinic,213-555-0105,5 E St,Los Angeles,CA,90005,Veterinarian\n", "Octoparse: Referrizer Vet");
+      expect((await get(app, rita, "/enrich")).replace(/\s+/g, " ")).toContain("Send the unticked categories of the same scrape to Not eligible");
+      expect(message(await post(app, rita, "/enrich", { from: "categories", category: ["massage spa"], aside: "1" }))).toContain(
+        "Nothing is spent until an admin approves it. 2 lead(s) in the unticked categories of the same scrape(s) went to Not eligible.",
+      );
+      expect((await leadStatuses(db, spa.runId)).map((lead) => [lead.name, lead.status, lead.reason])).toEqual([
+        ["Calm Hands", "in_review", null],
+        ["Cut Above", "rejected", "Category not picked for this scrape: Beauty salon"],
+        ["Polish Bar", "rejected", "Category not picked for this scrape: Nail salon"],
+        ["No Label", "in_review", null],
+      ]);
+      expect(await countEligible(db, vet.runId)).toBe(1);
+      const aside = await notEligible(db);
+      expect(aside.counts.unpicked).toBe(2);
+      expect(await get(app, rita, "/not-eligible?why=unpicked")).toContain("Cut Above");
       // A kind the app does not know is refused, not treated as "all".
       expect(message(await post(app, rita, "/enrich", { import_id: String(runId), kind: "plumbing", limit: "" }))).toContain('"plumbing" is not a kind of business this app knows.');
       await db.close();

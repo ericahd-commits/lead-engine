@@ -261,11 +261,10 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
             ) : null}
             {can(session, "reviewer") ? (
               <div class="card-f">
-                <span class="fill muted small">
-                  {handsFree
-                    ? "Enriches every waiting lead in the ticked categories; the run starts right away, within the monthly limit."
-                    : "Enriches every waiting lead in the ticked categories. Asking costs nothing; the cost limit is shown to the admin who approves."}
-                </span>
+                <label class="fill small" style="display:flex;gap:8px;align-items:center">
+                  <input type="checkbox" name="aside" value="1" checked />
+                  <span>Send the unticked categories of the same scrape to Not eligible</span>
+                </label>
                 <button class="primary lift" type="submit">
                   Enrich the ticked categories
                 </button>
@@ -524,23 +523,25 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     const fromCategories = str(form, "from") === "categories";
     const categories = fromCategories ? list(form, "category") : null;
     if (categories && categories.length === 0) return ok(c, "/enrich", "Tick at least one category to enrich.");
+    const setAsideOthers = fromCategories && str(form, "aside") === "1";
+    const aside = (n: number) => (n > 0 ? ` ${count(n)} lead(s) in the unticked categories of the same scrape(s) went to Not eligible.` : "");
     // Hands-free: no per-run approval. The run is made within the monthly limit and started now.
     if ((await loadSettings(db)).handsFree) {
-      const run = await createEnrichRun(db, { user: session.user, importId, limit, kind, categories, auto: true });
+      const run = await createEnrichRun(db, { user: session.user, importId, limit, kind, categories, setAsideOthers, auto: true });
       try {
         await startEnrichRun(db, config, http, { user: session.user, runId: run.runId });
       } catch (error) {
         if (!(error instanceof ApifyError) && !(error instanceof EnrichError)) throw error;
-        return ok(c, "/enrich", `The run for ${count(run.leads)} lead(s) was made but did not start: ${error.message} Nothing was spent. Use "Start the run" to try again.`);
+        return ok(c, "/enrich", `The run for ${count(run.leads)} lead(s) was made but did not start: ${error.message} Nothing was spent. Use "Start the run" to try again.${aside(run.setAside)}`);
       }
-      return ok(c, "/enrich", `Enrichment of ${count(run.leads)} lead(s) has started. It can cost up to ${usd(run.maxCostUsd)}.`);
+      return ok(c, "/enrich", `Enrichment of ${count(run.leads)} lead(s) has started. It can cost up to ${usd(run.maxCostUsd)}.${aside(run.setAside)}`);
     }
     const made = await db.tx(async (tx) => {
-      const run = await createEnrichRun(tx, { user: session.user, importId, limit, kind, categories });
+      const run = await createEnrichRun(tx, { user: session.user, importId, limit, kind, categories, setAsideOthers });
       await requestApproval(tx, { user: session.user, subjectType: "enrich_run", subjectId: run.runId });
       return run;
     });
-    return ok(c, "/enrich", `Asked for approval to enrich ${count(made.leads)} lead(s), up to ${usd(made.maxCostUsd)}. Nothing is spent until an admin approves it.`);
+    return ok(c, "/enrich", `Asked for approval to enrich ${count(made.leads)} lead(s), up to ${usd(made.maxCostUsd)}. Nothing is spent until an admin approves it.${aside(made.setAside)}`);
   });
 
   // For a run that was approved but could not be started (Apify was unreachable, for example).

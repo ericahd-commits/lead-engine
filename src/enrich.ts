@@ -167,6 +167,9 @@ export function categoryKey(value: string | null | undefined): string {
 }
 const CATEGORY_KEY_SQL = "lower(btrim(coalesce(l.category, '')))";
 
+// The reason on a lead whose category was not ticked when the rest of its scrape was enriched.
+export const NOT_PICKED = "Category not picked for this scrape: ";
+
 export type WaitingCategory = {
   // The key a run is asked for; label is the category as written in the file.
   key: string;
@@ -263,8 +266,12 @@ export async function createEnrichRun(
   // that their name, says they are that kind of business. categories: category keys
   // (categoryKey) to enrich only the leads filed under those in their scraped file. Null: every
   // waiting lead of the choice.
-  input: { user: User; importId: number | null; limit: number | null; kind?: string | null; categories?: string[] | null; auto?: boolean },
-): Promise<{ runId: number; leads: number; maxCostUsd: number }> {
+  // setAsideOthers (with categories; asked for on 4 Dec 2026: a massage scrape also holds beauty
+  // salons): the waiting leads of the same scrape(s) filed under a category that was not ticked
+  // are rejected with that reason, so they leave the queue and are listed on the Not eligible
+  // page. Leads with no category are left waiting, since nothing says what they are.
+  input: { user: User; importId: number | null; limit: number | null; kind?: string | null; categories?: string[] | null; setAsideOthers?: boolean; auto?: boolean },
+): Promise<{ runId: number; leads: number; maxCostUsd: number; setAside: number }> {
   const settings = await loadSettings(db);
   // Leads with too few reviews leave the queue first, so the run is not made of them.
   await holdLowReviewLeads(db);
@@ -310,7 +317,21 @@ export async function createEnrichRun(
       JSON.stringify(leads.map((lead) => lead.id)),
     ]);
     await logAudit(tx, input.user, "enrich.requested", `enrich_run:${run!.id}`, { leads: leads.length, maxCostUsd, auto: Boolean(input.auto), reviewsPerLead: settings.enrichReviewsPerLead, importId: input.importId, kind: topic?.key ?? null, categories });
-    return { runId: run!.id, leads: leads.length, maxCostUsd };
+    let setAside = 0;
+    if (categories && input.setAsideOthers) {
+      const aside = await many<{ id: number }>(
+        tx,
+        `UPDATE leads l SET status = 'rejected', status_reason = '${NOT_PICKED}' || btrim(l.category), updated_at = now()
+          WHERE l.status = 'in_review' AND ${ELIGIBLE}
+            AND l.run_id IN (SELECT DISTINCT p.run_id FROM enrich_run_leads x JOIN leads p ON p.id = x.lead_id WHERE x.run_id = $1)
+            AND ${CATEGORY_KEY_SQL} <> '' AND NOT (${CATEGORY_KEY_SQL} = ANY($2::text[]))
+          RETURNING l.id`,
+        [run!.id, categories],
+      );
+      setAside = aside.length;
+      if (setAside > 0) await logAudit(tx, input.user, "enrich.categories_set_aside", `enrich_run:${run!.id}`, { count: setAside, kept: categories, leads: aside.map((row) => row.id) });
+    }
+    return { runId: run!.id, leads: leads.length, maxCostUsd, setAside };
   });
 }
 

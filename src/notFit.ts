@@ -1,4 +1,5 @@
 import { many, type Db } from "./db/db.js";
+import { NOT_PICKED } from "./enrich.js";
 import { judgeTopic, topicFor } from "./topics.js";
 
 // The leads that do not fit what their scrape was looking for (a gym in a beauty scrape), for the
@@ -87,6 +88,7 @@ export const REASONS = [
   ["closed", "Permanently closed"],
   ["rejected", "Rejected by a reviewer"],
   ["category", "Category not a fit"],
+  ["unpicked", "Category not picked"],
 ] as const;
 export type Reason = (typeof REASONS)[number][0];
 
@@ -107,6 +109,7 @@ function reasonOf(status: string, why: string | null): Reason | null {
   if (status !== "rejected") return null;
   if (/^Fewer than \d+ Google reviews/.test(why ?? "")) return "reviews";
   if (/permanently closed/i.test(why ?? "")) return "closed";
+  if ((why ?? "").startsWith(NOT_PICKED)) return "unpicked";
   return "rejected";
 }
 

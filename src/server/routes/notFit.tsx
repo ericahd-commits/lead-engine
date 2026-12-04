@@ -14,6 +14,7 @@ const ABOUT: Record<Reason, string> = {
   reviews: "Fewer Google reviews than the minimum in Settings. They may qualify later as they collect reviews; a reviewer can approve one from the Rejected tab.",
   closed: "Google lists the business as permanently closed.",
   rejected: "A reviewer rejected the lead, with the reason shown.",
+  unpicked: "Left unticked on the Enrich page when the rest of their scrape was enriched (beauty salons in a massage scrape). A reviewer can approve one from the Rejected tab, and it then waits for enrichment again.",
   category: "The Google category is not what the scrape was looking for (a gym in a beauty scrape). These are still on their way: at export they go into a separate batch, and they could suit another campaign.",
 };
 
