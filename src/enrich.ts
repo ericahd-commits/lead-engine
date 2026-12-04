@@ -91,7 +91,7 @@ export async function holdLowReviewLeads(db: Db): Promise<number> {
 // The minimum-reviews rule as the Checks page shows it.
 export type ReviewRuleState = { min: number; passed: number; unknown: number; rejected: number };
 
-export async function reviewRuleState(db: Db): Promise<ReviewRuleState> {
+export async function reviewRuleState(db: Db, runId: number | null = null): Promise<ReviewRuleState> {
   const min = (await loadSettings(db)).enrichMinReviews;
   const row = await one<{ passed: number; unknown: number; rejected: number }>(
     db,
@@ -101,7 +101,8 @@ export async function reviewRuleState(db: Db): Promise<ReviewRuleState> {
        FROM (SELECT l.status = 'in_review' AND ${ELIGIBLE} AS waiting,
                     l.status = 'rejected' AND l.status_reason LIKE 'Fewer than % Google reviews%' AS few,
                     ${SCRAPED_REVIEWS} AS reviews
-               FROM leads l WHERE l.status IN ('in_review', 'rejected')) x`,
+               FROM leads l WHERE l.status IN ('in_review', 'rejected') AND ($1::int IS NULL OR l.run_id = $1::int)) x`,
+    [runId],
   );
   return { min, passed: row?.passed ?? 0, unknown: row?.unknown ?? 0, rejected: row?.rejected ?? 0 };
 }

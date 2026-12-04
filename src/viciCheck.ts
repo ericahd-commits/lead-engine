@@ -63,7 +63,10 @@ export type ViciState = {
   running: boolean;
 };
 
-export async function getViciState(db: Db, config: Pick<Config, "viciApi">): Promise<ViciState> {
+export type ViciCounts = { waiting: number; checked: number; held: number; dncBlocked: number };
+
+/** What the live check found, for every lead or (runId) for the leads of one imported file. */
+export async function viciCounts(db: Db, runId: number | null = null): Promise<ViciCounts> {
   const counts = await one<{ waiting: number; checked: number; held: number; dnc: number }>(
     db,
     `SELECT (count(*) FILTER (WHERE ${WAITING}))::int AS waiting,
@@ -71,8 +74,14 @@ export async function getViciState(db: Db, config: Pick<Config, "viciApi">): Pro
             (count(*) FILTER (WHERE l.vici_checked_at IS NOT NULL AND l.status = 'in_vici'))::int AS held,
             (count(*) FILTER (WHERE l.status = 'blocked_dnc' AND EXISTS (
                SELECT 1 FROM dedupe_matches m WHERE m.lead_id = l.id AND m.match_type = 'dnc' AND m.matched_ref LIKE 'vici_list:%')))::int AS dnc
-     FROM leads l`,
+     FROM leads l WHERE ($1::int IS NULL OR l.run_id = $1::int)`,
+    [runId],
   );
+  return { waiting: counts?.waiting ?? 0, checked: counts?.checked ?? 0, held: counts?.held ?? 0, dncBlocked: counts?.dnc ?? 0 };
+}
+
+export async function getViciState(db: Db, config: Pick<Config, "viciApi">): Promise<ViciState> {
+  const counts = await viciCounts(db);
   const latest = await one<ViciCheck>(db, "SELECT * FROM vici_checks ORDER BY id DESC LIMIT 1");
   const waitingFrom = await many<{ name: string; runId: number; waiting: number }>(
     db,
@@ -85,11 +94,11 @@ export async function getViciState(db: Db, config: Pick<Config, "viciApi">): Pro
   const names = await many<{ list_id: string; name: string }>(db, "SELECT list_id, name FROM vici_list_names");
   return {
     connected: Boolean(config.viciApi),
-    waiting: counts?.waiting ?? 0,
+    waiting: counts.waiting,
     waitingFrom,
-    checked: counts?.checked ?? 0,
-    held: counts?.held ?? 0,
-    dncBlocked: counts?.dnc ?? 0,
+    checked: counts.checked,
+    held: counts.held,
+    dncBlocked: counts.dncBlocked,
     dncLists: ids.map((listId) => ({ listId, name: names.find((row) => row.list_id === listId)?.name ?? null })),
     latest,
     running: latest?.status === "running",

@@ -381,6 +381,17 @@ describe("the live VICIdial check on the pages", () => {
     expect(message((await browser.post("/checks/run", {})).location, "ok")).toContain("Every lead that can be exported has already been looked up in VICIdial.");
     await viciChecksIdle();
     expect(asked).toHaveLength(2);
+
+    // The numbers are those of one file: the one waiting to be checked, else the newest; another
+    // file, or all of them together, can be chosen.
+    const tiles = (text: string) => [...text.matchAll(/<span[^>]*>(Looked up|Still to look up)<\/span><strong>(\d+)<\/strong>/g)].map((m) => `${m[1]} ${m[2]}`);
+    expect(tiles(after.text)).toEqual(["Looked up 2", "Still to look up 0"]);
+    expect(after.text).toMatch(new RegExp(`<option value="${runId}" selected(="")?>`));
+    const second = await importCsv(db, rita, "Name,Phone\nGamma Salon,937-555-0103\n", "Second file");
+    await db.query("UPDATE leads SET vici_checked_at = NULL WHERE run_id = $1", [second.runId]);
+    expect(tiles((await browser.get("/checks")).text)).toEqual(["Looked up 0", "Still to look up 1"]);
+    expect(tiles((await browser.get(`/checks?run=${runId}`)).text)).toEqual(["Looked up 2", "Still to look up 0"]);
+    expect(tiles((await browser.get("/checks?run=all")).text)).toEqual(["Looked up 2", "Still to look up 1"]);
     await db.close();
   });
 

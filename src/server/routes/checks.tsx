@@ -6,7 +6,7 @@ import { getKnownState, KNOWN_KINDS, KNOWN_LABEL, type KnownKind } from "../../p
 import type { FetchLike } from "../../adapters/octoparse.js";
 import { countEligible, holdLowReviewLeads, reviewRuleState } from "../../enrich.js";
 import { loadSettings } from "../../settings.js";
-import { getViciState, startViciCheck } from "../../viciCheck.js";
+import { getViciState, startViciCheck, viciCounts } from "../../viciCheck.js";
 import { can, need, ok, type App, type Deps } from "../http.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
@@ -142,7 +142,21 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
     const settings = await loadSettings(db);
     const vici = await getViciState(db, config);
     const toEnrich = await countEligible(db, null);
-    const reviewRule = await reviewRuleState(db);
+    // The numbers on the two cards are those of one file (asked for on 4 Dec 2026: the totals of
+    // every file together were confusing): the file being checked now, else the newest import.
+    // "All files together" is still a choice.
+    const files = await many<{ id: number; name: string; leads: number }>(
+      db,
+      `SELECT r.id, s.name, count(l.id)::int AS leads FROM runs r JOIN sources s ON s.id = r.source_id JOIN leads l ON l.run_id = r.id
+        GROUP BY r.id, s.name ORDER BY r.id DESC LIMIT 200`,
+    );
+    const askedRun = c.req.query("run") ?? "";
+    const checkingRun = vici.waitingFrom[0]?.runId ?? null;
+    const shownRun =
+      askedRun === "all" ? null : (files.find((file) => file.id === Number(askedRun))?.id ?? files.find((file) => file.id === checkingRun)?.id ?? files[0]?.id ?? null);
+    const shown = shownRun === null ? vici : await viciCounts(db, shownRun);
+    const reviewRule = await reviewRuleState(db, shownRun);
+    const fileName = (name: string) => name.replace(/^Octoparse: /, "");
     const dncLists = await many<FileRow>(
       db,
       `SELECT d.id, d.name, d.file_name, d.number_count, d.uploaded_at, u.name AS uploader,
@@ -179,8 +193,7 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
               {vici.running ? "Checks are running" : "Run every check again"}
             </button>
             <span class="muted small fill" style="text-wrap:pretty;max-width:none">
-              Nothing here needs a click: the VICIdial lookup starts by itself after every import, and the reviews rule runs about
-              twice a minute. This runs both again at once: it rejects waiting leads with too few Google reviews, then{" "}
+              Optional, both run by themselves. Rejects leads with too few reviews, then{" "}
               {!vici.connected
                 ? "would look leads up in VICIdial, once it is connected."
                 : vici.running
@@ -193,6 +206,26 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
             </span>
           </form>
         ) : null}
+        {files.length > 0 ? (
+          <form method="get" action="/checks" class="card" style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap" data-file-shown>
+            <label style="flex:1;min-width:260px">
+              File shown below
+              <select name="run" onchange="this.form.submit()">
+                {files.map((file) => (
+                  <option value={String(file.id)} selected={file.id === shownRun}>
+                    {fileName(file.name)} · import #{file.id} ({count(file.leads)} leads){vici.running && file.id === checkingRun ? " · being checked now" : ""}
+                  </option>
+                ))}
+                <option value="all" selected={shownRun === null}>
+                  All files together
+                </option>
+              </select>
+            </label>
+            <noscript>
+              <button type="submit">Show</button>
+            </noscript>
+          </form>
+        ) : null}
         <div class="card" style="display:grid;gap:12px">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
             <h2 style="margin:0">VICIdial, checked live</h2>
@@ -200,41 +233,26 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
           </div>
           {vici.connected ? (
             <>
-              <span class="muted small" style="text-wrap:pretty;max-width:none">
-                Each lead's phone number is looked up in VICIdial itself. A number found there, in any list, holds the lead back as
-                "already in VICIdial". This starts by itself after every import, and only reads: nothing is added or changed in
-                VICIdial. About 10 leads are looked up a second.
-              </span>
               <div class="tiles">
                 <div>
                   <span>Looked up</span>
-                  <strong>{count(vici.checked)}</strong>
+                  <strong>{count(shown.checked)}</strong>
                 </div>
                 <div>
                   <span>Found in VICIdial, held back</span>
-                  <strong>{count(vici.held)}</strong>
+                  <strong>{count(shown.held)}</strong>
                 </div>
                 <div>
-                  <span>On a VICIdial DNC list, blocked</span>
-                  <strong>{count(vici.dncBlocked)}</strong>
+                  <span title={vici.dncLists.map((list) => (list.name ? `${list.listId} ${list.name}` : list.listId)).join(" · ") || "No VICIdial list is marked as a do-not-call list."}>
+                    On a VICIdial DNC list, blocked
+                  </span>
+                  <strong>{count(shown.dncBlocked)}</strong>
                 </div>
                 <div>
                   <span>Still to look up</span>
-                  <strong>{count(vici.waiting)}</strong>
+                  <strong>{count(shown.waiting)}</strong>
                 </div>
               </div>
-              <span class="muted small" style="text-wrap:pretty;max-width:none">
-                {vici.dncLists.length > 0 ? (
-                  <>
-                    <b>Kept as do-not-call lists:</b>{" "}
-                    {vici.dncLists.map((list) => (list.name ? `${list.listId} ${list.name}` : list.listId)).join(" · ")}. A number found
-                    in one of these is blocked as DNC and can never be approved or exported.
-                  </>
-                ) : (
-                  <b>No VICIdial list is marked as a do-not-call list.</b>
-                )}{" "}
-                {can(session, "admin") ? <a href="/settings">Change the lists</a> : "An admin changes the lists in Settings."}
-              </span>
               {vici.running && vici.latest ? (
                 <div class="note">
                   <b>
@@ -270,10 +288,7 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
               ) : vici.latest?.status === "failed" ? (
                 <div class="note err">The last check stopped: {vici.latest.error}</div>
               ) : vici.latest ? (
-                <span class="muted small">
-                  Last check finished {when(vici.latest.finished_at ?? vici.latest.created_at)}: {count(vici.latest.checked)} looked up,{" "}
-                  {count(vici.latest.found)} found. A lead added to VICIdial after its lookup is not known here until it is looked up again.
-                </span>
+                <span class="muted small">Last check finished {when(vici.latest.finished_at ?? vici.latest.created_at)}.</span>
               ) : (
                 <span class="muted small">No check has run yet.</span>
               )}
@@ -293,12 +308,6 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
           </div>
           {reviewRule.min > 0 ? (
             <>
-              <span class="muted small" style="text-wrap:pretty;max-width:none">
-                A lead needs at least {count(reviewRule.min)} Google reviews to be enriched. The number is read from the scraped row; a lead
-                with fewer is rejected with that reason before any money is spent, and a reviewer can still approve it from the
-                Rejected tab. This runs by itself about twice a minute.{" "}
-                {can(session, "admin") ? <a href="/settings">Change the minimum</a> : "An admin changes the minimum in Settings."}
-              </span>
               <div class="tiles">
                 <div>
                   <span>Waiting, with {count(reviewRule.min)} or more</span>
@@ -311,16 +320,10 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
                   </strong>
                 </div>
                 <div>
-                  <span>No review count in the file</span>
+                  <span title="These leads are enriched, and then judged by the count Google returns.">No review count in the file</span>
                   <strong>{count(reviewRule.unknown)}</strong>
                 </div>
               </div>
-              {reviewRule.unknown > 0 ? (
-                <span class="muted small">
-                  {count(reviewRule.unknown)} waiting lead(s) came from a file without a review count. They are enriched, and then judged by the
-                  count Google returns.
-                </span>
-              ) : null}
             </>
           ) : (
             <span class="small">
