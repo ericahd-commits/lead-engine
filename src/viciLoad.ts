@@ -121,9 +121,10 @@ let listCache: { at: number; url: string; lists: ViciList[] } | null = null;
  * except the ones kept as do-not-call lists. Null when VICIdial cannot give them, so the page
  * falls back to typing a list ID.
  */
-export async function loadTargets(db: Db, fetchImpl: FetchLike, api: ViciApi): Promise<ViciList[] | null> {
+// fresh: read the lists from VICIdial now (the "Refresh lists" button), not from the 5-minute memory.
+export async function loadTargets(db: Db, fetchImpl: FetchLike, api: ViciApi, fresh = false): Promise<ViciList[] | null> {
   try {
-    if (!listCache || listCache.url !== api.url || Date.now() - listCache.at > 5 * 60_000) {
+    if (fresh || !listCache || listCache.url !== api.url || Date.now() - listCache.at > 5 * 60_000) {
       listCache = { at: Date.now(), url: api.url, lists: await viciAllLists(fetchImpl, api) };
     }
   } catch (error) {

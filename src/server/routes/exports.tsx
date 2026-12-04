@@ -221,7 +221,7 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
         planError = error.message;
       }
     }
-    const targets = loadable && config.viciApi ? await loadTargets(db, http, config.viciApi) : null;
+    const targets = loadable && config.viciApi ? await loadTargets(db, http, config.viciApi, c.req.query("lists") === "refresh") : null;
     const chosenList = askedList || String(result.listId ?? "") || lastList;
     const campaigns = [...new Set((targets ?? []).map((list) => list.campaignId))];
     const chosenCampaign = (targets ?? []).find((list) => list.listId === chosenList)?.campaignId ?? "";
@@ -419,6 +419,11 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                 </label>
                 <div class="fit">
                   <button type="submit">Check this list</button>
+                </div>
+                <div class="fit">
+                  <a class="btn" href={`/exports/${batch.id}?lists=refresh`} title="Reads the lists from VICIdial again, for a list made in the last few minutes.">
+                    Refresh lists
+                  </a>
                 </div>
                 <script dangerouslySetInnerHTML={{ __html: PICK_SCRIPT }} />
               </form>
