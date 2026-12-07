@@ -438,6 +438,9 @@ describe("enrichment through the pages", () => {
       expect(twoTables).toContain("Categories in Referrizer Vet");
       expect(twoTables).toContain(`data-categories-of="${spa.runId}"`);
       expect(twoTables).toContain(`data-categories-of="${vet.runId}"`);
+      // Each table says what the import's duplicate check found, and can ask to delete its scrape.
+      expect(twoTables).toContain("rows was a duplicate of an earlier file when it was imported.");
+      expect(twoTables).toContain(`formaction="/imports/${vet.runId}/request-delete"`);
       expect(message(await post(app, rita, "/enrich", { from: "categories", import_id: String(vet.runId), category: ["massage spa"] }))).toContain(
         "No waiting lead is filed under the ticked categories any more.",
       );

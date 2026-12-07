@@ -73,6 +73,15 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
         return { scrape, rows, folded: all.length - rows.length };
       })
       .filter((table) => table.rows.length + table.folded > 0);
+    // For each scrape: how many of its rows were taken out when it was imported because an
+    // earlier file already had the same business (asked on 7 Dec 2026: how to know two files
+    // were checked against each other), and whether a delete of it is waiting for an admin.
+    const dupes = new Map(
+      (await many<{ run_id: number; n: number }>(db, "SELECT run_id, count(*)::int AS n FROM leads WHERE status = 'duplicate' GROUP BY run_id")).map((row) => [row.run_id, row.n]),
+    );
+    const deleteAsked = new Set(
+      (await many<{ subject_id: number }>(db, "SELECT subject_id FROM approvals WHERE subject_type = 'run' AND status = 'pending'")).map((row) => row.subject_id),
+    );
     const running = runs.some((run) => run.status === "running");
     const vici = await getViciState(db, config);
     // The pending approval for each run, so an admin can approve right here.
@@ -223,10 +232,30 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
             <input type="hidden" name="from" value="categories" />
             <input type="hidden" name="import_id" value={String(scrape.id)} />
             <div class="card-h">
-              <h2>Categories in {scrapeName(scrape.name)}</h2>
+              <div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap">
+                <h2 style="margin:0">Categories in {scrapeName(scrape.name)}</h2>
+                {deleteAsked.has(scrape.id) ? (
+                  <a class="small" href="/approvals" style="font-weight:600">
+                    Delete requested
+                  </a>
+                ) : can(session, "reviewer") ? (
+                  <button
+                    class="danger sm"
+                    type="submit"
+                    formaction={`/imports/${scrape.id}/request-delete`}
+                    formnovalidate
+                    onclick="return confirm('Ask to delete this whole scrape and all of its leads? An admin has to approve it, and it cannot be undone.')"
+                  >
+                    Delete this scrape
+                  </button>
+                ) : null}
+              </div>
               <span class="muted small">
                 The {count(scrape.n)} waiting lead(s) of this scrape only (import #{scrape.id}), by the category in its file. Tick the
-                categories to enrich; the run is made of this scrape's leads and no other's.
+                categories to enrich; the run is made of this scrape's leads and no other's.{" "}
+                {(dupes.get(scrape.id) ?? 0) > 0
+                  ? `${count(dupes.get(scrape.id)!)} row(s) of this file were duplicates, of an earlier file or within this one, and were taken out when it was imported, so they are not here.`
+                  : "None of this file's rows was a duplicate of an earlier file when it was imported."}
               </span>
             </div>
             <div class="scroll">
