@@ -9,6 +9,7 @@ import {
   EnrichError,
   eligibleByCategory,
   notPickedByScrape,
+  setAsideRest,
   eligibleByImport,
   enrichRunSources,
   listEnrichRuns,
@@ -31,6 +32,9 @@ type Discarded = { lead_id: number; business_name: string | null; outcome: strin
 
 // Enrichment: a paid lookup on Apify of leads that passed the duplicate check. Asking is free;
 // the run starts, and money is spent, only when an admin approves it.
+// What the "No category in the file" box sends: an empty value would be dropped from the form.
+const NO_CATEGORY = "__none__";
+
 export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps): void {
   const http: FetchLike = fetchImpl ?? ((url, init) => fetch(url, init));
 
@@ -270,6 +274,17 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                     </button>
                   ) : null}
                   <a href={`/not-eligible?why=unpicked&run=${scrape.id}`}>See them</a>
+                  {can(session, "reviewer") ? (
+                    <button
+                      class="sm"
+                      type="submit"
+                      formaction="/enrich/set-aside-rest"
+                      formnovalidate
+                      title="Sends the leads still waiting in this scrape to Not eligible too, so this table leaves the page. Put them back undoes it."
+                    >
+                      Send the {count(scrape.n)} still waiting there too
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -289,7 +304,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                     <tr data-category={item.key}>
                       {can(session, "reviewer") ? (
                         <td>
-                          <input type="checkbox" name="category" value={item.key} aria-label={`Enrich ${item.label || "the leads with no category"}`} />
+                          <input type="checkbox" name="category" value={item.key || NO_CATEGORY} aria-label={`Enrich ${item.label || "the leads with no category"}`} />
                         </td>
                       ) : null}
                       <td>{item.key ? <strong>{item.label}</strong> : <span class="muted">No category in the file</span>}</td>
@@ -593,7 +608,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     // unticked table sends no category at all, so the table names itself and is never read as
     // "every waiting lead".
     const fromCategories = str(form, "from") === "categories";
-    const categories = fromCategories ? list(form, "category") : null;
+    const categories = fromCategories ? list(form, "category").map((key) => (key === NO_CATEGORY ? "" : key)) : null;
     if (categories && categories.length === 0) return ok(c, "/enrich", "Tick at least one category to enrich.");
     const setAsideOthers = fromCategories && str(form, "aside") === "1";
     const aside = (n: number) => (n > 0 ? ` ${count(n)} lead(s) in the unticked categories of the same scrape went to Not eligible.` : "");
@@ -614,6 +629,13 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
       return run;
     });
     return ok(c, "/enrich", `Asked for approval to enrich ${count(made.leads)} lead(s), up to ${usd(made.maxCostUsd)}. Nothing is spent until an admin approves it.${aside(made.setAside)}`);
+  });
+
+  app.post("/enrich/set-aside-rest", async (c) => {
+    const session = need(c, "reviewer");
+    const runId = Number(str(c.get("form"), "import_id")) || 0;
+    const n = runId ? await setAsideRest(db, { user: session.user, runId }) : 0;
+    return ok(c, "/enrich", n > 0 ? `${count(n)} lead(s) still waiting in that scrape went to Not eligible. "Put them back" on the Not eligible page undoes it.` : "No lead of that scrape was still waiting, so nothing changed.");
   });
 
   // For a run that was approved but could not be started (Apify was unreachable, for example).

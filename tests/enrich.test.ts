@@ -458,30 +458,42 @@ describe("enrichment through the pages", () => {
         "No waiting lead is filed under the ticked categories any more.",
       );
       expect(message(await post(app, rita, "/enrich", { from: "categories", import_id: String(spa.runId), category: ["massage spa"], aside: "1" }))).toContain(
-        "Nothing is spent until an admin approves it. 2 lead(s) in the unticked categories of the same scrape went to Not eligible.",
+        "Nothing is spent until an admin approves it. 3 lead(s) in the unticked categories of the same scrape went to Not eligible.",
       );
+      // The lead with no category goes too, so nothing of the scrape is left waiting.
       expect((await leadStatuses(db, spa.runId)).map((lead) => [lead.name, lead.status, lead.reason])).toEqual([
         ["Calm Hands", "in_review", null],
         ["Cut Above", "rejected", "Category not picked for this scrape: Beauty salon"],
         ["Polish Bar", "rejected", "Category not picked for this scrape: Nail salon"],
-        ["No Label", "in_review", null],
+        ["No Label", "rejected", "Category not picked for this scrape: no category in the file"],
       ]);
       expect(await countEligible(db, vet.runId)).toBe(1);
       const aside = await notEligible(db);
-      expect(aside.counts.unpicked).toBe(2);
+      expect(aside.counts.unpicked).toBe(3);
       expect(await get(app, rita, "/not-eligible?why=unpicked")).toContain("Cut Above");
-      // The set-aside leads can be put back, from the scrape's own table or from Not eligible.
-      expect(await get(app, rita, "/not-eligible?why=unpicked")).toContain("Put these 2 leads back");
-      const withAside = (await get(app, rita, "/enrich")).replace(/\s+/g, " ");
-      expect(withAside).toContain(`data-set-aside="${spa.runId}"`);
-      expect(withAside).toContain("<b>2 lead(s) of this scrape are in Not eligible</b>");
+      // With nothing of it waiting, the scrape's table has left the Enrich page.
+      expect(await get(app, rita, "/enrich")).not.toContain(`data-categories-of="${spa.runId}"`);
+      // The set-aside leads can be put back from Not eligible, and then from the scrape's own table.
+      expect(await get(app, rita, "/not-eligible?why=unpicked")).toContain("Put these 3 leads back");
       expect(message(await post(app, rita, "/not-eligible/put-back", { import_id: String(vet.runId) }))).toContain("nothing changed");
-      expect(message(await post(app, rita, "/not-eligible/put-back", { import_id: String(spa.runId) }))).toContain("2 lead(s) were put back and wait for enrichment again.");
-      expect((await leadStatuses(db, spa.runId)).map((lead) => [lead.name, lead.status, lead.reason]).slice(1, 3)).toEqual([
+      expect(message(await post(app, rita, "/not-eligible/put-back", { import_id: String(spa.runId) }))).toContain("3 lead(s) were put back and wait for enrichment again.");
+      expect((await leadStatuses(db, spa.runId)).map((lead) => [lead.name, lead.status, lead.reason]).slice(1)).toEqual([
         ["Cut Above", "in_review", null],
         ["Polish Bar", "in_review", null],
+        ["No Label", "in_review", null],
       ]);
       expect((await notEligible(db)).counts.unpicked).toBe(0);
+      // Ticking "No category in the file" keeps those leads; the rest can be sent off afterwards in one press.
+      expect(message(await post(app, rita, "/enrich", { from: "categories", import_id: String(spa.runId), category: ["__none__"], aside: "1" }))).toContain(
+        "enrich 1 lead(s)",
+      );
+      expect((await notEligible(db)).counts.unpicked).toBe(2);
+      await post(app, rita, "/not-eligible/put-back", { import_id: String(spa.runId) });
+      const withAside = (await get(app, rita, "/enrich")).replace(/\s+/g, " ");
+      expect(withAside).not.toContain(`data-set-aside="${spa.runId}"`);
+      await post(app, rita, "/enrich", { from: "categories", import_id: String(spa.runId), category: ["nail salon"] });
+      expect(message(await post(app, rita, "/enrich/set-aside-rest", { import_id: String(spa.runId) }))).toContain("1 lead(s) still waiting in that scrape went to Not eligible.");
+      expect(await get(app, rita, "/enrich")).not.toContain(`data-categories-of="${spa.runId}"`);
       // A kind the app does not know is refused, not treated as "all".
       expect(message(await post(app, rita, "/enrich", { import_id: String(runId), kind: "plumbing", limit: "" }))).toContain('"plumbing" is not a kind of business this app knows.');
       await db.close();

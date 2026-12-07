@@ -171,6 +171,24 @@ const CATEGORY_KEY_SQL = "lower(btrim(coalesce(l.category, '')))";
 // The reason on a lead whose category was not ticked when the rest of its scrape was enriched.
 export const NOT_PICKED = "Category not picked for this scrape: ";
 
+const NOT_PICKED_LABEL_SQL = "coalesce(nullif(btrim(l.category), ''), 'no category in the file')";
+
+// Sends every lead of a scrape that is still waiting to Not eligible, with the same reason as an
+// unticked category (asked for on 7 Dec 2026: a leftover lead or two kept the scrape's table on
+// the Enrich page after its chosen categories were enriched). "Put them back" undoes it.
+export async function setAsideRest(db: Db, input: { user: User; runId: number }): Promise<number> {
+  return await db.tx(async (tx) => {
+    const aside = await many<{ id: number }>(
+      tx,
+      `UPDATE leads l SET status = 'rejected', status_reason = '${NOT_PICKED}' || ${NOT_PICKED_LABEL_SQL}, updated_at = now()
+        WHERE l.status = 'in_review' AND ${ELIGIBLE} AND l.run_id = $1 RETURNING l.id`,
+      [input.runId],
+    );
+    if (aside.length > 0) await logAudit(tx, input.user, "enrich.rest_set_aside", `run:${input.runId}`, { count: aside.length, leads: aside.map((row) => row.id) });
+    return aside.length;
+  });
+}
+
 // Undoes "send the unticked categories to Not eligible" (asked for on 7 Dec 2026, after a scrape
 // was emptied that way by accident): the leads set aside with that reason, of one scrape or of
 // every scrape, wait for enrichment again. Leads rejected for any other reason are not touched.
@@ -297,7 +315,8 @@ export async function createEnrichRun(
   // setAsideOthers (with categories; asked for on 4 Dec 2026: a massage scrape also holds beauty
   // salons): the waiting leads of the same scrape(s) filed under a category that was not ticked
   // are rejected with that reason, so they leave the queue and are listed on the Not eligible
-  // page. Leads with no category are left waiting, since nothing says what they are.
+  // page. Since 7 Dec 2026 that includes the leads with no category, unless "No category in the
+  // file" was ticked too: left waiting, one of them kept a scrape's whole table on the page.
   input: { user: User; importId: number | null; limit: number | null; kind?: string | null; categories?: string[] | null; setAsideOthers?: boolean; auto?: boolean },
 ): Promise<{ runId: number; leads: number; maxCostUsd: number; setAside: number }> {
   const settings = await loadSettings(db);
@@ -352,10 +371,10 @@ export async function createEnrichRun(
     if (categories && input.setAsideOthers) {
       const aside = await many<{ id: number }>(
         tx,
-        `UPDATE leads l SET status = 'rejected', status_reason = '${NOT_PICKED}' || btrim(l.category), updated_at = now()
+        `UPDATE leads l SET status = 'rejected', status_reason = '${NOT_PICKED}' || ${NOT_PICKED_LABEL_SQL}, updated_at = now()
           WHERE l.status = 'in_review' AND ${ELIGIBLE}
             AND l.run_id IN (SELECT DISTINCT p.run_id FROM enrich_run_leads x JOIN leads p ON p.id = x.lead_id WHERE x.run_id = $1)
-            AND ${CATEGORY_KEY_SQL} <> '' AND NOT (${CATEGORY_KEY_SQL} = ANY($2::text[]))
+            AND NOT (${CATEGORY_KEY_SQL} = ANY($2::text[]))
           RETURNING l.id`,
         [run!.id, categories],
       );
