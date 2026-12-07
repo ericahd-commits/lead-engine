@@ -42,7 +42,20 @@ async function call(fetchImpl: FetchLike, token: string, path: string, post?: un
   const text = await response.text();
   if (response.status === 401 || response.status === 403) throw new ApifyError("Apify refused the API token (APIFY_API_TOKEN).");
   if (response.status === 402) throw new ApifyError("Apify refused the run: the account's spending limit or balance does not cover it.");
-  if (!response.ok) throw new ApifyError(`Apify answered with an error (HTTP ${response.status}).`);
+  if (!response.ok) {
+    // Apify says why in { error: { type, message } }; without it a refused run cannot be fixed
+    // (seen on 7 Dec 2026: a bare "HTTP 400"). The token travels in a header and is not echoed.
+    let why = "";
+    try {
+      const body: unknown = JSON.parse(text);
+      const error = isRecord(body) && isRecord(body.error) ? body.error : null;
+      const said = [error?.type, error?.message].filter((part): part is string => typeof part === "string" && part !== "").join(": ");
+      if (said) why = ` Apify said: ${said.replace(/\s+/g, " ").slice(0, 400)}`;
+    } catch {
+      // Not JSON; the status is all there is.
+    }
+    throw new ApifyError(`Apify answered with an error (HTTP ${response.status}).${why}`);
+  }
   try {
     return JSON.parse(text);
   } catch {

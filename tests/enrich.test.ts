@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { FetchLike } from "../src/adapters/octoparse.js";
 import { decideApproval, requestApproval } from "../src/approvals.js";
+import { startEnrichment } from "../src/adapters/apify.js";
 import { testConfig } from "../src/config.js";
 import { collectEnrichRun, countEligible, createEnrichRun, getEnrichRun, holdLowReviewLeads, judge, reviewRuleState, monthSpend, sameName, startEnrichRun } from "../src/enrich.js";
 import { batchCsv, createBatch, getBatchLeads } from "../src/exports.js";
@@ -100,6 +101,17 @@ describe("matching what came back to the lead", () => {
     const moved = judge(lead, { title: "Echo Clinic", address: "Suite 2, Pine Plaza", phoneUnformatted: "+19375550105", emails: ["hi@echoclinic.com"] });
     expect(moved).toMatchObject({ outcome: "matched", business_email: "hi@echoclinic.com" });
     expect(judge(lead, undefined).outcome).toBe("not_found");
+  });
+});
+
+describe("an answer from Apify that refuses the run", () => {
+  it("passes on the reason Apify gave", async () => {
+    const refuse: FetchLike = async () => new Response(JSON.stringify({ error: { type: "invalid-input", message: "Field input.placeIds must have at most 1000 items" } }), { status: 400 });
+    await expect(startEnrichment(refuse, "token", { placeIds: ["a"], searches: [] }, 1)).rejects.toThrow(
+      "Apify answered with an error (HTTP 400). Apify said: invalid-input: Field input.placeIds must have at most 1000 items",
+    );
+    const bare: FetchLike = async () => new Response("oops", { status: 500 });
+    await expect(startEnrichment(bare, "token", { placeIds: ["a"], searches: [] }, 1)).rejects.toThrow(/\(HTTP 500\)\.$/);
   });
 });
 
