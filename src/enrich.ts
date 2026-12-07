@@ -170,6 +170,32 @@ const CATEGORY_KEY_SQL = "lower(btrim(coalesce(l.category, '')))";
 // The reason on a lead whose category was not ticked when the rest of its scrape was enriched.
 export const NOT_PICKED = "Category not picked for this scrape: ";
 
+// Undoes "send the unticked categories to Not eligible" (asked for on 7 Dec 2026, after a scrape
+// was emptied that way by accident): the leads set aside with that reason, of one scrape or of
+// every scrape, wait for enrichment again. Leads rejected for any other reason are not touched.
+export async function putBackNotPicked(db: Db, input: { user: User; runId: number | null }): Promise<number> {
+  return await db.tx(async (tx) => {
+    const back = await many<{ id: number }>(
+      tx,
+      `UPDATE leads SET status = 'in_review', status_reason = NULL, updated_at = now()
+        WHERE status = 'rejected' AND left(status_reason, ${NOT_PICKED.length}) = '${NOT_PICKED}' AND ($1::int IS NULL OR run_id = $1::int)
+        RETURNING id`,
+      [input.runId],
+    );
+    if (back.length > 0) await logAudit(tx, input.user, "enrich.categories_put_back", input.runId ? `run:${input.runId}` : "run:all", { count: back.length, leads: back.map((row) => row.id) });
+    return back.length;
+  });
+}
+
+// How many leads of each scrape are set aside as "category not picked".
+export async function notPickedByScrape(db: Db): Promise<Map<number, number>> {
+  const rows = await many<{ run_id: number; n: number }>(
+    db,
+    `SELECT run_id, count(*)::int AS n FROM leads WHERE status = 'rejected' AND left(status_reason, ${NOT_PICKED.length}) = '${NOT_PICKED}' GROUP BY run_id`,
+  );
+  return new Map(rows.map((row) => [row.run_id, row.n]));
+}
+
 export type WaitingCategory = {
   // The key a run is asked for; label is the category as written in the file.
   key: string;

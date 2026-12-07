@@ -469,6 +469,18 @@ describe("enrichment through the pages", () => {
       const aside = await notEligible(db);
       expect(aside.counts.unpicked).toBe(2);
       expect(await get(app, rita, "/not-eligible?why=unpicked")).toContain("Cut Above");
+      // The set-aside leads can be put back, from the scrape's own table or from Not eligible.
+      expect(await get(app, rita, "/not-eligible?why=unpicked")).toContain("Put these 2 leads back");
+      const withAside = (await get(app, rita, "/enrich")).replace(/\s+/g, " ");
+      expect(withAside).toContain(`data-set-aside="${spa.runId}"`);
+      expect(withAside).toContain("<b>2 lead(s) of this scrape are in Not eligible</b>");
+      expect(message(await post(app, rita, "/not-eligible/put-back", { import_id: String(vet.runId) }))).toContain("nothing changed");
+      expect(message(await post(app, rita, "/not-eligible/put-back", { import_id: String(spa.runId) }))).toContain("2 lead(s) were put back and wait for enrichment again.");
+      expect((await leadStatuses(db, spa.runId)).map((lead) => [lead.name, lead.status, lead.reason]).slice(1, 3)).toEqual([
+        ["Cut Above", "in_review", null],
+        ["Polish Bar", "in_review", null],
+      ]);
+      expect((await notEligible(db)).counts.unpicked).toBe(0);
       // A kind the app does not know is refused, not treated as "all".
       expect(message(await post(app, rita, "/enrich", { import_id: String(runId), kind: "plumbing", limit: "" }))).toContain('"plumbing" is not a kind of business this app knows.');
       await db.close();

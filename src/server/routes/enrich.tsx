@@ -8,6 +8,7 @@ import {
   createEnrichRun,
   EnrichError,
   eligibleByCategory,
+  notPickedByScrape,
   eligibleByImport,
   enrichRunSources,
   listEnrichRuns,
@@ -79,6 +80,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     const dupes = new Map(
       (await many<{ run_id: number; n: number }>(db, "SELECT run_id, count(*)::int AS n FROM leads WHERE status = 'duplicate' GROUP BY run_id")).map((row) => [row.run_id, row.n]),
     );
+    const setAside = await notPickedByScrape(db);
     const deleteAsked = new Set(
       (await many<{ subject_id: number }>(db, "SELECT subject_id FROM approvals WHERE subject_type = 'run' AND status = 'pending'")).map((row) => row.subject_id),
     );
@@ -257,6 +259,19 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                   ? `${count(dupes.get(scrape.id)!)} row(s) of this file were duplicates, of an earlier file or within this one, and were taken out when it was imported, so they are not here.`
                   : "None of this file's rows was a duplicate of an earlier file when it was imported."}
               </span>
+              {(setAside.get(scrape.id) ?? 0) > 0 ? (
+                <div class="small" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap" data-set-aside={String(scrape.id)}>
+                  <span>
+                    <b>{count(setAside.get(scrape.id)!)} lead(s) of this scrape are in Not eligible</b> because their category was left unticked.
+                  </span>
+                  {can(session, "reviewer") ? (
+                    <button class="sm" type="submit" formaction="/not-eligible/put-back" formnovalidate>
+                      Put them back
+                    </button>
+                  ) : null}
+                  <a href={`/not-eligible?why=unpicked&run=${scrape.id}`}>See them</a>
+                </div>
+              ) : null}
             </div>
             <div class="scroll">
               <table>

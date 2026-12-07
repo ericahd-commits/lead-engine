@@ -1,6 +1,7 @@
 import { notEligible, REASONS, shownCategory, type Reason } from "../../notFit.js";
-import type { App, Deps } from "../http.js";
-import { count, Page, render } from "../views.js";
+import { putBackNotPicked } from "../../enrich.js";
+import { can, need, ok, str, type App, type Deps } from "../http.js";
+import { count, Csrf, Page, render } from "../views.js";
 
 const PAGE_SIZE = 100;
 
@@ -14,17 +15,26 @@ const ABOUT: Record<Reason, string> = {
   reviews: "Fewer Google reviews than the minimum in Settings. They may qualify later as they collect reviews; a reviewer can approve one from the Rejected tab.",
   closed: "Google lists the business as permanently closed.",
   rejected: "A reviewer rejected the lead, with the reason shown.",
-  unpicked: "Left unticked on the Enrich page when the rest of their scrape was enriched (beauty salons in a massage scrape). A reviewer can approve one from the Rejected tab, and it then waits for enrichment again.",
+  unpicked: "Left unticked on the Enrich page when the rest of their scrape was enriched (beauty salons in a massage scrape). \"Put them back\" returns them to the Enrich page, where they wait for enrichment again.",
   category: "The Google category is not what the scrape was looking for (a gym in a beauty scrape). These are still on their way: at export they go into a separate batch, and they could suit another campaign.",
 };
 
 // "Not eligible": every lead that was set aside, organized by the reason, in one place. Reading
-// only: nothing here changes a lead.
+// only, with one exception: the leads left unticked on the Enrich page can be put back.
 export function registerNotFitRoutes(app: App, { db }: Deps): void {
   // The first version of this page listed only the category group.
   app.get("/not-a-fit", (c) => c.redirect("/not-eligible?why=category", 303));
 
+  app.post("/not-eligible/put-back", async (c) => {
+    const session = need(c, "reviewer");
+    const form = c.get("form");
+    const runId = Number(str(form, "run") || str(form, "import_id")) || null;
+    const n = await putBackNotPicked(db, { user: session.user, runId });
+    return ok(c, "/enrich", n > 0 ? `${count(n)} lead(s) were put back and wait for enrichment again.` : "No lead was set aside for an unticked category, so nothing changed.");
+  });
+
   app.get("/not-eligible", async (c) => {
+    const session = c.get("session");
     const found = await notEligible(db);
     const asked = c.req.query("why") ?? "";
     const why: Reason | null = REASONS.some(([key]) => key === asked) ? (asked as Reason) : null;
@@ -114,6 +124,15 @@ export function registerNotFitRoutes(app: App, { db }: Deps): void {
               {why ? (
                 <div class="pad small muted" style="padding-top:12px;padding-bottom:12px;border-bottom:1px solid var(--line)">
                   {ABOUT[why]}
+                  {why === "unpicked" && shown.length > 0 && can(session, "reviewer") ? (
+                    <form method="post" action="/not-eligible/put-back" style="margin-top:10px">
+                      <Csrf session={session} />
+                      {run ? <input type="hidden" name="run" value={String(run)} /> : null}
+                      <button class="primary sm" type="submit">
+                        Put {shown.length === 1 ? "this lead" : `these ${count(shown.length)} leads`} back
+                      </button>
+                    </form>
+                  ) : null}
                 </div>
               ) : null}
               {rows.length === 0 ? (
