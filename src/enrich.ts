@@ -32,6 +32,7 @@ export type EnrichRun = {
 };
 
 // The most one lead can cost: the place, its contacts and a named person, plus every review read.
+export const APIFY_MIN_RUN_LIMIT_USD = 0.5;
 export const perLeadMaxUsd = (settings: Pick<Settings, "enrichMaxPerLeadUsd" | "enrichReviewsPerLead">) =>
   settings.enrichMaxPerLeadUsd + settings.enrichReviewsPerLead * REVIEW_PRICE_USD;
 
@@ -326,7 +327,10 @@ export async function createEnrichRun(
             : "There are no leads waiting to be enriched.",
       );
     }
-    const maxCostUsd = Math.max(0.05, Math.ceil(leads.length * perLeadMaxUsd(settings) * 100) / 100 + 0.01);
+    // Apify refuses a run whose spending limit is under $0.50 (seen live on 7 Dec 2026, a 37-lead
+    // run: "max-total-charge-usd-below-minimum"), so a small run carries that limit. What it
+    // actually costs is still per lead.
+    const maxCostUsd = Math.max(APIFY_MIN_RUN_LIMIT_USD, Math.ceil(leads.length * perLeadMaxUsd(settings) * 100) / 100 + 0.01);
     const spent = await monthSpend(tx);
     if (spent + maxCostUsd > settings.enrichMonthlyCapUsd + 1e-9) {
       throw new EnrichError(

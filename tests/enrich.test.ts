@@ -124,7 +124,8 @@ describe("an enrichment run", () => {
     expect(await countEligible(db, null)).toBe(4);
     const { runId, leads, maxCostUsd } = await createEnrichRun(db, { user: reviewer, importId: null, limit: null });
     expect(leads).toBe(4);
-    expect(maxCostUsd).toBe(0.05);
+    // Apify takes no run with a limit under $0.50.
+    expect(maxCostUsd).toBe(0.5);
     // In a run already, so not offered to a second one.
     expect(await countEligible(db, null)).toBe(0);
 
@@ -138,7 +139,7 @@ describe("an enrichment run", () => {
     await startEnrichRun(db, config, fetchImpl, { user: admin, runId });
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ method: "POST", auth: "Bearer apify_test" });
-    expect(calls[0]!.url).toContain("/acts/compass~crawler-google-places/runs?maxTotalChargeUsd=0.05");
+    expect(calls[0]!.url).toContain("/acts/compass~crawler-google-places/runs?maxTotalChargeUsd=0.50");
     // The duplicate (place C) is not sent. The lead with no place ID is searched by name and address.
     expect(calls[0]!.body).toMatchObject({
       placeIds: [ID("A"), ID("B"), ID("D")],
@@ -304,7 +305,7 @@ describe("enrichment through the pages", () => {
     expect(before).not.toContain("apify_test");
     expect((await post(app, vic, "/enrich")).status).toBe(403);
 
-    expect(message(await post(app, rita, "/enrich", { limit: "" }))).toContain("Asked for approval to enrich 4 lead(s), up to $0.05");
+    expect(message(await post(app, rita, "/enrich", { limit: "" }))).toContain("Asked for approval to enrich 4 lead(s), up to $0.50");
     expect(calls).toHaveLength(0);
     // The admin gets the button on the Enrich page itself; a reviewer only sees that it is waiting.
     const annEnrich = await get(app, ann, "/enrich");
@@ -315,7 +316,7 @@ describe("enrichment through the pages", () => {
     expect(ritaEnrich).not.toContain("Approve and start");
     const approvals = await get(app, ann, "/approvals");
     expect(approvals).toContain("Enrich leads on Apify (costs money) #1");
-    expect(approvals).toContain("Up to $0.05");
+    expect(approvals).toContain("Up to $0.50");
     expect(approvals).toContain("Approve and start the run");
     // A reviewer cannot approve the spend.
     expect((await post(app, rita, "/approvals/1/decide", { decision: "approve" })).status).toBe(403);
@@ -327,7 +328,7 @@ describe("enrichment through the pages", () => {
     // Opening the page collects the finished run.
     const after = await get(app, rita, "/enrich");
     expect(after).toContain("2 enriched");
-    expect(after).toContain("1 different business, discarded");
+    expect(after).toContain("1 wrong business");
     expect(after).toContain("Totally Other Place");
     expect(after).toContain("$0.03");
     const lead = await get(app, rita, "/leads?tab=all&lead=1");

@@ -130,8 +130,8 @@ describe("hands-free", () => {
     const second = await pipelineTick(db, config, fetchImpl);
     expect(second.enrichStarted).toBe(1);
     expect(started).toHaveLength(1);
-    // Three leads at up to $0.062 each.
-    expect(started[0]!.url).toContain("maxTotalChargeUsd=0.20");
+    // Three leads at up to $0.062 each is $0.20, under the $0.50 Apify takes as the least limit of a run.
+    expect(started[0]!.url).toContain("maxTotalChargeUsd=0.50");
     expect(started[0]!.body).toMatchObject({ placeIds: [ID("A"), ID("B"), ID("G")], maxReviews: 100, reviewsSort: "newest", scrapeReviewsPersonalData: false });
     expect((await db.query("SELECT 1 FROM approvals")).rows).toHaveLength(0);
     expect((await db.query<{ auto: boolean }>("SELECT auto FROM enrich_runs")).rows).toEqual([{ auto: true }]);
@@ -191,18 +191,18 @@ describe("hands-free", () => {
     // Nothing is approved without enrichment.
     expect((await db.query("SELECT 1 FROM leads WHERE status = 'approved'")).rows).toHaveLength(0);
 
-    // Room for one lead only: the run is cut to what the limit allows.
-    await saveSettings(db, { ...ON, enrichMonthlyCapUsd: 0.1 }, admin.id);
+    // Room for two leads only (500 reviews make a lead cost up to $0.262): the run is cut to what the limit allows.
+    await saveSettings(db, { ...ON, enrichReviewsPerLead: 500, enrichMonthlyCapUsd: 0.6 }, admin.id);
     expect((await pipelineTick(db, config, fetchImpl)).enrichStarted).toBe(1);
-    expect((await db.query<{ lead_count: number }>("SELECT lead_count FROM enrich_runs")).rows).toEqual([{ lead_count: 1 }]);
+    expect((await db.query<{ lead_count: number }>("SELECT lead_count FROM enrich_runs")).rows).toEqual([{ lead_count: 2 }]);
 
     // Approval has its own switch. Both off: the results are stored and the lead waits for a reviewer.
     await saveSettings(db, { ...ON, handsFree: false, autoApprove: false }, admin.id);
     expect(await pipelineTick(db, config, fetchImpl)).toMatchObject({ collected: 1, approved: 0 });
     expect((await db.query("SELECT 1 FROM leads WHERE status = 'approved'")).rows).toHaveLength(0);
-    // Hands-free off, automatic approval on: the enriched lead is approved, and no batch is made.
+    // Hands-free off, automatic approval on: the two enriched leads are approved, and no batch is made.
     await saveSettings(db, { ...ON, handsFree: false, autoApprove: true }, admin.id);
-    expect(await pipelineTick(db, config, fetchImpl)).toMatchObject({ approved: 1, batchId: null, enrichStarted: null });
+    expect(await pipelineTick(db, config, fetchImpl)).toMatchObject({ approved: 2, batchId: null, enrichStarted: null });
     expect((await db.query("SELECT 1 FROM export_batches")).rows).toHaveLength(0);
     await db.close();
   });

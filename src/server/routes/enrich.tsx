@@ -409,13 +409,16 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                             {when(run.created_at)} {run.auto ? "· started automatically" : `by ${run.requester}`}
                           </div>
                           {runSources.get(run.id) ? (
-                            <div class="tiny" style="max-width:320px;white-space:normal">
-                              {runSources
+                            <div
+                              class="tiny clip"
+                              style="max-width:260px"
+                              title={runSources
                                 .get(run.id)!
-                                .slice(0, 4)
                                 .map((from) => `${scrapeName(from.name)} (${count(from.leads)})`)
                                 .join(", ")}
-                              {runSources.get(run.id)!.length > 4 ? `, and ${count(runSources.get(run.id)!.length - 4)} more` : ""}
+                            >
+                              {scrapeName(runSources.get(run.id)![0]!.name)}
+                              {runSources.get(run.id)!.length > 1 ? `, and ${count(runSources.get(run.id)!.length - 1)} more` : ""}
                             </div>
                           ) : null}
                         </td>
@@ -430,13 +433,30 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                         <td class="small">
                           {sum ? (
                             <>
-                              {count(sum.matched)} enriched · {count(sum.mismatch)} different business, discarded · {count(sum.notFound)} nothing found
-                              {sum.notReached ? ` · ${count(sum.notReached)} not reached` : ""}
-                              <div class="tiny muted">
-                                {count(sum.withEmail)} with an email · {count(sum.withSocial)} with social links · {count(sum.withContact)} with a named
-                                contact ({count(sum.contactsDiscarded)} contact(s) from another company not kept)
-                                {sum.closed ? ` · ${count(sum.closed)} permanently closed` : ""}
-                                {sum.withReviews !== undefined ? ` · ${count(sum.withReviews)} with reviews read` : ""}
+                              {/* Short on purpose (asked for on 7 Dec 2026): zero counts are left out, and the longer wording is in the tooltips. */}
+                              <span title="Enriched: Google returned the lead's own business. Wrong business: a different one came back, so nothing from it was kept. Not found: Google returned nothing.">
+                                {[
+                                  `${count(sum.matched)} enriched`,
+                                  sum.mismatch ? `${count(sum.mismatch)} wrong business` : "",
+                                  sum.notFound ? `${count(sum.notFound)} not found` : "",
+                                  sum.notReached ? `${count(sum.notReached)} not reached` : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </span>
+                              <div
+                                class="tiny muted"
+                                title={`Leads with a business email, with Instagram or Facebook links, and with a named owner or executive.${sum.contactsDiscarded ? ` ${count(sum.contactsDiscarded)} contact(s) from another company were not kept.` : ""}`}
+                              >
+                                {[
+                                  `Email ${count(sum.withEmail)}`,
+                                  `Social ${count(sum.withSocial)}`,
+                                  `Contact ${count(sum.withContact)}`,
+                                  sum.closed ? `Closed ${count(sum.closed)}` : "",
+                                  sum.withReviews ? `Reviews read ${count(sum.withReviews)}` : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
                               </div>
                             </>
                           ) : run.status === "running" && live && live.places !== null ? (
@@ -470,7 +490,11 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                           ) : (
                             <span class="muted">—</span>
                           )}
-                          {run.error ? <div class="tiny" style="color:var(--bad, #b42318)">{run.error}</div> : null}
+                          {run.error ? (
+                            <div class="tiny" style="color:var(--bad, #b42318);max-width:420px;white-space:normal" title={run.error}>
+                              {run.error.length > 110 ? `${run.error.slice(0, 110)}…` : run.error}
+                            </div>
+                          ) : null}
                         </td>
                         <td class="num">
                           {mayApprove ? (

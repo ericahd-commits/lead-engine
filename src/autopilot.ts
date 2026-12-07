@@ -4,7 +4,7 @@ import { ApprovalError, requestApproval } from "./approvals.js";
 import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
 import { many, one, type Db } from "./db/db.js";
-import { collectEnrichRun, countEligible, createEnrichRun, EnrichError, holdLowReviewLeads, monthSpend, perLeadMaxUsd, startEnrichRun } from "./enrich.js";
+import { APIFY_MIN_RUN_LIMIT_USD, collectEnrichRun, countEligible, createEnrichRun, EnrichError, holdLowReviewLeads, monthSpend, perLeadMaxUsd, startEnrichRun } from "./enrich.js";
 import { createBatch, ExportError } from "./exports.js";
 import { GateError } from "./gate.js";
 import { loadSettings } from "./settings.js";
@@ -91,7 +91,9 @@ export async function pipelineTick(db: Db, config: Config, fetchImpl: FetchLike)
         db,
         `SELECT 1 FROM enrich_runs WHERE auto AND status = 'failed' AND external_run_id IS NULL AND finished_at > now() - interval '${RETRY_AFTER_MIN} minutes' LIMIT 1`,
       );
-      const room = Math.floor((settings.enrichMonthlyCapUsd - (await monthSpend(db)) - 0.02) / perLeadMaxUsd(settings));
+      const left = settings.enrichMonthlyCapUsd - (await monthSpend(db));
+      // Apify takes no run with a limit under $0.50, so less than that left is the same as nothing left.
+      const room = left < APIFY_MIN_RUN_LIMIT_USD ? 0 : Math.floor((left - 0.02) / perLeadMaxUsd(settings));
       if (failedLately) {
         result.waitingOn = "Enrichment could not start; it is tried again every half hour.";
       } else if (room < 1) {
