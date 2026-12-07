@@ -5,7 +5,7 @@ import { startEnrichment } from "../src/adapters/apify.js";
 import { testConfig } from "../src/config.js";
 import { collectEnrichRun, countEligible, createEnrichRun, getEnrichRun, holdLowReviewLeads, judge, reviewRuleState, monthSpend, sameName, startEnrichRun } from "../src/enrich.js";
 import { batchCsv, createBatch, getBatchLeads } from "../src/exports.js";
-import { decideLeads } from "../src/reviews.js";
+import { approveEnrichRun, decideLeads, runExportStates } from "../src/reviews.js";
 import { createApp } from "../src/server/app.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
 import { many } from "../src/db/db.js";
@@ -344,6 +344,68 @@ describe("enrichment through the pages", () => {
     expect(only).not.toContain("Delta Pets");
     expect(only).not.toContain("Echo Clinic");
     expect(await get(app, ann, "/settings")).toContain("enrichMonthlyCapUsd");
+
+    // The finished run is approved from this page, with no stop at Review: its enriched leads
+    // go into a batch of their own, which still waits for an admin.
+    expect(after).toContain('action="/enrich/1/to-export"');
+    expect(after).toContain("Approve 4 for export");
+    expect(await get(app, vic, "/enrich")).not.toContain("for export");
+    expect((await post(app, vic, "/enrich/1/to-export")).status).toBe(403);
+    const sent = await post(app, rita, "/enrich/1/to-export");
+    expect(message(sent)).toContain("4 lead(s) approved");
+    expect(message(sent)).toContain("/exports/");
+    expect((await leadStatuses(db, 1)).filter((lead) => lead.status === "approved")).toHaveLength(4);
+    expect(await many(db, "SELECT decision, count(*)::int AS n FROM audit_decisions GROUP BY decision")).toEqual([{ decision: "approve", n: 4 }]);
+    expect(await many(db, "SELECT status FROM export_batches")).toEqual([{ status: "awaiting_approval" }]);
+    const later = await get(app, rita, "/enrich");
+    expect(later).not.toContain('action="/enrich/1/to-export"');
+    expect(later).toContain('href="/exports/1"');
+    // Pressing again changes nothing.
+    expect(message(await post(app, rita, "/enrich/1/to-export"))).toContain("No lead of run #1 was left");
+    await db.close();
+  });
+
+  it("rejects a permanently closed business when a run is approved from the page, and waits for VICIdial when it is connected", async () => {
+    const { db, reviewer, admin } = await setup();
+    const { fetchImpl } = fakeApify([{ ...ITEMS[0]!, permanentlyClosed: true }, ITEMS[1]!]);
+    const config = testConfig({ apifyApiToken: "apify_test" });
+    const run = await createEnrichRun(db, { user: reviewer, importId: null, limit: null });
+    await approve(db, reviewer, admin, run.runId);
+    await startEnrichRun(db, config, fetchImpl, { user: admin, runId: run.runId });
+    await collectEnrichRun(db, config, fetchImpl, run.runId);
+    // VICIdial connected and not asked yet: nothing is approvable, and the row says why.
+    expect(await runExportStates(db, true)).toEqual(new Map([[run.runId, { toApprove: 0, ready: 0, unchecked: 4, batches: [] }]]));
+    expect(await approveEnrichRun(db, { user: reviewer, runId: run.runId, minReviews: 9, needVici: true })).toEqual({ approved: 0, closed: 0, few: 0 });
+    expect(await approveEnrichRun(db, { user: reviewer, runId: run.runId, minReviews: 9, needVici: false })).toEqual({ approved: 3, closed: 1, few: 0 });
+    expect((await leadStatuses(db, 1)).find((lead) => lead.name === "Alpha Vet")).toEqual({ name: "Alpha Vet", status: "rejected", reason: "Google lists this business as permanently closed." });
+    expect(await runExportStates(db, false)).toEqual(new Map([[run.runId, { toApprove: 0, ready: 3, unchecked: 0, batches: [] }]]));
+    await db.close();
+  });
+
+  it("makes a batch per scrape on the Export page, never one batch of two scrapes", async () => {
+    const db = await freshDb();
+    const rita = await addUser(db, "Rita", "reviewer");
+    await addUser(db, "Ann", "admin");
+    await saveSettings(db, { ...MANUAL, categoryCheck: false }, 2);
+    await importCsv(db, rita, "Name,Phone,City,State\nCalm Spa,937-555-0301,Dayton,OH\nStill Spa,937-555-0302,Dayton,OH\n", "Octoparse: Wellness - CA");
+    await importCsv(db, rita, "Name,Phone,City,State\nIron Gym,937-555-0311,Dayton,OH\n", "Octoparse: Fitness - CA");
+    await db.query("UPDATE leads SET status = 'approved' WHERE status = 'in_review'");
+    const app = createApp({ db, config: testConfig(), fetchImpl: fakeApify([]).fetchImpl });
+    const who = await signIn(app, "rita");
+    const page = await get(app, who, "/exports");
+    expect(page).toContain("Each scrape gets a batch of its own");
+    expect(page).toContain("Wellness - CA");
+    expect(page).toContain("Fitness - CA");
+    expect(page).toContain("Make all 2 batches");
+    // One scrape by its own button: the other scrape's lead stays out of it.
+    expect(message(await post(app, who, "/exports", { import_id: "2", name: "Fitness - CA" }))).toContain("Batch created with 1 lead(s)");
+    expect(await get(app, who, "/exports")).not.toContain("Make all");
+    expect(message(await post(app, who, "/exports", { each: "1" }))).toContain("1 batch(es) made, one per scrape: #2 Wellness - CA (2)");
+    expect(await many(db, "SELECT e.name, count(*)::int AS n FROM export_batches e JOIN export_batch_leads b ON b.batch_id = e.id GROUP BY e.id, e.name ORDER BY e.id")).toEqual([
+      { name: "Fitness - CA", n: 1 },
+      { name: "Wellness - CA", n: 2 },
+    ]);
+    expect(await get(app, who, "/exports")).toContain("No approved leads are waiting to be exported.");
     await db.close();
   });
 

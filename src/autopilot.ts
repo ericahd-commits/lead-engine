@@ -5,8 +5,9 @@ import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
 import { many, one, type Db } from "./db/db.js";
 import { APIFY_MIN_RUN_LIMIT_USD, collectEnrichRun, countEligible, createEnrichRun, EnrichError, holdLowReviewLeads, monthSpend, perLeadMaxUsd, startEnrichRun } from "./enrich.js";
-import { createBatch, ExportError } from "./exports.js";
+import { createBatch, ExportError, waitingByScrape } from "./exports.js";
 import { GateError } from "./gate.js";
+import { CLOSED_REASON } from "./reviews.js";
 import { loadSettings } from "./settings.js";
 import { getViciState, startViciCheck } from "./viciCheck.js";
 
@@ -120,18 +121,14 @@ export async function pipelineTick(db: Db, config: Config, fetchImpl: FetchLike)
       }
     }
 
-    // 3. Export: the approved leads go into a batch that waits for an admin.
-    const ready = await one<{ n: number }>(
-      db,
-      `SELECT count(*)::int AS n FROM leads l WHERE l.status = 'approved'
-         AND NOT EXISTS (SELECT 1 FROM export_batch_leads b JOIN export_batches e ON e.id = b.batch_id WHERE b.lead_id = l.id AND e.status <> 'failed')`,
-    );
-    if ((ready?.n ?? 0) > 0) {
+    // 3. Export: the approved leads go into batches that wait for an admin, one batch per scrape
+    // so two scrapes never share a file.
+    const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
+    for (const scrape of await waitingByScrape(db)) {
       try {
-        const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
-        const batch = await createBatch(db, { user: who, name: `Automatic batch ${stamp}`, targetRef: null, runId: null });
+        const batch = await createBatch(db, { user: who, name: `${scrape.name} · automatic ${stamp}`, targetRef: null, runId: scrape.runId });
         result.batchId = batch.batchId;
-        await logAudit(db, "system", "autopilot.batch_prepared", `export_batch:${batch.batchId}`, { leads: batch.leadCount });
+        await logAudit(db, "system", "autopilot.batch_prepared", `export_batch:${batch.batchId}`, { leads: batch.leadCount, scrape: scrape.name });
         // With two-person approval on, the request has to come from a person, so the batch is
         // left as a draft for someone to send for approval.
         if (!config.requireSecondApprover && !batch.offTopic) {
@@ -147,7 +144,7 @@ export async function pipelineTick(db: Db, config: Config, fetchImpl: FetchLike)
   }
 }
 
-export const CLOSED_REASON = "Google lists this business as permanently closed.";
+export { CLOSED_REASON };
 
 /**
  * Review without a reviewer. A lead that was looked up in VICIdial and went through enrichment is

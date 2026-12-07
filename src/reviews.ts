@@ -89,3 +89,105 @@ export async function markNotDuplicate(
     return status;
   });
 }
+
+export const CLOSED_REASON = "Google lists this business as permanently closed.";
+
+export type RunExportState = {
+  // Enriched leads of the run a person has not decided on yet.
+  toApprove: number;
+  // Approved leads of the run that are in no batch yet.
+  ready: number;
+  // Leads of the run still in review that VICIdial has not been asked about.
+  unchecked: number;
+  batches: number[];
+};
+
+const NOT_IN_BATCH = `NOT EXISTS (SELECT 1 FROM export_batch_leads b JOIN export_batches x ON x.id = b.batch_id WHERE b.lead_id = l.id AND x.status <> 'failed')`;
+
+/**
+ * Where the leads of each enrichment run stand on the way to Export, for the Runs table.
+ * needVici: VICIdial is connected, so a lead it was not asked about waits for that lookup.
+ */
+export async function runExportStates(db: Db, needVici: boolean): Promise<Map<number, RunExportState>> {
+  const rows = await many<{ run_id: number; to_approve: number; ready: number; unchecked: number }>(
+    db,
+    `SELECT r.run_id,
+            (count(*) FILTER (WHERE l.status = 'in_review' AND l.phone_e164 IS NOT NULL AND e.lead_id IS NOT NULL AND ($1::boolean IS FALSE OR l.vici_checked_at IS NOT NULL)))::int AS to_approve,
+            (count(*) FILTER (WHERE l.status = 'approved' AND ${NOT_IN_BATCH}))::int AS ready,
+            (count(*) FILTER (WHERE l.status = 'in_review' AND l.phone_e164 IS NOT NULL AND e.lead_id IS NOT NULL AND $1::boolean AND l.vici_checked_at IS NULL))::int AS unchecked
+       FROM enrich_run_leads r JOIN leads l ON l.id = r.lead_id
+       LEFT JOIN lead_enrichment e ON e.lead_id = l.id
+      GROUP BY r.run_id`,
+    [needVici],
+  );
+  const states = new Map<number, RunExportState>();
+  for (const row of rows) states.set(row.run_id, { toApprove: row.to_approve, ready: row.ready, unchecked: row.unchecked, batches: [] });
+  const batches = await many<{ run_id: number; batch_id: number }>(
+    db,
+    `SELECT DISTINCT r.run_id, b.batch_id
+       FROM enrich_run_leads r JOIN export_batch_leads b ON b.lead_id = r.lead_id
+       JOIN export_batches x ON x.id = b.batch_id
+      WHERE x.status <> 'failed' ORDER BY b.batch_id`,
+  );
+  for (const row of batches) states.get(row.run_id)?.batches.push(row.batch_id);
+  return states;
+}
+
+/**
+ * A person approving a finished enrichment run from the Enrich page, without going through
+ * Review (asked for on 8 Dec 2026). Every enriched lead of the run that is still in review is
+ * approved, by the same rule the automatic review uses: a business Google lists as permanently
+ * closed is rejected, and so is one with fewer Google reviews than the minimum. Leads someone
+ * asked for more information on are approved too: this is a person's decision.
+ */
+export async function approveEnrichRun(
+  db: Db,
+  input: { user: User; runId: number; minReviews: number; needVici: boolean },
+): Promise<{ approved: number; closed: number; few: number }> {
+  const min = Math.max(0, Math.floor(input.minReviews));
+  return await db.tx(async (tx) => {
+    const run = await one<{ status: string }>(tx, "SELECT status FROM enrich_runs WHERE id = $1", [input.runId]);
+    if (!run) throw new ReviewError("That enrichment run does not exist.");
+    if (run.status !== "done") throw new ReviewError("This run has not finished, so there is nothing to approve yet.");
+    const leads = await many<{ id: number; closed: boolean | null; outcome: string; reviews: number | null }>(
+      tx,
+      `SELECT l.id, e.permanently_closed AS closed, e.outcome, e.reviews_count AS reviews
+         FROM enrich_run_leads r JOIN leads l ON l.id = r.lead_id
+         JOIN lead_enrichment e ON e.lead_id = l.id
+        WHERE r.run_id = $1 AND l.status = 'in_review' AND l.phone_e164 IS NOT NULL
+          AND ($2::boolean IS FALSE OR l.vici_checked_at IS NOT NULL)
+        ORDER BY l.id FOR UPDATE OF l`,
+      [input.runId, input.needVici],
+    );
+    const closed = leads.filter((lead) => lead.closed === true);
+    const few = leads.filter((lead) => lead.closed !== true && min > 0 && lead.outcome === "matched" && lead.reviews !== null && lead.reviews < min);
+    const gone = new Set([...closed, ...few].map((lead) => lead.id));
+    const approved = leads.filter((lead) => !gone.has(lead.id));
+    const set = async (ids: number[], status: string, decision: Decision, reasonSql: string, reason: string | null) => {
+      if (ids.length === 0) return;
+      const payload = JSON.stringify(ids);
+      await tx.query(
+        `UPDATE leads l SET status = $2, status_reason = ${reasonSql}, updated_at = now()
+           FROM lead_enrichment e
+          WHERE e.lead_id = l.id AND l.id IN (SELECT (jsonb_array_elements_text($1::jsonb))::int)`,
+        [payload, status],
+      );
+      await tx.query(
+        `INSERT INTO audit_decisions (lead_id, reviewer_user_id, decision, reason)
+         SELECT value::int, $2, $3, $4 FROM jsonb_array_elements_text($1::jsonb)`,
+        [payload, input.user.id, decision, reason],
+      );
+    };
+    await set(closed.map((lead) => lead.id), "rejected", "reject", `'${CLOSED_REASON}'`, CLOSED_REASON);
+    await set(few.map((lead) => lead.id), "rejected", "reject", `'Fewer than ${min} Google reviews (it has ' || e.reviews_count || ').'`, `Fewer than ${min} Google reviews.`);
+    await set(approved.map((lead) => lead.id), "approved", "approve", "NULL", null);
+    if (leads.length > 0) {
+      await logAudit(tx, input.user, "review.enrich_run_approved", `enrich_run:${input.runId}`, {
+        approved: approved.length,
+        closed: closed.length,
+        fewReviews: few.length,
+      });
+    }
+    return { approved: approved.length, closed: closed.length, few: few.length };
+  });
+}

@@ -1,6 +1,6 @@
 import { ApprovalError, requestApproval } from "../../approvals.js";
 import { many, one } from "../../db/db.js";
-import { checkBatch, createBatch, ExportError, downloadBatch, getBatch, getBatchLeads, removeLeadsFromBatch } from "../../exports.js";
+import { checkBatch, createBatch, ExportError, downloadBatch, getBatch, getBatchLeads, removeLeadsFromBatch, waitingByScrape } from "../../exports.js";
 import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { loadSettings } from "../../settings.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
@@ -51,11 +51,8 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const listPick = places.some(([id]) => id === c.req.query("list")) ? c.req.query("list")! : "";
     const shown = rows.filter((row) => (listPick ? row.vici.listId === listPick : show === "in" ? row.vici.state !== "none" : show === "out" ? row.vici.state === "none" : true));
     const batches = shown.map((row) => row.batch);
-    const waiting = await one<{ count: number }>(
-      db,
-      `SELECT count(*)::int AS count FROM leads l WHERE l.status = 'approved' AND NOT EXISTS (
-         SELECT 1 FROM export_batch_leads b JOIN export_batches e ON e.id = b.batch_id WHERE b.lead_id = l.id AND e.status <> 'failed')`,
-    );
+    const waiting = await waitingByScrape(db);
+    const waitingTotal = waiting.reduce((sum, scrape) => sum + scrape.leads, 0);
 
     const stepOf = (status: string) => (status === "done" ? 3 : status === "approved" || status === "running" ? 2 : 1);
     const stepClass = (at: number, n: number) => (n <= at ? "done" : n === at + 1 ? "now" : "");
@@ -70,36 +67,66 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
         sub="Approved leads leave the app in batches. Each batch needs an admin's approval; then it is loaded into a VICIdial list or downloaded as a CSV file."
       >
         {can(session, "reviewer") ? (
-          (waiting?.count ?? 0) === 0 ? (
+          waiting.length === 0 ? (
             <div class="card muted">No approved leads are waiting to be exported.</div>
           ) : (
-            <form method="post" action="/exports" class="card flush">
-              <Csrf session={session} />
-              <div class="pad" style="display:grid;gap:14px">
+            <div class="card flush" data-waiting-by-scrape>
+              <div class="card-h">
                 <div style="display:grid;gap:2px">
                   <h2 style="margin:0">New batch</h2>
                   <span class="muted small">
-                    {count(waiting!.count)} approved lead(s) are not in a batch yet. A new batch takes all of them.
+                    {count(waitingTotal)} approved lead(s) are not in a batch yet. Each scrape gets a batch of its own; scrapes are never combined.
                   </span>
                 </div>
-                <div class="row">
-                  <label>
-                    Batch name
-                    <input id="name" type="text" name="name" required placeholder="e.g. Gyms Ohio, week 48" />
-                  </label>
-                  <label>
-                    Where it is going (note for the approver)
-                    <input id="target" type="text" name="target_ref" placeholder="e.g. VICIdial list 1048, or Close" />
-                  </label>
-                </div>
+                {waiting.length > 1 ? (
+                  <form method="post" action="/exports">
+                    <Csrf session={session} />
+                    <input type="hidden" name="each" value="1" />
+                    <button class="sm" type="submit" title="Makes one batch per scrape below, each named after its scrape, and asks an admin to approve each.">
+                      Make all {count(waiting.length)} batches
+                    </button>
+                  </form>
+                ) : null}
+              </div>
+              <div class="scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Scrape</th>
+                      <th>Approved, waiting</th>
+                      <th>Batch name</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {waiting.map((scrape) => (
+                      <tr>
+                        <td>
+                          <strong>{scrape.name}</strong>
+                          <div class="tiny muted">import #{scrape.runId}</div>
+                        </td>
+                        <td>{count(scrape.leads)}</td>
+                        <td>
+                          <input form={`batch-${scrape.runId}`} type="text" name="name" required value={scrape.name} aria-label={`Batch name for ${scrape.name}`} style="min-width:240px" />
+                        </td>
+                        <td class="num">
+                          <form id={`batch-${scrape.runId}`} method="post" action="/exports" style="display:inline">
+                            <Csrf session={session} />
+                            <input type="hidden" name="import_id" value={String(scrape.runId)} />
+                            <button class="primary sm" type="submit">
+                              Create and request approval
+                            </button>
+                          </form>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
               <div class="card-f">
                 <span class="fill muted small">Nothing leaves the app until an admin approves the batch. After that an admin loads it into a VICIdial list, or the file is downloaded.</span>
-                <button class="primary lift" type="submit">
-                  Create and request approval
-                </button>
               </div>
-            </form>
+            </div>
           )
         ) : null}
         {every.length === 0 ? <div class="card muted">No batches yet.</div> : null}
@@ -207,11 +234,32 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
   app.post("/exports", async (c) => {
     const session = need(c, "reviewer");
     const form = c.get("form");
+    // One batch for every scrape that has approved leads waiting, each named after its scrape.
+    if (str(form, "each") === "1") {
+      const made: string[] = [];
+      const notAsked: string[] = [];
+      for (const scrape of await waitingByScrape(db)) {
+        try {
+          const batch = await createBatch(db, { user: session.user, name: scrape.name, targetRef: null, runId: scrape.runId });
+          made.push(`#${batch.batchId} ${scrape.name} (${count(batch.leadCount)})`);
+          if (batch.offTopic) notAsked.push(`#${batch.batchId} (none of its leads passed the category check)`);
+          else await requestApproval(db, { user: session.user, subjectType: "export_batch", subjectId: batch.batchId, note: "" });
+          if (batch.other) notAsked.push(`#${batch.other.batchId} (${count(batch.other.leadCount)} lead(s) that are not ${batch.other.label} related)`);
+        } catch (error) {
+          if (!(error instanceof ApprovalError) && !(error instanceof ExportError)) throw error;
+          notAsked.push(`${scrape.name}: ${error.message}`);
+        }
+      }
+      if (made.length === 0) return ok(c, "/exports", "There are no approved leads waiting to be exported.");
+      const rest = notAsked.length > 0 ? ` Left as a draft, not sent for approval: ${notAsked.join("; ")}.` : "";
+      return ok(c, "/exports", `${count(made.length)} batch(es) made, one per scrape: ${made.join(", ")}. An admin has to approve each before it leaves the app.${rest}`);
+    }
     const { batchId, leadCount, offTopic, other } = await createBatch(db, {
       user: session.user,
       name: str(form, "name"),
       targetRef: str(form, "target_ref") || null,
-      runId: null,
+      // From the table of waiting scrapes: only that scrape's leads.
+      runId: Number(str(form, "import_id")) || null,
     });
     // Leads that are not the kind of business their scrape looked for wait as a draft for a person.
     if (offTopic) {

@@ -1,6 +1,8 @@
 import type { FetchLike } from "../../adapters/octoparse.js";
 import { ApifyError, getEnrichmentRun, type EnrichRunState } from "../../adapters/apify.js";
-import { requestApproval } from "../../approvals.js";
+import { ApprovalError, requestApproval } from "../../approvals.js";
+import { createBatch, ExportError } from "../../exports.js";
+import { approveEnrichRun, runExportStates } from "../../reviews.js";
 import {
   cancelEnrichRun,
   collectEnrichRun,
@@ -21,7 +23,7 @@ import {
 import { many } from "../../db/db.js";
 import { loadSettings } from "../../settings.js";
 import { topicByKey, TOPICS } from "../../topics.js";
-import { can, idParam, list, need, ok, str, type App, type Deps } from "../http.js";
+import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { getViciState } from "../../viciCheck.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
@@ -98,6 +100,8 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     const perLead = perLeadMaxUsd(settings);
     // Which scrape each waiting lead and each run belongs to, so it is clear what is being paid for.
     const runSources = await enrichRunSources(db);
+    // Where each finished run's leads stand on the way to Export.
+    const toExport = await runExportStates(db, Boolean(config.viciApi));
     const chosenImport = Number(c.req.query("import")) || null;
     // "Only its fitness leads": an industry chosen from the table, carried into the form below.
     const chosenKind = topicByKey(c.req.query("kind"))?.key ?? null;
@@ -415,6 +419,8 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                     const live = progress.get(run.id);
                     const approval = run.status === "awaiting_approval" ? pendingApprovals.find((item) => item.subject_id === run.id) : undefined;
                     // With two-person approval on, the person who asked cannot approve.
+                    const out = run.status === "done" ? toExport.get(run.id) : undefined;
+                    const sendable = out ? out.toApprove + out.ready : 0;
                     const mayApprove = Boolean(approval) && can(session, "admin") && !(config.requireSecondApprover && approval!.requested_by === session.user.id);
                     return (
                       <tr>
@@ -529,6 +535,35 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                               </button>
                             </form>
                           ) : null}
+                          {out && sendable > 0 && can(session, "reviewer") ? (
+                            <form method="post" action={`/enrich/${run.id}/to-export`} style="display:inline" data-to-export={run.id}>
+                              <Csrf session={session} />
+                              <button
+                                class="primary sm"
+                                type="submit"
+                                title={`Approves the ${count(sendable)} enriched lead(s) of this run and puts them into an export batch. A business Google lists as permanently closed is rejected instead. Nothing goes to VICIdial until an admin approves the batch on the Export page.`}
+                                onclick={`return confirm('Approve ${count(sendable)} lead(s) of run #${run.id} and put them into an export batch? The batch still waits for an admin on the Export page.')`}
+                              >
+                                {out.toApprove > 0 ? `Approve ${count(sendable)} for export` : `Send ${count(sendable)} to export`}
+                              </button>
+                            </form>
+                          ) : null}
+                          {out && out.batches.length > 0 ? (
+                            <div class="tiny" style="white-space:nowrap">
+                              In export{" "}
+                              {out.batches.map((id, index) => (
+                                <>
+                                  {index > 0 ? ", " : ""}
+                                  <a href={`/exports/${id}`}>batch #{id}</a>
+                                </>
+                              ))}
+                            </div>
+                          ) : null}
+                          {out && out.unchecked > 0 ? (
+                            <div class="tiny muted" style="white-space:nowrap" title="VICIdial has not been asked about these leads yet, so they are not approved: one of them could already be in the dialer. Look them up on the Checks page; they can be approved here afterwards.">
+                              <a href="/checks">{count(out.unchecked)} wait for the VICIdial lookup</a>
+                            </div>
+                          ) : null}
                           {can(session, "reviewer") && (run.status === "approved" || run.status === "awaiting_approval") ? (
                             <form method="post" action={`/enrich/${run.id}/cancel`} style="display:inline;margin-left:8px">
                               <Csrf session={session} />
@@ -636,6 +671,41 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     const runId = Number(str(c.get("form"), "import_id")) || 0;
     const n = runId ? await setAsideRest(db, { user: session.user, runId }) : 0;
     return ok(c, "/enrich", n > 0 ? `${count(n)} lead(s) still waiting in that scrape went to Not eligible. "Put them back" on the Not eligible page undoes it.` : "No lead of that scrape was still waiting, so nothing changed.");
+  });
+
+  // Approving a finished run from this page, with no stop at Review (asked for on 8 Dec 2026): its
+  // enriched leads are approved and put into a batch, which is sent to an admin as usual.
+  app.post("/enrich/:id/to-export", async (c) => {
+    const session = need(c, "reviewer");
+    const runId = idParam(c);
+    const settings = await loadSettings(db);
+    const done = await approveEnrichRun(db, { user: session.user, runId, minReviews: settings.enrichMinReviews, needVici: Boolean(config.viciApi) });
+    const left =
+      (done.closed > 0 ? ` ${count(done.closed)} permanently closed business(es) were rejected.` : "") +
+      (done.few > 0 ? ` ${count(done.few)} with fewer than ${settings.enrichMinReviews} Google reviews were rejected.` : "");
+    const from = (await enrichRunSources(db)).get(runId) ?? [];
+    const scrape = from[0] ? from[0].name.replace(/^Octoparse: /, "") + (from.length > 1 ? ` and ${count(from.length - 1)} more` : "") : "Enrichment";
+    let batch: Awaited<ReturnType<typeof createBatch>>;
+    try {
+      batch = await createBatch(db, { user: session.user, name: `${scrape} (enrichment #${runId})`, targetRef: null, runId: null, enrichRunId: runId });
+    } catch (error) {
+      if (!(error instanceof ExportError)) throw error;
+      return ok(c, "/enrich", `No lead of run #${runId} was left to put into a batch.${left}`);
+    }
+    const split = batch.other ? ` ${count(batch.other.leadCount)} lead(s) that are not ${batch.other.label} related were put into batch #${batch.other.batchId}, which waits as a draft.` : "";
+    if (batch.offTopic) {
+      return c.redirect(
+        withMessage(`/exports/${batch.batchId}`, "err", `${count(done.approved)} lead(s) approved, but none of the ${count(batch.leadCount)} in the batch passed the category check, so it was not sent for approval. Look at them here first.${left}`),
+        303,
+      );
+    }
+    try {
+      await requestApproval(db, { user: session.user, subjectType: "export_batch", subjectId: batch.batchId, note: `Approved from the Enrich page (run #${runId}).` });
+    } catch (error) {
+      if (!(error instanceof ApprovalError) && !(error instanceof ExportError)) throw error;
+      return c.redirect(withMessage(`/exports/${batch.batchId}`, "err", `Batch made with ${count(batch.leadCount)} lead(s), but approval was not requested: ${error.message}${split}${left}`), 303);
+    }
+    return ok(c, `/exports/${batch.batchId}`, `${count(done.approved)} lead(s) approved. Batch made with ${count(batch.leadCount)} lead(s) and sent to an admin; nothing goes to VICIdial before that approval.${split}${left}`);
   });
 
   // For a run that was approved but could not be started (Apify was unreachable, for example).

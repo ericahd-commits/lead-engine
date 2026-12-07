@@ -99,10 +99,27 @@ export async function getBatchLeads(db: Db, batchId: number): Promise<BatchLead[
   );
 }
 
-// Puts every approved lead that is not already in another batch into a new draft batch.
+export type WaitingScrape = { runId: number; name: string; leads: number };
+
+// Approved leads that are in no batch yet, by the scrape (import) they came from. Batches are
+// made one scrape at a time, so a wellness scrape and a fitness scrape never share a file
+// (asked for on 8 Dec 2026).
+export async function waitingByScrape(db: Db): Promise<WaitingScrape[]> {
+  return await many<WaitingScrape>(
+    db,
+    `SELECT l.run_id AS "runId", regexp_replace(s.name, '^Octoparse: ', '') AS name, count(*)::int AS leads
+       FROM leads l JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
+      WHERE l.status = 'approved'
+        AND NOT EXISTS (SELECT 1 FROM export_batch_leads b JOIN export_batches e ON e.id = b.batch_id WHERE b.lead_id = l.id AND e.status <> 'failed')
+      GROUP BY l.run_id, s.name ORDER BY l.run_id DESC`,
+  );
+}
+
+// Puts every approved lead that is not already in another batch into a new draft batch. With
+// runId, only the leads of that scrape; with enrichRunId, only the leads of that enrichment run.
 export async function createBatch(
   db: Db,
-  input: { user: User; name: string; targetRef: string | null; runId: number | null },
+  input: { user: User; name: string; targetRef: string | null; runId: number | null; enrichRunId?: number | null },
 ): Promise<{ batchId: number; leadCount: number; offTopic: boolean; other: { batchId: number; leadCount: number; label: string } | null }> {
   const name = input.name.replace(/\s+/g, " ").trim();
   if (!name) throw new ExportError("Give the batch a name.");
@@ -121,11 +138,12 @@ export async function createBatch(
        SELECT $1, l.id FROM leads l
        WHERE l.status = 'approved'
          AND ($2::int IS NULL OR l.run_id = $2::int)
+         AND ($3::int IS NULL OR EXISTS (SELECT 1 FROM enrich_run_leads x WHERE x.run_id = $3::int AND x.lead_id = l.id))
          AND NOT EXISTS (
            SELECT 1 FROM export_batch_leads b JOIN export_batches e ON e.id = b.batch_id
            WHERE b.lead_id = l.id AND e.status <> 'failed')
        RETURNING lead_id`,
-      [batchId, input.runId],
+      [batchId, input.runId, input.enrichRunId ?? null],
     );
     if (added.length === 0) {
       throw new ExportError("There are no approved leads waiting to be exported.");
