@@ -60,13 +60,19 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     const spent = await monthSpend(db);
     const eligible = await countEligible(db, null);
     const imports = await eligibleByImport(db);
-    // The same leads sorted by their scraped category. A long list is folded to the categories
-    // with a handful of leads or more; ?categories=all opens it.
+    // Each scrape's leads sorted by their scraped category, one table per scrape. A long table is
+    // folded to the categories with a handful of leads or more; ?categories=<import> opens it.
     const categories = await eligibleByCategory(db);
     const FEW = 5;
-    const foldCategories = categories.length > 12 && c.req.query("categories") !== "all";
-    const shownCategories = foldCategories ? categories.filter((item) => item.n >= FEW) : categories;
-    const foldedCategories = categories.length - shownCategories.length;
+    const openCategories = c.req.query("categories") ?? "";
+    const categoryTables = imports
+      .map((scrape) => {
+        const all = categories.filter((item) => item.runId === scrape.id);
+        const fold = all.length > 12 && openCategories !== "all" && openCategories !== String(scrape.id);
+        const rows = fold ? all.filter((item) => item.n >= FEW) : all;
+        return { scrape, rows, folded: all.length - rows.length };
+      })
+      .filter((table) => table.rows.length + table.folded > 0);
     const running = runs.some((run) => run.status === "running");
     const vici = await getViciState(db, config);
     // The pending approval for each run, so an admin can approve right here.
@@ -211,16 +217,16 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
           </div>
         ) : null}
 
-        {categories.length > 0 ? (
-          <form id="by-category" method="post" action="/enrich" class="card flush">
+        {categoryTables.map(({ scrape, rows: shownCategories, folded: foldedCategories }) => (
+          <form id={`categories-${scrape.id}`} method="post" action="/enrich" class="card flush" data-categories-of={String(scrape.id)}>
             <Csrf session={session} />
             <input type="hidden" name="from" value="categories" />
+            <input type="hidden" name="import_id" value={String(scrape.id)} />
             <div class="card-h">
-              <h2>Waiting, by category</h2>
+              <h2>Categories in {scrapeName(scrape.name)}</h2>
               <span class="muted small">
-                The same {count(eligible)} waiting lead(s), sorted by the category in their scraped file, whatever scrape they came from.
-                The leads a one-industry run leaves behind gather here by kind; once a kind has enough of them, tick it and enrich it
-                in one run. Several can be ticked together.
+                The {count(scrape.n)} waiting lead(s) of this scrape only (import #{scrape.id}), by the category in its file. Tick the
+                categories to enrich; the run is made of this scrape's leads and no other's.
               </span>
             </div>
             <div class="scroll">
@@ -231,7 +237,6 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                     <th>Category in the file</th>
                     <th title="The industry this category belongs to. Other: none of the industries the app knows. A lead's name can still rescue it in a one-industry run.">Industry</th>
                     <th>Waiting</th>
-                    <th>From</th>
                     <th>Would cost at most</th>
                   </tr>
                 </thead>
@@ -246,7 +251,6 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                       <td>{item.key ? <strong>{item.label}</strong> : <span class="muted">No category in the file</span>}</td>
                       <td>{item.industry ? <span class="chip ok">{item.industry}</span> : item.kind === "off" ? <span class="chip">Other</span> : <span class="chip">Unknown</span>}</td>
                       <td>{count(item.n)}</td>
-                      <td class="small muted">{count(item.scrapes)} scrape(s)</td>
                       <td>{usd(item.n * perLead)}</td>
                     </tr>
                   ))}
@@ -256,14 +260,14 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
             {foldedCategories > 0 ? (
               <div class="pad small muted">
                 {count(foldedCategories)} more categor{foldedCategories === 1 ? "y" : "ies"} with fewer than {FEW} leads each.{" "}
-                <a href="/enrich?categories=all#by-category">Show them all</a>
+                <a href={`/enrich?categories=${scrape.id}#categories-${scrape.id}`}>Show them all</a>
               </div>
             ) : null}
             {can(session, "reviewer") ? (
               <div class="card-f">
                 <label class="fill small" style="display:flex;gap:8px;align-items:center">
                   <input type="checkbox" name="aside" value="1" checked />
-                  <span>Send the unticked categories of the same scrape to Not eligible</span>
+                  <span>Send the unticked categories of this scrape to Not eligible</span>
                 </label>
                 <button class="primary lift" type="submit">
                   Enrich the ticked categories
@@ -271,7 +275,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
               </div>
             ) : null}
           </form>
-        ) : null}
+        ))}
 
         {can(session, "reviewer") && eligible > 0 ? (
           <form id="new-run" method="post" action="/enrich" class="card flush">
@@ -517,14 +521,14 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     const importId = Number(str(form, "import_id")) || null;
     const limit = Number(str(form, "limit")) || null;
     const kind = str(form, "kind").trim() || null;
-    // From the "Waiting, by category" table: the ticked categories, across every scrape. An
+    // From a scrape's "Categories in ..." table: the ticked categories of that scrape (import_id). An
     // unticked table sends no category at all, so the table names itself and is never read as
     // "every waiting lead".
     const fromCategories = str(form, "from") === "categories";
     const categories = fromCategories ? list(form, "category") : null;
     if (categories && categories.length === 0) return ok(c, "/enrich", "Tick at least one category to enrich.");
     const setAsideOthers = fromCategories && str(form, "aside") === "1";
-    const aside = (n: number) => (n > 0 ? ` ${count(n)} lead(s) in the unticked categories of the same scrape(s) went to Not eligible.` : "");
+    const aside = (n: number) => (n > 0 ? ` ${count(n)} lead(s) in the unticked categories of the same scrape went to Not eligible.` : "");
     // Hands-free: no per-run approval. The run is made within the monthly limit and started now.
     if ((await loadSettings(db)).handsFree) {
       const run = await createEnrichRun(db, { user: session.user, importId, limit, kind, categories, setAsideOthers, auto: true });

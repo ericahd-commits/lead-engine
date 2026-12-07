@@ -167,11 +167,11 @@ how many of its leads belong to each industry instead. "Only its N beauty leads"
 pet care, ...) makes a run of just those; the leads with no category are left for a full run,
 since only enrichment can read a category for them.
 
-Under it, "Waiting, by category" sorts the same waiting leads by the category in their scraped
-file, across every scrape (Gym 412, Hotel 88, ...). The leads a one-industry run leaves behind
-gather there by kind; when a kind has enough of them, tick it (several at once if wanted) and
-"Enrich the ticked categories" makes one run of them. A long list is folded to the categories
-with five leads or more.
+Under it, each scrape has its own "Categories in ..." table: that scrape's waiting leads by the
+category in its file (Gym 412, Hotel 88, ...). Tick the categories wanted (several at once if
+wanted) and "Enrich the ticked categories" makes one run of them, from that scrape only. The
+unticked categories of the scrape go to Not eligible unless the box is cleared. A long table is
+folded to the categories with five leads or more.
 
 ## Loading a batch into VICIdial (step 6)
 

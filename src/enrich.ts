@@ -175,21 +175,22 @@ export type WaitingCategory = {
   key: string;
   label: string;
   n: number;
-  scrapes: number;
+  // The scrape (import) these leads came from.
+  runId: number;
   // on = the category belongs to one of the industries (named in industry), off = to none of
   // them, unknown = the leads have no category.
   kind: TopicVerdict;
   industry: string | null;
 };
 
-// Every waiting lead sorted by the category in its scraped file, whatever scrape it came from.
-// Asked for on 3 Dec 2026: the leads a one-industry run leaves behind gather here by kind, and a
-// kind with enough of them is enriched in one run from this table.
+// The waiting leads of each scrape sorted by the category in its scraped file, largest first.
+// Asked for on 3 Dec 2026 as one table across every scrape; since 7 Dec 2026 each scrape has its
+// own table, because the combined one was confusing next to the list of scrapes.
 export async function eligibleByCategory(db: Db): Promise<WaitingCategory[]> {
-  const rows = await many<{ key: string; label: string | null; n: number; scrapes: number }>(
+  const rows = await many<{ run_id: number; key: string; label: string | null; n: number }>(
     db,
-    `SELECT ${CATEGORY_KEY_SQL} AS key, min(btrim(l.category)) AS label, count(*)::int AS n, count(DISTINCT l.run_id)::int AS scrapes
-       FROM leads l WHERE ${ELIGIBLE} GROUP BY 1 ORDER BY 3 DESC, 1`,
+    `SELECT l.run_id, ${CATEGORY_KEY_SQL} AS key, min(btrim(l.category)) AS label, count(*)::int AS n
+       FROM leads l WHERE ${ELIGIBLE} GROUP BY 1, 2 ORDER BY 1 DESC, 4 DESC, 2`,
   );
   return rows.map((row) => {
     const industry = industryOf({ categories: [row.label], name: null });
@@ -197,7 +198,7 @@ export async function eligibleByCategory(db: Db): Promise<WaitingCategory[]> {
       key: row.key,
       label: row.label ?? "",
       n: row.n,
-      scrapes: row.scrapes,
+      runId: row.run_id,
       kind: industry ? "on" : row.key ? "off" : "unknown",
       industry: industry?.name ?? null,
     };

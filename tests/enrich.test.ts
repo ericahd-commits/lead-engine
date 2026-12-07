@@ -393,11 +393,13 @@ describe("enrichment through the pages", () => {
       expect(picked.map((lead) => lead.business_name)).toEqual(["Glow Lash Studio", "Serenity Med Spa"]);
       expect(await countEligible(db, runId)).toBe(3);
 
-      // The leads left behind are sorted by their scraped category, across scrapes, and a run can
-      // be made of the ticked categories together.
+      // The leads left behind are sorted by their scraped category in a table of their own scrape,
+      // and a run can be made of the ticked categories together.
       const left = await get(app, rita, "/enrich");
-      expect(left).toContain("Waiting, by category");
-      expect(left).toMatch(/<tr data-category="gym">[\s\S]*?<strong>Gym<\/strong>[\s\S]*?<span class="chip ok">Fitness<\/span><\/td><td>1<\/td><td class="small muted">1 scrape\(s\)<\/td>/);
+      expect(left).not.toContain("Waiting, by category");
+      expect(left).toContain(`data-categories-of="${runId}"`);
+      expect(left).toContain(`<input type="hidden" name="import_id" value="${runId}"/>`);
+      expect(left).toMatch(/<tr data-category="gym">[\s\S]*?<strong>Gym<\/strong>[\s\S]*?<span class="chip ok">Fitness<\/span><\/td><td>1<\/td><td>\$/);
       expect(left).toMatch(/<tr data-category="hotel">[\s\S]*?<span class="chip">Other<\/span>/);
       expect(left).toMatch(/<tr data-category="hotel">/);
       expect(left).toMatch(/<tr data-category="">[\s\S]*?No category in the file/);
@@ -429,9 +431,18 @@ describe("enrichment through the pages", () => {
         "Octoparse: Spa / Massage – CA",
       );
       const vet = await importCsv(db, reviewer, "Name,Phone,Address,City,State,Zip,Category\nPaws Clinic,213-555-0105,5 E St,Los Angeles,CA,90005,Veterinarian\n", "Octoparse: Referrizer Vet");
-      expect((await get(app, rita, "/enrich")).replace(/\s+/g, " ")).toContain("Send the unticked categories of the same scrape to Not eligible");
-      expect(message(await post(app, rita, "/enrich", { from: "categories", category: ["massage spa"], aside: "1" }))).toContain(
-        "Nothing is spent until an admin approves it. 2 lead(s) in the unticked categories of the same scrape(s) went to Not eligible.",
+      // Each scrape has its own table of categories, and a run from one takes only that scrape's leads.
+      const twoTables = (await get(app, rita, "/enrich")).replace(/\s+/g, " ");
+      expect(twoTables).toContain("Send the unticked categories of this scrape to Not eligible");
+      expect(twoTables).toContain("Categories in Spa / Massage – CA");
+      expect(twoTables).toContain("Categories in Referrizer Vet");
+      expect(twoTables).toContain(`data-categories-of="${spa.runId}"`);
+      expect(twoTables).toContain(`data-categories-of="${vet.runId}"`);
+      expect(message(await post(app, rita, "/enrich", { from: "categories", import_id: String(vet.runId), category: ["massage spa"] }))).toContain(
+        "No waiting lead is filed under the ticked categories any more.",
+      );
+      expect(message(await post(app, rita, "/enrich", { from: "categories", import_id: String(spa.runId), category: ["massage spa"], aside: "1" }))).toContain(
+        "Nothing is spent until an admin approves it. 2 lead(s) in the unticked categories of the same scrape went to Not eligible.",
       );
       expect((await leadStatuses(db, spa.runId)).map((lead) => [lead.name, lead.status, lead.reason])).toEqual([
         ["Calm Hands", "in_review", null],
