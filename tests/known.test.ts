@@ -118,7 +118,8 @@ describe("the existing records page", () => {
 
     const page = await (await app.request(`http://${host}/checks`, { headers: { host, cookie } })).text();
     expect(page).toContain("Leads are not compared with what is already in VICIdial.");
-    expect(page).toContain("Leads are not compared with what is already in Close.");
+    // The empty Close panel is no longer shown.
+    expect(page).not.toContain("Leads are not compared with what is already in Close.");
     expect(page).toContain("No DNC list is loaded.");
     // A viewer sees the state but gets no upload button.
     expect(page).not.toContain("Upload VICIdial export");

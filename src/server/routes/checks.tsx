@@ -174,6 +174,15 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
       "SELECT status, count(*)::int AS count FROM leads WHERE status IN ('blocked_dnc', 'in_vici', 'in_close') GROUP BY status",
     );
     const held = (status: string) => heldBy.find((row) => row.status === status)?.count ?? 0;
+    // The upload panels are shown only while they do something (asked for on 7 Dec 2026: the empty
+    // "Do-not-call lists" and "Close export" panels were removed). A panel with a file loaded
+    // stays, so a file that is holding leads back can always be seen and deleted. The empty
+    // do-not-call panel also stays while VICIdial's own do-not-call lists are not being checked
+    // live, because then nothing is scrubbing the leads and the page has to say so.
+    const showDnc = dnc.listCount > 0 || !(vici.connected && vici.dncLists.length > 0);
+    // A VICIdial export is the only comparison there is while VICIdial is not connected.
+    const knownShown = KNOWN_KINDS.filter((kind) => known[kind].lists > 0 || (kind === "vici" && !vici.connected));
+    const anyPanel = showDnc || knownShown.length > 0;
     const meta = (file: FileRow) =>
       `${count(file.number_count)} number(s) · ${file.file_name ?? "file"} · uploaded ${when(file.uploaded_at)}${file.uploader ? ` by ${file.uploader}` : ""}`;
 
@@ -184,7 +193,11 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
         title="Checks"
         active="checks"
         step="Step 3"
-        sub="Leads are checked by phone number: looked up live in VICIdial, and matched against the files you upload here (each file is a snapshot as of the day it was exported). They are also checked for enough Google reviews."
+        sub={
+          anyPanel
+            ? "Leads are checked by phone number: looked up live in VICIdial, and matched against the files you upload here (each file is a snapshot as of the day it was exported). They are also checked for enough Google reviews."
+            : "Leads are checked by phone number, looked up live in VICIdial, and for enough Google reviews."
+        }
       >
         {can(session, "reviewer") ? (
           <form method="post" action="/checks/run" class="card" style="display:flex;align-items:center;gap:14px;flex-wrap:wrap" data-run-checks>
@@ -332,7 +345,9 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
             </span>
           )}
         </div>
+        {anyPanel ? (
         <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;align-items:start">
+          {showDnc ? (
           <CheckCard
             session={session}
             title="Do-not-call lists"
@@ -371,8 +386,8 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
             cta={dnc.listCount > 0 ? "Add another list" : "Upload a DNC list"}
             namePlaceholder="e.g. Internal DNC, Nov 2026"
           />
-          {/* With the live lookup connected, a VICIdial export file is not needed; the card stays only while a file is loaded. */}
-          {KNOWN_KINDS.filter((kind) => !(kind === "vici" && vici.connected && known.vici.lists === 0)).map((kind) => {
+          ) : null}
+          {knownShown.map((kind) => {
             const label = KNOWN_LABEL[kind];
             const state = known[kind];
             return (
@@ -400,6 +415,8 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
             );
           })}
         </div>
+        ) : null}
+        {anyPanel ? (
         <p class="muted tiny" style="max-width:none">
           Files: CSV or text, up to {Math.round(config.maxUploadBytes / 1024 / 1024)} MB. Numbers with no country code are read as{" "}
           {settings.defaultCountry}. A DNC file is scanned in every column. For a VICIdial or Close export with a header row, only
@@ -407,6 +424,7 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
           each file above says which was done. The app does not connect to Close, and it only reads from VICIdial. Deleting a file needs an admin's
           approval, and the file stays in force until then.
         </p>
+        ) : null}
         {vici.connected && vici.checked > 0 && vici.waiting === 0 && !vici.running && toEnrich > 0 ? (
           <div class="card" style="display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap">
             <div style="display:grid;gap:2px">

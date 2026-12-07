@@ -370,7 +370,7 @@ describe("the live VICIdial check on the pages", () => {
     expect(before.text).not.toContain("Check now");
     expect(before.text).not.toContain("Look up every lead again");
     expect(before.text).not.toContain("Upload VICIdial export");
-    expect(before.text).toContain("Upload Close export");
+    expect(before.text).not.toContain("Upload Close export");
     expect(before.text).not.toContain("s3cret-pass");
     expect((await browser.get("/enrich")).text).toContain("have not been looked up in VICIdial yet");
     expect((await browser.get("/")).text).not.toContain("not compared with VICIdial");
