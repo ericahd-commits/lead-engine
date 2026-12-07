@@ -152,6 +152,7 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                   <span class="small" data-vici={vici.state}>
                     {vici.state === "loaded" ? (
                       <span>
+                        <i aria-hidden="true" style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#2FB380;margin-right:6px"></i>
                         <b>In VICIdial:</b> {vici.where} · {count(vici.added)} added
                         {vici.duplicate > 0 ? `, ${count(vici.duplicate)} already there` : ""}
                         {vici.refused > 0 ? `, ${count(vici.refused)} not taken` : ""} · loaded {when(vici.loadedAt!)}
@@ -165,7 +166,10 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                         <b>Partly in VICIdial:</b> {vici.where} · {count(batch.sent)} of {count(batch.leads)} sent, the load stopped. Open the batch to send the rest.
                       </span>
                     ) : (
-                      <span class="muted">{vici.downloaded ? "Not loaded into VICIdial by this app. Its CSV file was downloaded." : "Not in VICIdial yet."}</span>
+                      <span style="color:var(--bad);font-weight:600">
+                        <i aria-hidden="true" style="display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--bad);margin-right:6px"></i>
+                        {vici.downloaded ? "Not loaded into VICIdial by this app. Its CSV file was downloaded." : "Not in VICIdial yet."}
+                      </span>
                     )}
                   </span>
                 </div>
