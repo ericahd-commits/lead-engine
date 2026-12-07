@@ -329,10 +329,12 @@ export const Page: FC<{
     { href: "/imports", label: "Import", key: "imports", tag: "2", hint: "Upload and match columns", badge: nav.unmapped },
     { href: "/checks", label: "Checks", key: "checks", tag: "3", hint: "DNC, VICIdial, reviews" },
     { href: "/enrich", label: "Enrich", key: "enrich", tag: "4", hint: "Reviews, emails, owner" },
-    { href: "/leads", label: "Review", key: "review", tag: "5", hint: nav.autoReview ? "Automatic · exceptions only" : "Approve or reject", badge: nav.inReview },
-    { href: "/exports", label: "Export", key: "exports", tag: "6", hint: "Batches and downloads" },
+    { href: "/exports", label: "Export", key: "exports", tag: "5", hint: "Batches and downloads" },
   ];
   const more: NavItem[] = [
+    // Review is no longer a step (8 Dec 2026): a finished run is approved on the Enrich page. The
+    // page stays for looking a lead up and for the rejected ones.
+    { href: "/leads", label: "Leads", key: "review", tag: "Le" },
     { href: "/not-eligible", label: "Not eligible", key: "noteligible", tag: "Ne" },
     { href: "/audit-log", label: "Audit log", key: "audit", tag: "Lg" },
     { href: "/users", label: "Users", key: "users", tag: "Us", admin: true },

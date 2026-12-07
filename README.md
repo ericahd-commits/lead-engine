@@ -142,7 +142,7 @@ found there, in any list, holds the lead back as "already in VICIdial", with the
   (federal or state) has to be uploaded as a file.
 - The API user needs "Modify Leads" set to 1 in VICIdial for `lead_search` to be allowed.
 
-## The category check (step 6)
+## The category check (step 5)
 
 When an export batch is made, each lead is checked against the industry its scrape was looking
 for, by its Google category (the one enrichment read, and the one in the scraped file; the
@@ -173,7 +173,7 @@ wanted) and "Enrich the ticked categories" makes one run of them, from that scra
 unticked categories of the scrape go to Not eligible unless the box is cleared. A long table is
 folded to the categories with five leads or more.
 
-## Loading a batch into VICIdial (step 6)
+## Loading a batch into VICIdial (step 5)
 
 `src/viciLoad.ts`, the only place the app writes to an outside system. On an approved batch an admin names a
 VICIdial list; the app reads the list and its custom fields and shows where each value will go. The load itself

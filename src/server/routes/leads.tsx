@@ -482,9 +482,8 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
       c,
       <Page
         c={c}
-        title="Review"
+        title="Leads"
         active="review"
-        step="Step 5"
         sub={
           auto
             ? "Leads are approved automatically once they are checked and enriched. Only the exceptions need you."
@@ -522,7 +521,7 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
         {tab === "approved" && (counts.approved ?? 0) > 0 ? (
           <div class="card" style="display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap">
             <div style="display:grid;gap:2px">
-              <strong>Next: step 6, Export</strong>
+              <strong>Next: step 5, Export</strong>
               <span class="muted small" style="text-wrap:pretty">
                 {count(counts.approved)} approved lead(s) are ready. Put them in a batch on Export; once an admin approves the batch,
                 the file can be downloaded.

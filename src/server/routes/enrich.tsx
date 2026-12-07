@@ -585,17 +585,17 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
         {runs.some((run) => run.status === "done") ? (
           <div class="card" style="display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap">
             <div style="display:grid;gap:2px">
-              <strong>{handsFree || settings.autoApprove ? "Next: step 6, Export" : "Next: step 5, Review"}</strong>
+              <strong>Next: step 5, Export</strong>
               <span class="muted small" style="text-wrap:pretty">
                 {handsFree
                   ? "Enriched leads are approved and put into a batch automatically, within a minute. An admin approves the batch on the Export page and downloads the file."
                   : settings.autoApprove
                     ? "Enriched leads are approved automatically, within a minute; there is no review step. Make the batch on the Export page; once an admin approves it, the file can be downloaded."
-                    : "There is no file yet. The enriched details now show on each lead in Review. Approve the leads you want; the file is made in step 6, Export."}
+                    : "Approve a finished run with its button in the Runs table above: its leads go into an export batch of their own. An admin approves the batch on the Export page."}
               </span>
             </div>
-            <a class="btn primary" href={handsFree || settings.autoApprove ? "/exports" : "/leads"}>
-              {handsFree || settings.autoApprove ? "Go to Export" : "Go to Review"}
+            <a class="btn primary" href="/exports">
+              Go to Export
             </a>
           </div>
         ) : null}

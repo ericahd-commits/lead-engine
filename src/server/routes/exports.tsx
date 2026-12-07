@@ -63,7 +63,7 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
         c={c}
         title="Export"
         active="exports"
-        step="Step 6"
+        step="Step 5"
         sub="Approved leads leave the app in batches. Each batch needs an admin's approval; then it is loaded into a VICIdial list or downloaded as a CSV file."
       >
         {can(session, "reviewer") ? (
@@ -355,7 +355,7 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
 
     return render(
       c,
-      <Page c={c} title={`Batch #${batch.id}: ${batch.name}`} active="exports" step="Step 6" crumb={`Export / #${batch.id}`} sub={`${count(leads.length)} lead(s) · created ${when(batch.created_at)}`}>
+      <Page c={c} title={`Batch #${batch.id}: ${batch.name}`} active="exports" step="Step 5" crumb={`Export / #${batch.id}`} sub={`${count(leads.length)} lead(s) · created ${when(batch.created_at)}`}>
         {batch.topic_json ? (
           <div class={batch.topic_json.offTopic ? "note warn" : "note ok"}>
             <b>Category check.</b>{" "}

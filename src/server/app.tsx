@@ -264,8 +264,8 @@ export function createApp(deps: Deps): Hono<Env> {
     const stages: { step: string; n: number; label: string; sub: string; href: string }[] = [
       { step: "Imported", n: total, label: "All leads", sub: `From ${count(files?.count ?? 0)} file(s)`, href: "/leads?tab=all" },
       { step: "Held back", n: held, label: "Not sent to review", sub: "Duplicates, already in VICIdial or Close, DNC, invalid", href: "/leads?tab=held" },
-      { step: "Step 5", n: by("in_review"), label: settings.autoApprove ? "Waiting for checks and enrichment" : "In review", sub: `${count(needsInfo)} need info · ${count(by("rejected"))} rejected so far`, href: "/leads" },
-      { step: "Step 6", n: by("approved"), label: "Approved", sub: "Not exported yet", href: "/exports" },
+      { step: "Waiting", n: by("in_review"), label: settings.autoApprove ? "Waiting for checks and enrichment" : "In review", sub: `${count(needsInfo)} need info · ${count(by("rejected"))} rejected so far`, href: "/leads" },
+      { step: "Step 5", n: by("approved"), label: "Approved", sub: "Not exported yet", href: "/exports" },
       { step: "Done", n: by("exported"), label: "Exported", sub: "Downloaded as CSV", href: "/leads?status=exported" },
     ];
 
