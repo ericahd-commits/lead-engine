@@ -135,8 +135,11 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
           </a>
         </div>
         <div class="card flush">
-          <div class="card-h">
-            <h2>Imports</h2>
+          <div class="card-h" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+            <h2 style="margin:0">Imports</h2>
+            <a class="btn sm" href="/imports" title="Loads this list again, to show a file that is still being brought in and the latest counts.">
+              Refresh
+            </a>
           </div>
           {runs.length === 0 ? (
             <div class="empty">No files have been uploaded yet.</div>
