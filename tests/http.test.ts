@@ -176,6 +176,18 @@ describe("the whole path through the pages", () => {
     expect(download.text.trim().split("\n")).toHaveLength(3);
     expect(download.text).toContain(",19375550102,");
 
+    // The Export list says where each batch stands with VICIdial, and can be filtered by it.
+    const flat = (text: string) => text.replace(/\s+/g, " ");
+    expect(flat((await rita.get("/exports")).text)).toContain("Not loaded into VICIdial by this app. Its CSV file was downloaded.");
+    expect(flat((await rita.get("/exports?vici=in")).text)).toContain("No batch matches this filter.");
+    await db.query(`UPDATE export_batches SET result_json = result_json || '{"target":"vicidial","listId":"400003","listName":"Gyms Ohio","campaignId":"C005","added":1,"duplicate":1,"refused":0,"loadedAt":"2026-12-04T15:40:00.000Z"}'::jsonb WHERE id = 1`);
+    const loadedList = flat((await rita.get("/exports?vici=in")).text);
+    expect(loadedList).toContain("<b>In VICIdial:</b> campaign C005 · list 400003 Gyms Ohio · 1 added, 1 already there · loaded");
+    expect(loadedList).toContain("Loaded into VICIdial");
+    expect(loadedList).toContain("In VICIdial 1");
+    expect(flat((await rita.get("/exports?vici=out")).text)).toContain("No batch matches this filter.");
+    expect(flat((await rita.get("/exports?list=400003")).text)).toContain("#1 Week 48");
+
     const log = await ann.get("/audit-log");
     for (const action of ["import.uploaded", "import.processed", "review.approve", "approval.requested", "approval.approved", "export.downloaded"]) {
       expect(log.text).toContain(action);

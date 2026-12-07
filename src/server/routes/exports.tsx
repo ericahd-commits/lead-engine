@@ -25,12 +25,32 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
   const http: FetchLike = fetchImpl ?? ((url, init) => fetch(url, init));
   app.get("/exports", async (c) => {
     const session = c.get("session");
-    const batches = await many<{ id: number; name: string; target_ref: string | null; status: string; created_at: Date; creator: string; leads: number }>(
+    const every = await many<{ id: number; name: string; target_ref: string | null; status: string; created_at: Date; creator: string; leads: number; sent: number; result_json: Record<string, unknown> | null }>(
       db,
-      `SELECT e.id, e.name, e.target_ref, e.status, e.created_at, u.name AS creator,
-              (SELECT count(*)::int FROM export_batch_leads b WHERE b.batch_id = e.id) AS leads
+      `SELECT e.id, e.name, e.target_ref, e.status, e.created_at, u.name AS creator, e.result_json,
+              (SELECT count(*)::int FROM export_batch_leads b WHERE b.batch_id = e.id) AS leads,
+              (SELECT count(*)::int FROM export_batch_leads b WHERE b.batch_id = e.id AND b.vici_result IS NOT NULL) AS sent
        FROM export_batches e JOIN users u ON u.id = e.created_by ORDER BY e.id DESC LIMIT 200`,
     );
+    // Where each batch stands with VICIdial (asked for on 7 Dec 2026), from what the load itself
+    // wrote down: the list, its campaign, and how many leads VICIdial took. A batch that was only
+    // downloaded as a file says so, since the app cannot know where a file went afterwards.
+    const viciOf = (batch: (typeof every)[number]) => {
+      const result = batch.result_json ?? {};
+      const text = (key: string) => (typeof result[key] === "string" && result[key] !== "" ? String(result[key]) : null);
+      const n = (key: string) => (typeof result[key] === "number" ? Number(result[key]) : 0);
+      const listId = result.target === "vicidial" ? text("listId") : null;
+      const state = text("loadedAt") ? "loaded" : batch.status === "running" ? "loading" : listId && batch.sent > 0 ? "partly" : "none";
+      const where = listId ? `campaign ${text("campaignId") ?? "not known"} · list ${listId}${text("listName") ? ` ${text("listName")}` : ""}` : "";
+      return { state, listId: state === "none" ? null : listId, campaignId: text("campaignId"), listName: text("listName"), where, loadedAt: text("loadedAt"), added: n("added"), duplicate: n("duplicate"), refused: n("refused"), downloaded: Boolean(text("exportedAt")) };
+    };
+    const rows = every.map((batch) => ({ batch, vici: viciOf(batch) }));
+    const show = c.req.query("vici") === "in" ? "in" : c.req.query("vici") === "out" ? "out" : "all";
+    const inVici = rows.filter((row) => row.vici.state !== "none");
+    const places = [...new Map(inVici.map((row) => [row.vici.listId!, row.vici.where])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
+    const listPick = places.some(([id]) => id === c.req.query("list")) ? c.req.query("list")! : "";
+    const shown = rows.filter((row) => (listPick ? row.vici.listId === listPick : show === "in" ? row.vici.state !== "none" : show === "out" ? row.vici.state === "none" : true));
+    const batches = shown.map((row) => row.batch);
     const waiting = await one<{ count: number }>(
       db,
       `SELECT count(*)::int AS count FROM leads l WHERE l.status = 'approved' AND NOT EXISTS (
@@ -82,8 +102,41 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
             </form>
           )
         ) : null}
-        {batches.length === 0 ? <div class="card muted">No batches yet.</div> : null}
-        {batches.map((batch) => {
+        {every.length === 0 ? <div class="card muted">No batches yet.</div> : null}
+        {every.length > 0 ? (
+          <div class="card" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;justify-content:space-between">
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <a class={`chip${show === "all" && !listPick ? " ok" : ""}`} href="/exports">
+                All {count(rows.length)}
+              </a>
+              <a class={`chip${show === "in" && !listPick ? " ok" : ""}`} href="/exports?vici=in">
+                In VICIdial {count(inVici.length)}
+              </a>
+              <a class={`chip${show === "out" && !listPick ? " ok" : ""}`} href="/exports?vici=out">
+                Not in VICIdial {count(rows.length - inVici.length)}
+              </a>
+            </div>
+            {places.length > 0 ? (
+              <form method="get" action="/exports" style="display:flex;gap:8px;align-items:center">
+                <select name="list" aria-label="Campaign and list" onchange="this.form.submit()">
+                  <option value="">Every campaign and list</option>
+                  {places.map(([id, where]) => (
+                    <option value={id} selected={id === listPick}>
+                      {where}
+                    </option>
+                  ))}
+                </select>
+                <noscript>
+                  <button class="btn sm" type="submit">
+                    Show
+                  </button>
+                </noscript>
+              </form>
+            ) : null}
+          </div>
+        ) : null}
+        {every.length > 0 && batches.length === 0 ? <div class="card muted">No batch matches this filter.</div> : null}
+        {shown.map(({ batch, vici }) => {
           const at = stepOf(batch.status);
           return (
             <div class="card" style="display:grid;gap:14px">
@@ -96,6 +149,25 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                     {count(batch.leads)} lead(s) · {batch.target_ref ? `going to ${batch.target_ref}` : "destination not stated"} · created{" "}
                     {when(batch.created_at)} by {batch.creator}
                   </span>
+                  <span class="small" data-vici={vici.state}>
+                    {vici.state === "loaded" ? (
+                      <span>
+                        <b>In VICIdial:</b> {vici.where} · {count(vici.added)} added
+                        {vici.duplicate > 0 ? `, ${count(vici.duplicate)} already there` : ""}
+                        {vici.refused > 0 ? `, ${count(vici.refused)} not taken` : ""} · loaded {when(vici.loadedAt!)}
+                      </span>
+                    ) : vici.state === "loading" ? (
+                      <span>
+                        <b>Loading into VICIdial now:</b> {vici.where} · {count(batch.sent)} of {count(batch.leads)} sent
+                      </span>
+                    ) : vici.state === "partly" ? (
+                      <span>
+                        <b>Partly in VICIdial:</b> {vici.where} · {count(batch.sent)} of {count(batch.leads)} sent, the load stopped. Open the batch to send the rest.
+                      </span>
+                    ) : (
+                      <span class="muted">{vici.downloaded ? "Not loaded into VICIdial by this app. Its CSV file was downloaded." : "Not in VICIdial yet."}</span>
+                    )}
+                  </span>
                 </div>
                 <Chip value={batch.status} />
               </div>
@@ -105,7 +177,7 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                   <i></i>
                   <span class={stepClass(at, 2)}>Approved</span>
                   <i></i>
-                  <span class={stepClass(at, 3)}>Loaded or downloaded</span>
+                  <span class={stepClass(at, 3)}>{vici.state === "loaded" ? "Loaded into VICIdial" : batch.status === "done" ? "Downloaded" : "Loaded or downloaded"}</span>
                 </div>
                 <div style="display:flex;gap:8px;align-items:center">
                   <a class="btn sm" href={`/exports/${batch.id}`}>
