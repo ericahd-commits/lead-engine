@@ -404,6 +404,14 @@ describe("the live VICIdial check on the pages", () => {
     expect(tiles((await browser.get("/checks")).text)).toEqual(["Looked up 0", "Still to look up 1"]);
     expect(tiles((await browser.get(`/checks?run=${runId}`)).text)).toEqual(["Looked up 2", "Still to look up 0"]);
     expect(tiles((await browser.get("/checks?run=all")).text)).toEqual(["Looked up 2", "Still to look up 1"]);
+    // A file brought in a second time has nothing to look up, and the page says why and where its leads already are.
+    const copy = await importCsv(db, rita, "Name,Phone\nGamma Salon,937-555-0103\n", "Second file");
+    const idle = (await browser.get(`/checks?run=${copy.runId}`)).text.replace(/\s+/g, " ");
+    expect(idle).toContain("data-nothing-to-check");
+    expect(idle).toContain("its 1 lead(s) are: 1 duplicate.");
+    expect(idle).toContain(`import #${second.runId} Second file`);
+    expect(idle).toContain("This file is a second copy of that one");
+    expect((await browser.get(`/checks?run=${runId}`)).text).not.toContain("data-nothing-to-check");
     await db.close();
   });
 

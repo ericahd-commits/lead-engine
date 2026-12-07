@@ -157,6 +157,37 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
     const shown = shownRun === null ? vici : await viciCounts(db, shownRun);
     const reviewRule = await reviewRuleState(db, shownRun);
     const fileName = (name: string) => name.replace(/^Octoparse: /, "");
+    // Why a file shows nothing to look up (asked on 7 Dec 2026: a file pulled a second time
+    // showed four zeros and no reason). Only leads in review are looked up, so the page says
+    // what the file's leads are instead, and for duplicates which earlier import has them.
+    const STATUS_WORDS: Record<string, string> = {
+      duplicate: "duplicate",
+      invalid: "invalid (no usable phone number)",
+      rejected: "rejected or set aside",
+      in_vici: "already in VICIdial",
+      in_close: "already in Close",
+      blocked_dnc: "on a do-not-call list",
+      exported: "exported",
+      in_review: "in review",
+      approved: "approved",
+    };
+    const idle =
+      shownRun !== null && shown.waiting === 0
+        ? {
+            statuses: await many<{ status: string; n: number }>(db, "SELECT status, count(*)::int AS n FROM leads WHERE run_id = $1 GROUP BY status ORDER BY 2 DESC", [shownRun]),
+            dupesOf: await many<{ id: number; name: string; n: number }>(
+              db,
+              `SELECT o.run_id AS id, s.name, count(DISTINCT d.id)::int AS n
+                 FROM leads d JOIN dedupe_matches m ON m.lead_id = d.id AND m.match_type = 'internal'
+                 JOIN leads o ON o.id = m.matched_lead_id JOIN runs r ON r.id = o.run_id JOIN sources s ON s.id = r.source_id
+                WHERE d.run_id = $1 AND d.status = 'duplicate' AND o.run_id <> $1
+                GROUP BY o.run_id, s.name ORDER BY 3 DESC LIMIT 3`,
+              [shownRun],
+            ),
+          }
+        : null;
+    const idleTotal = idle ? idle.statuses.reduce((sum, row) => sum + row.n, 0) : 0;
+    const idleDupes = idle?.statuses.find((row) => row.status === "duplicate")?.n ?? 0;
     const dncLists = await many<FileRow>(
       db,
       `SELECT d.id, d.name, d.file_name, d.number_count, d.uploaded_at, u.name AS uploader,
@@ -298,7 +329,31 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
                   </div>
                   <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} />
                 </div>
-              ) : vici.latest?.status === "failed" ? (
+              ) : null}
+              {idle && idleTotal > 0 && shown.checked < idleTotal ? (
+                <div class="note" data-nothing-to-check style="display:grid;gap:4px">
+                  <span>
+                    <b>Nothing in this file is waiting to be looked up.</b> Only leads in review are looked up, and its {count(idleTotal)} lead(s) are:{" "}
+                    {idle.statuses.map((row) => `${count(row.n)} ${STATUS_WORDS[row.status] ?? row.status}`).join(", ")}.
+                  </span>
+                  {idle.dupesOf.length > 0 ? (
+                    <span>
+                      The duplicates are copies of leads already in{" "}
+                      {idle.dupesOf.map((other, at) => (
+                        <>
+                          {at > 0 ? ", " : ""}
+                          <a href={`/checks?run=${other.id}`}>
+                            import #{other.id} {fileName(other.name)}
+                          </a>{" "}
+                          ({count(other.n)})
+                        </>
+                      ))}
+                      . {idleDupes >= idleTotal * 0.9 ? "This file is a second copy of that one, so checking it again changes nothing: work with the earlier import, and delete this one." : ""}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+              {vici.running && vici.latest ? null : vici.latest?.status === "failed" ? (
                 <div class="note err">The last check stopped: {vici.latest.error}</div>
               ) : vici.latest ? (
                 <span class="muted small">Last check finished {when(vici.latest.finished_at ?? vici.latest.created_at)}.</span>
