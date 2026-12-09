@@ -378,7 +378,20 @@ export async function startViciLoad(
 
 // ---- Sending a loaded batch's details again -------------------------------------------------
 
+// Before anything is written: the lead already holds the value, or the long start of it.
+const alreadyThere = (kept: string, sent: string): boolean => kept.length > 0 && sent.startsWith(kept) && wholeEnough(kept, sent);
 const refilling = new Set<number>();
+// A field cut to its first letter is the fault being repaired. A field that keeps a long start of
+// the value (a website address with tracking words after 100 characters, say) is how that list
+// was set up, and is good enough: the lead counts as done.
+const KEPT_ENOUGH = 30;
+function wholeEnough(kept: string, sent: string): boolean {
+  if (kept === sent) return true;
+  if (kept.length === 0) return false;
+  // Not the start of what was sent: VICIdial changed a character on the way in, not the length.
+  if (!sent.startsWith(kept)) return true;
+  return kept.length >= KEPT_ENOUGH;
+}
 // How long to wait before asking VICIdial again after it could not be reached.
 const RETRY_WAIT_MS = process.env.VITEST ? 1 : 3000;
 /** True while this process is sending a batch's details to VICIdial again. */
@@ -449,6 +462,8 @@ export async function startViciRefill(
     await logAudit(db, input.user, "export.vici_refill_started", `export_batch:${batchId}`, { listId: plan.listId, leads: todo.size, widened });
     const custom = new Set(plan.filled.map(([label]) => label));
 
+    // The custom fields VICIdial was seen to keep in this run.
+    const proven = new Set<string>();
     const work = (async () => {
       let error: string | null = null;
       try {
@@ -458,30 +473,43 @@ export async function startViciRefill(
           const all = viciFields(lead, rows[at]!, plan) ?? {};
           const fields = Object.fromEntries(Object.entries(all).filter(([label]) => custom.has(label)));
           // The app's own lead number is sent along unchanged, so there is always a standard field too.
-          // VICIdial saying "updated" is not proof: the field is read back, before (a lead that
-          // already holds the whole value is left alone) and after (a value cut short is not done).
-          const [checkLabel, checkValue] = Object.entries(fields).reduce<[string, string]>((best, entry) => (entry[1].trim().length > best[1].length ? [entry[0], entry[1].trim()] : best), ["", ""]);
-          const checked = checkValue.length >= 2;
+          // VICIdial saying "updated" is not proof: the fields are read back, before (a lead that
+          // already holds its values is left alone) and after (a value cut short is not done).
+          // One field is read for every lead, the one with the longest value. Each other field is
+          // read once per run, on the first lead that has a value for it: how many characters a
+          // field keeps is set per list, so one good answer covers the rest of the batch.
+          const values = Object.entries(fields).map(([label, text]) => [label, text.trim()] as const).filter(([, text]) => text.length >= 2);
+          const [checkLabel, checkValue] = values.reduce<readonly [string, string]>((best, entry) => (entry[1].length > best[1].length ? entry : best), ["", ""]);
+          const unproven = values.filter(([label]) => label !== checkLabel && !proven.has(label));
           let outcome: { updated: boolean; note: string | null } | null = null;
           for (let attempt = 1; !outcome; attempt += 1) {
             try {
-              if (checked && (await viciLeadField(fetchImpl, api, viciLeadId, checkLabel))?.trim() === checkValue) {
+              let there = checkLabel !== "";
+              for (const [label, value] of checkLabel ? [[checkLabel, checkValue] as const, ...unproven] : []) {
+                if (!(there = alreadyThere((await viciLeadField(fetchImpl, api, viciLeadId, label))?.trim() ?? "", value))) break;
+              }
+              if (there) {
+                for (const [label] of unproven) proven.add(label);
                 outcome = { updated: true, note: null };
                 break;
               }
               const phone = viciNumber(lead.phone_e164);
               const sent = await viciUpdateLead(fetchImpl, api, viciLeadId, { ...fields, vendor_lead_code: `LE${lead.id}` }, phone ? { phone, listId: plan.listId } : undefined);
               outcome = sent;
-              if (sent.updated && checked) {
-                const kept = (await viciLeadField(fetchImpl, api, sent.leadId, checkLabel))?.trim() ?? "";
-                if (kept !== checkValue && kept.length < checkValue.length && checkValue.startsWith(kept)) {
-                  if (kept.length === 0) outcome = { updated: false, note: `VICIdial said it updated the lead, but its "${checkLabel}" is still empty.` };
-                  else {
-                    throw new ViciError(
-                      `VICIdial still keeps only ${kept.length} character(s) of the custom field "${checkLabel}" in list ${plan.listId}: it said the lead was updated, but the field reads "${kept}". Widening the field from here did not take. Ask the VICIdial admin to set the max length of this list's custom fields to ${FIELD_MAX} (Admin > Custom Fields), then press again.`,
-                    );
-                  }
+              if (!sent.updated) continue;
+              for (const [label, value] of checkLabel ? [[checkLabel, checkValue] as const, ...unproven] : []) {
+                const kept = (await viciLeadField(fetchImpl, api, sent.leadId, label))?.trim() ?? "";
+                if (wholeEnough(kept, value)) {
+                  proven.add(label);
+                  continue;
                 }
+                if (kept.length === 0) {
+                  outcome = { updated: false, note: `VICIdial said it updated the lead, but its "${label}" is still empty.` };
+                  break;
+                }
+                throw new ViciError(
+                  `VICIdial still keeps only ${kept.length} character(s) of the custom field "${label}" in list ${plan.listId}: it said the lead was updated, but the field reads "${kept}". Widening the field from here did not take. Ask the VICIdial admin to set the max length of this list's custom fields to ${FIELD_MAX} (Admin > Custom Fields), then press again.`,
+                );
               }
             } catch (failure) {
               // A refusal (no permission) is final. Not reaching VICIdial is tried again, twice.
