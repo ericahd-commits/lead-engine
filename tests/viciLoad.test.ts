@@ -288,7 +288,7 @@ describe("loading a batch into VICIdial", () => {
     expect(vici.added).toHaveLength(3);
     expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 1, failed: 0 });
     // The whole list at once: nothing is left for it now, and after a reset it does every batch.
-    expect(await refillLists(db)).toEqual([{ listId: "400003", listName: "Gyms Ohio", batches: [], total: 1, left: 0 }]);
+    expect(await refillLists(db)).toEqual([{ listId: "400003", listName: "Gyms Ohio", batches: [], total: 1, left: 0, failed: 0, reasons: [], stopped: null }]);
     await expect(startViciRefillList(db, ON, vici.fetchImpl, { user: admin, listId: "400003" })).rejects.toThrow("No batch loaded into that list");
     await db.query("UPDATE export_batch_leads SET vici_refilled_at = NULL WHERE batch_id = $1", [batchId]);
     expect(await startViciRefillList(db, ON, vici.fetchImpl, { user: admin, listId: "400003" })).toEqual({ batches: 1, leads: 1 });
@@ -308,6 +308,19 @@ describe("loading a batch into VICIdial", () => {
     await viciLoadsIdle();
     const result = (await one<{ result_json: { refill: { error: string } } }>(db, "SELECT result_json FROM export_batches WHERE id = $1", [batchId]))!.result_json;
     expect(result.refill.error).toContain("modify leads");
+    // The Export page's list row says where it stopped and why.
+    expect((await refillLists(db))[0]!.stopped).toMatchObject({ batchId });
+    // VICIdial not answering once does not end the run: the lead is tried again.
+    let tries = 0;
+    const flaky = fakeVici();
+    const shaky: FetchLike = async (url, init) => {
+      if (new URL(String(url)).searchParams.get("function") === "update_lead" && (tries += 1) === 1) return new Response("down", { status: 502 });
+      return flaky.fetchImpl(url, init);
+    };
+    await startViciRefill(db, ON, shaky, { user: admin, batchId });
+    await viciLoadsIdle();
+    expect(tries).toBe(2);
+    expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 1, failed: 0 });
     await db.close();
   });
 });

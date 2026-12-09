@@ -379,6 +379,8 @@ export async function startViciLoad(
 // ---- Sending a loaded batch's details again -------------------------------------------------
 
 const refilling = new Set<number>();
+// How long to wait before asking VICIdial again after it could not be reached.
+const RETRY_WAIT_MS = process.env.VITEST ? 1 : 3000;
 /** True while this process is sending a batch's details to VICIdial again. */
 export const viciRefillRunning = (batchId: number): boolean => refilling.has(batchId);
 
@@ -456,7 +458,16 @@ export async function startViciRefill(
           const all = viciFields(lead, rows[at]!, plan) ?? {};
           const fields = Object.fromEntries(Object.entries(all).filter(([label]) => custom.has(label)));
           // The app's own lead number is sent along unchanged, so there is always a standard field too.
-          const outcome = await viciUpdateLead(fetchImpl, api, viciLeadId, { ...fields, vendor_lead_code: `LE${lead.id}` });
+          let outcome: Awaited<ReturnType<typeof viciUpdateLead>> | null = null;
+          for (let attempt = 1; !outcome; attempt += 1) {
+            try {
+              outcome = await viciUpdateLead(fetchImpl, api, viciLeadId, { ...fields, vendor_lead_code: `LE${lead.id}` });
+            } catch (failure) {
+              // A refusal (no permission) is final. Not reaching VICIdial is tried again, twice.
+              if (!(failure instanceof ViciError) || !/could not be reached|HTTP 5/i.test(failure.message) || attempt >= 3) throw failure;
+              await new Promise((resolve) => setTimeout(resolve, RETRY_WAIT_MS * attempt));
+            }
+          }
           await db.query(
             "UPDATE export_batch_leads SET vici_refilled_at = CASE WHEN $3::boolean THEN now() ELSE NULL END, vici_refill_note = $4 WHERE batch_id = $1 AND lead_id = $2",
             [batchId, lead.id, outcome.updated, outcome.note],
@@ -487,7 +498,18 @@ export async function startViciRefill(
   }
 }
 
-export type RefillList = { listId: string; listName: string; batches: number[]; total: number; left: number };
+export type RefillList = {
+  listId: string;
+  listName: string;
+  batches: number[];
+  total: number;
+  left: number;
+  // Leads VICIdial answered for but did not update, with what it said, most common first.
+  failed: number;
+  reasons: { note: string; n: number }[];
+  // Why the last run stopped before the end, and in which batch. Null when it did not.
+  stopped: { batchId: number; error: string } | null;
+};
 
 /** The VICIdial lists batches were loaded into, with how many of their leads have not had their details sent again. */
 export async function refillLists(db: Db): Promise<RefillList[]> {
@@ -502,11 +524,33 @@ export async function refillLists(db: Db): Promise<RefillList[]> {
   );
   const lists = new Map<string, RefillList>();
   for (const row of rows) {
-    const list = lists.get(row.list_id) ?? { listId: row.list_id, listName: row.list_name ?? "", batches: [], total: 0, left: 0 };
+    const list: RefillList = lists.get(row.list_id) ?? { listId: row.list_id, listName: row.list_name ?? "", batches: [], total: 0, left: 0, failed: 0, reasons: [], stopped: null };
     if (row.left > 0) list.batches.push(row.batch_id);
     list.total += row.total;
     list.left += row.left;
     lists.set(row.list_id, list);
+  }
+  const notes = await many<{ list_id: string; note: string; n: number }>(
+    db,
+    `SELECT e.result_json->>'listId' AS list_id, b.vici_refill_note AS note, count(*)::int AS n
+       FROM export_batches e JOIN export_batch_leads b ON b.batch_id = e.id
+      WHERE e.status = 'done' AND e.result_json->>'loadedAt' IS NOT NULL AND b.vici_refilled_at IS NULL AND b.vici_refill_note IS NOT NULL
+      GROUP BY 1, 2 ORDER BY count(*) DESC`,
+  );
+  for (const row of notes) {
+    const list = lists.get(row.list_id);
+    if (!list) continue;
+    list.failed += row.n;
+    list.reasons.push({ note: row.note, n: row.n });
+  }
+  const errors = await many<{ list_id: string; batch_id: number; error: string }>(
+    db,
+    `SELECT result_json->>'listId' AS list_id, id AS batch_id, result_json->'refill'->>'error' AS error
+       FROM export_batches WHERE status = 'done' AND result_json->'refill'->>'error' IS NOT NULL ORDER BY id`,
+  );
+  for (const row of errors) {
+    const list = lists.get(row.list_id);
+    if (list && list.batches.includes(row.batch_id)) list.stopped = { batchId: row.batch_id, error: row.error };
   }
   return [...lists.values()];
 }

@@ -156,8 +156,28 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                 <tbody>
                   {refills.map((list) => (
                     <tr>
-                      <td>
+                      <td style="white-space:normal;max-width:520px">
                         <strong>{list.listId}</strong> {list.listName}
+                        {!viciListRefillRunning(list.listId) && list.stopped ? (
+                          <div class="tiny" style="color:var(--bad, #b42318)" data-refill-stopped>
+                            Stopped in <a href={`/exports/${list.stopped.batchId}`}>batch #{list.stopped.batchId}</a>: {list.stopped.error}
+                          </div>
+                        ) : null}
+                        {!viciListRefillRunning(list.listId) && !list.stopped && list.left > list.failed ? (
+                          <div class="tiny muted" data-refill-cut>
+                            {count(list.left - list.failed)} lead(s) were never reached. The run was cut off, most likely because the app restarted.
+                            Press the button to carry on; leads already updated are skipped.
+                          </div>
+                        ) : null}
+                        {list.failed > 0 ? (
+                          <div class="tiny muted" data-refill-failed>
+                            {count(list.failed)} lead(s) VICIdial did not update:{" "}
+                            {list.reasons
+                              .slice(0, 3)
+                              .map((reason) => `${reason.note} (${count(reason.n)})`)
+                              .join("; ")}
+                          </div>
+                        ) : null}
                       </td>
                       <td>{count(list.total)}</td>
                       <td>{count(list.left)}</td>
