@@ -115,7 +115,8 @@ export async function viciAddLead(fetchImpl: FetchLike, api: ViciApi, fields: Re
   return { result: "refused", leadId: null, note: reason };
 }
 
-export type ViciNewField = { listId: string; label: string; name: string; size: number; rank: number };
+// size: how wide the box is on the agent's screen. max: how many characters the field keeps.
+export type ViciNewField = { listId: string; label: string; name: string; size: number; max: number; rank: number };
 
 // Adds one custom field to a list, through update_list (NON-AGENT_API document updated
 // 2026-11-02; custom_fields_add exists since 2021). The user needs user level 8, "modify lists"
@@ -136,6 +137,9 @@ export async function viciAddListCustomField(fetchImpl: FetchLike, api: ViciApi,
     field_label: field.label,
     field_name: field.name,
     field_size: String(field.size),
+    // Without this VICIdial makes the field one character long and keeps only the first letter of
+    // every value (found on 9 Dec 2026, on the first list the app set up).
+    field_max: String(field.max),
     field_type: "TEXT",
     field_rank: String(field.rank),
   });
@@ -180,4 +184,41 @@ export async function viciListInfo(fetchImpl: FetchLike, api: ViciApi, listId: s
   const cells = text.split(/\r?\n/)[0]!.split("|");
   if (cells[0] !== listId || !cells[1]) throw new ViciError("VICIdial sent an answer this app does not know.");
   return { name: cells[1].trim(), campaignId: cells[2]?.trim() || null };
+}
+
+// Sets how many characters a custom field of a list keeps, through update_list with
+// custom_fields_update (only field_label is required; what is not named is left as it is).
+//   NOTICE: update_list UPDATE CUSTOM FIELD COMMAND SENT - 6666|1101|new_field|TEXT|SUCCESS: Field updated|
+//   NOTICE: update_list UPDATE CUSTOM FIELD COMMAND SENT - 6666|1101|new_field|TEXT|ERROR: Field not updated|
+export async function viciWidenListCustomField(fetchImpl: FetchLike, api: ViciApi, field: { listId: string; label: string; max: number }): Promise<void> {
+  const text = await call(fetchImpl, api, { function: "update_list", list_id: field.listId, custom_fields_update: "Y", field_label: field.label, field_max: String(field.max) });
+  if (/SUCCESS: Field updated/i.test(text)) return;
+  const what = `the custom field "${field.label}" of list ${field.listId}`;
+  if (/PERMISSION TO MODIFY CUSTOM FIELDS/i.test(text)) {
+    throw new ViciError(`VICIdial would not widen ${what}: the API user does not have the "Custom Fields Modify" option. Turn it on for that user in VICIdial (Users > Modify User), or set the field's max length by hand.`);
+  }
+  if (/PERMISSION TO UPDATE LISTS/i.test(text)) throw new ViciError(`VICIdial would not widen ${what}: the API user does not have "modify lists" enabled.`);
+  const line = text.split(/\r?\n/).find((entry) => /ERROR|NOTICE/i.test(entry)) ?? text;
+  throw new ViciError(`VICIdial did not widen ${what}: ${line.split(" - ")[0]!.replace(/^(ERROR|NOTICE):\s*(update_list)?\s*/i, "").slice(0, 160)}. Set its max length by hand in VICIdial, then try again.`);
+}
+
+// Changes fields of a lead VICIdial already has, found by its VICIdial lead ID. Never adds a
+// lead, so call history and dispositions stay with the lead. Answers seen in the document:
+//   SUCCESS: update_lead LEAD HAS BEEN UPDATED - 6666|193716
+//   NOTICE: update_lead CUSTOM FIELDS VALUES UPDATED - 7275551111|1234|101
+//   NOTICE: update_lead CUSTOM FIELDS NOT UPDATED, NO CUSTOM FIELDS DEFINED FOR THIS LIST - ...
+//   ERROR: update_lead NO MATCHES FOUND IN THE SYSTEM - 6666|||
+//   ERROR: update_lead USER DOES NOT HAVE PERMISSION TO UPDATE LEADS IN THE SYSTEM - 6666|0
+export async function viciUpdateLead(fetchImpl: FetchLike, api: ViciApi, leadId: string, fields: Record<string, string>): Promise<{ updated: boolean; note: string | null }> {
+  const text = await call(fetchImpl, api, { ...fields, function: "update_lead", lead_id: leadId, search_method: "LEAD_ID", insert_if_not_found: "N", custom_fields: "Y" });
+  const lines = text.split(/\r?\n/);
+  if (lines.some((line) => /CUSTOM FIELDS VALUES UPDATED/i.test(line))) return { updated: true, note: null };
+  const said = (line: string) => line.split(" - ")[0]!.replace(/^(ERROR|NOTICE|SUCCESS):\s*(update_lead)?\s*/i, "").slice(0, 160);
+  const error = lines.find((line) => /^ERROR/i.test(line));
+  if (error && /NO MATCHES FOUND/i.test(error)) return { updated: false, note: "VICIdial no longer has a lead with this ID." };
+  if (error && (REFUSED.test(error) || /NO FUNCTION/i.test(error))) {
+    throw new ViciError(`VICIdial refused to update leads: ${said(error)}. The API user needs "modify leads" turned on in VICIdial (Users > Modify User).`);
+  }
+  const notice = lines.find((line) => /CUSTOM FIELDS NOT UPDATED/i.test(line)) ?? error ?? lines[0] ?? "";
+  return { updated: false, note: said(notice) || "VICIdial gave no answer." };
 }

@@ -5,7 +5,7 @@ import { testConfig } from "../src/config.js";
 import { one, type Db } from "../src/db/db.js";
 import { createBatch, downloadBatch } from "../src/exports.js";
 import { decideLeads } from "../src/reviews.js";
-import { loadTargets, missingFields, planViciLoad, releaseInterruptedViciLoads, startViciLoad, viciLoadsIdle } from "../src/viciLoad.js";
+import { loadTargets, missingFields, planViciLoad, releaseInterruptedViciLoads, refillCounts, startViciLoad, startViciRefill, viciLoadsIdle } from "../src/viciLoad.js";
 import { taskLoads } from "../src/scrapeDays.js";
 import type { User } from "../src/auth.js";
 import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
@@ -20,9 +20,11 @@ const CSV =
   "Gamma Salon,937-555-0103,9 Elm Rd,Dayton,OH,45402,\n";
 
 // A stand-in for the dialer. Beta's number is already there; Gamma's is one VICIdial will not take.
-function fakeVici(options: { failAt?: number; refuseFields?: boolean } = {}): { fetchImpl: FetchLike; added: Record<string, string>[]; fields: Record<string, string>[] } {
+function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?: boolean } = {}): { fetchImpl: FetchLike; added: Record<string, string>[]; fields: Record<string, string>[]; updated: Record<string, string>[]; widened: string[] } {
   const added: Record<string, string>[] = [];
   const fields: Record<string, string>[] = [];
+  const updated: Record<string, string>[] = [];
+  const widened: string[] = [];
   // The list's custom fields, which grow as the app adds the ones it wants.
   const listFields = ["business", "website", "googlestars", "fbadlink", "GmapLink"];
   let adds = 0;
@@ -33,6 +35,15 @@ function fakeVici(options: { failAt?: number; refuseFields?: boolean } = {}): { 
       return new Response(query.get("list_id") === "400003" ? "400003|Gyms Ohio|C005|N||2026-12-01 10:34:05|2099-12-31|0|" : `ERROR: list_info LIST DOES NOT EXIST: |leadengine|${query.get("list_id")}`, { status: 200 });
     }
     if (fn === "list_custom_fields") return new Response(`400003|Gyms Ohio|C005|N|||${listFields.join(" ")}`, { status: 200 });
+    if (fn === "update_lead") {
+      updated.push(Object.fromEntries(query));
+      if (options.noUpdate) return new Response("ERROR: update_lead USER DOES NOT HAVE PERMISSION TO UPDATE LEADS IN THE SYSTEM - leadengine|0", { status: 200 });
+      return new Response(`SUCCESS: update_lead LEAD HAS BEEN UPDATED - leadengine|${query.get("lead_id")}\nNOTICE: update_lead CUSTOM FIELDS VALUES UPDATED - 9375550101|${query.get("lead_id")}|400003`, { status: 200 });
+    }
+    if (fn === "update_list" && query.get("custom_fields_update") === "Y") {
+      widened.push(`${query.get("field_label")}=${query.get("field_max")}`);
+      return new Response(`NOTICE: update_list UPDATE CUSTOM FIELD COMMAND SENT - leadengine|400003|${query.get("field_label")}|TEXT|SUCCESS: Field updated|`, { status: 200 });
+    }
     if (fn === "update_list") {
       fields.push(Object.fromEntries(query));
       if (options.refuseFields) {
@@ -50,7 +61,7 @@ function fakeVici(options: { failAt?: number; refuseFields?: boolean } = {}): { 
     if (phone === "9375550103") return new Response(`ERROR: add_lead INVALID PHONE NUMBER PREFIX - ${phone}|leadengine`, { status: 200 });
     return new Response(`SUCCESS: add_lead LEAD HAS BEEN ADDED - ${phone}|leadengine|400003|193715|-5\nNOTICE: add_lead CUSTOM FIELDS VALUES ADDED - ${phone}|193715|400003`, { status: 200 });
   };
-  return { fetchImpl, added, fields };
+  return { fetchImpl, added, fields, updated, widened };
 }
 
 async function batch(db: Db, reviewer: User): Promise<{ batchId: number; runId: number }> {
@@ -243,6 +254,51 @@ describe("loading a batch into VICIdial", () => {
     await viciLoadsIdle();
     expect(working.added.map((lead) => lead.phone_number)).toEqual(["9375550102", "9375550103"]);
     expect((await leadStatuses(db, runId)).map((lead) => lead.status)).toEqual(["exported", "in_vici", "rejected"]);
+    await db.close();
+  });
+
+  it("makes custom fields 255 characters long, and can write a loaded batch's details onto the same leads again", async () => {
+    const db = await freshDb();
+    const reviewer = await addUser(db, "Rita", "reviewer");
+    const admin = await addUser(db, "Ann", "admin");
+    const { batchId } = await batch(db, reviewer);
+    const { approvalId } = await requestApproval(db, { user: reviewer, subjectType: "export_batch", subjectId: batchId });
+    await decideApproval(db, ON, { user: admin, approvalId, approve: true });
+    const vici = fakeVici();
+    // Not possible before the batch is in VICIdial.
+    await expect(startViciRefill(db, ON, vici.fetchImpl, { user: admin, batchId })).rejects.toThrow("Only a batch that was loaded");
+    await startViciLoad(db, ON, vici.fetchImpl, { user: admin, batchId, listId: "400003" });
+    await viciLoadsIdle();
+    // Every field the app adds says how many characters it keeps. Left out, VICIdial keeps one.
+    expect(vici.fields.length).toBeGreaterThan(0);
+    expect(vici.fields.every((field) => field.field_max === "255")).toBe(true);
+
+    await expect(startViciRefill(db, OFF, vici.fetchImpl, { user: admin, batchId })).rejects.toThrow();
+    const started = await startViciRefill(db, ON, vici.fetchImpl, { user: admin, batchId });
+    await viciLoadsIdle();
+    // Only Alpha was added by the load, so only Alpha is updated, by its VICIdial lead ID.
+    expect(started.leads).toBe(1);
+    expect(vici.widened).toContain("business=255");
+    expect(vici.widened).toContain("GmapLink=255");
+    expect(vici.updated).toHaveLength(1);
+    expect(vici.updated[0]).toMatchObject({ lead_id: "193715", search_method: "LEAD_ID", insert_if_not_found: "N", custom_fields: "Y", business: "Alpha Gym and Spa", website: "https://alphagym.com" });
+    // Nothing but the custom fields and the app's own lead number: no phone, no list, no status.
+    expect(vici.updated[0]!.phone_number).toBeUndefined();
+    expect(vici.updated[0]!.list_id).toBeUndefined();
+    expect(vici.added).toHaveLength(3);
+    expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 1, failed: 0 });
+    // A second press has nothing left to send.
+    expect((await startViciRefill(db, ON, vici.fetchImpl, { user: admin, batchId })).leads).toBe(0);
+    await viciLoadsIdle();
+    expect(vici.updated).toHaveLength(1);
+
+    // An API user that may not change leads: it stops and says what to turn on.
+    await db.query("UPDATE export_batch_leads SET vici_refilled_at = NULL WHERE batch_id = $1", [batchId]);
+    const closed = fakeVici({ noUpdate: true });
+    await startViciRefill(db, ON, closed.fetchImpl, { user: admin, batchId });
+    await viciLoadsIdle();
+    const result = (await one<{ result_json: { refill: { error: string } } }>(db, "SELECT result_json FROM export_batches WHERE id = $1", [batchId]))!.result_json;
+    expect(result.refill.error).toContain("modify leads");
     await db.close();
   });
 });

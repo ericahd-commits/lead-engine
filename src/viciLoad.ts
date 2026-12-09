@@ -1,8 +1,8 @@
 import type { FetchLike } from "./adapters/octoparse.js";
-import { ViciError, viciAddLead, viciAddListCustomField, viciAllLists, viciListCustomFields, viciListInfo, viciNumber, type ViciApi, type ViciList } from "./adapters/vicidial.js";
+import { ViciError, viciAddLead, viciAddListCustomField, viciUpdateLead, viciWidenListCustomField, viciAllLists, viciListCustomFields, viciListInfo, viciNumber, type ViciApi, type ViciList } from "./adapters/vicidial.js";
 import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
-import { many, type Db } from "./db/db.js";
+import { many, one, type Db } from "./db/db.js";
 import { batchRows, batchSnapshot, checkBatch, EXPORT_HEADERS, ExportError, getBatch, getBatchLeads, getBatchOriginals, type BatchLead } from "./exports.js";
 import { assertApproved, assertExternalWritesEnabled } from "./gate.js";
 import { usStateCode } from "./pipeline/normalize.js";
@@ -69,7 +69,10 @@ const sourceFor = (label: string): string | null => ALIASES[plain(label)] ?? BY_
 // first lead is sent (asked for on 3 Dec 2026: no list set-up by hand). A list that already has
 // a field for the same value under another label (googlerating for googlestars, say) is left as
 // it is.
-export type WantedField = { label: string; name: string; source: string; size: number };
+// size is the width of the box on the agent's screen; max is how many characters are kept.
+export type WantedField = { label: string; name: string; source: string; size: number; max: number };
+// The longest a TEXT custom field can be. Used for every field: a short max cuts values off.
+export const FIELD_MAX = 255;
 const WANTED: WantedField[] = [
   { label: "business", name: "Business", source: "GOOGLE_TITLE", size: 40 },
   { label: "website", name: "Website", source: "WEBSITE", size: 40 },
@@ -79,7 +82,9 @@ const WANTED: WantedField[] = [
   { label: "1StarReviews", name: "1 star reviews", source: "NUMBER_OF_ONE_STAR_REVIEWS", size: 10 },
   { label: "category", name: "Google category", source: "GOOGLE_CATEGORYNAME", size: 40 },
   { label: "GmapLink", name: "Google Maps link", source: "GMAP_LINK", size: 60 },
-].filter((field) => SOURCES.includes(field.source));
+]
+  .map((field) => ({ ...field, max: FIELD_MAX }))
+  .filter((field) => SOURCES.includes(field.source));
 
 /** The wanted fields a list does not have, by value: a field under any label that gets the same value counts. */
 export function missingFields(listFields: string[]): WantedField[] {
@@ -194,7 +199,7 @@ export function viciFields(lead: BatchLead, row: string[], plan: Pick<LoadPlan, 
     first_name: (owner[0] ?? "").slice(0, 30),
     last_name: owner.slice(1).join(" ").slice(0, 30),
   };
-  for (const [field, source] of plan.filled) fields[field] = clean(value.get(source), 300);
+  for (const [field, source] of plan.filled) fields[field] = clean(value.get(source), FIELD_MAX);
   // An empty value is not sent at all.
   return Object.fromEntries(Object.entries(fields).filter(([, text]) => text !== ""));
 }
@@ -286,7 +291,7 @@ export async function startViciLoad(
     const have = plan.filled.length + plan.empty.length;
     try {
       for (const [at, field] of plan.missing.entries()) {
-        await viciAddListCustomField(fetchImpl, api, { listId: plan.listId, label: field.label, name: field.name, size: field.size, rank: have + at + 1 });
+        await viciAddListCustomField(fetchImpl, api, { listId: plan.listId, label: field.label, name: field.name, size: field.size, max: field.max, rank: have + at + 1 });
         fieldsAdded.push(field.label);
       }
       await logAudit(db, input.user, "export.vici_fields_added", `export_batch:${batchId}`, { listId: plan.listId, fields: fieldsAdded });
@@ -369,4 +374,115 @@ export async function startViciLoad(
   inFlight.add(work);
   void work.finally(() => inFlight.delete(work));
   return { leads: leads.length - done.size, plan, fieldsAdded };
+}
+
+// ---- Sending a loaded batch's details again -------------------------------------------------
+
+const refilling = new Set<number>();
+/** True while this process is sending a batch's details to VICIdial again. */
+export const viciRefillRunning = (batchId: number): boolean => refilling.has(batchId);
+
+export type RefillCounts = { total: number; updated: number; failed: number };
+
+export async function refillCounts(db: Db, batchId: number): Promise<RefillCounts> {
+  const row = await one<RefillCounts>(
+    db,
+    `SELECT count(*)::int AS total, (count(*) FILTER (WHERE vici_refilled_at IS NOT NULL))::int AS updated,
+            (count(*) FILTER (WHERE vici_refilled_at IS NULL AND vici_refill_note IS NOT NULL))::int AS failed
+       FROM export_batch_leads WHERE batch_id = $1 AND vici_result = 'added' AND vici_lead_id IS NOT NULL`,
+    [batchId],
+  );
+  return row ?? { total: 0, updated: 0, failed: 0 };
+}
+
+/**
+ * Sends the custom field values of a batch that was already loaded to VICIdial again, onto the
+ * same leads (found by the VICIdial lead ID kept at the load). No lead is added and none is
+ * moved, so call history and dispositions stay. Made on 9 Dec 2026 for the first list the app
+ * set up: its custom fields were one character long, so every value was cut to its first letter.
+ * The list's fields are widened first, so the values fit this time. Starting it again continues
+ * with the leads not yet updated.
+ */
+export async function startViciRefill(
+  db: Db,
+  config: Pick<Config, "viciApi" | "externalWritesEnabled">,
+  fetchImpl: FetchLike,
+  input: { user: User; batchId: number },
+): Promise<{ leads: number; listId: string; widened: string[] }> {
+  assertExternalWritesEnabled(config);
+  const api = config.viciApi;
+  if (!api) throw new ViciLoadError("VICIdial is not connected.");
+  const batchId = input.batchId;
+  const batch = await getBatch(db, batchId);
+  const before = (batch.result_json ?? {}) as { listId?: string; loadedAt?: string };
+  if (batch.status !== "done" || !before.loadedAt || !before.listId) throw new ViciLoadError("Only a batch that was loaded into VICIdial can have its details sent again.");
+  if (refilling.has(batchId)) throw new ViciLoadError("The details of this batch are being sent right now.");
+  refilling.add(batchId);
+  try {
+    const plan = await planViciLoad(db, fetchImpl, api, before.listId);
+    // Every field the app fills is given the full length before a value is sent.
+    const widened: string[] = [];
+    try {
+      for (const [label] of plan.filled) {
+        await viciWidenListCustomField(fetchImpl, api, { listId: plan.listId, label, max: FIELD_MAX });
+        widened.push(label);
+      }
+    } catch (error) {
+      if (!(error instanceof ViciError)) throw error;
+      throw new ViciLoadError(`${error.message} No lead was changed.`);
+    }
+    const leads = await getBatchLeads(db, batchId);
+    const rows = batchRows(leads, await getBatchOriginals(db, batchId));
+    const todo = new Map(
+      (await many<{ lead_id: number; vici_lead_id: string }>(
+        db,
+        "SELECT lead_id, vici_lead_id FROM export_batch_leads WHERE batch_id = $1 AND vici_result = 'added' AND vici_lead_id IS NOT NULL AND vici_refilled_at IS NULL",
+        [batchId],
+      )).map((row) => [row.lead_id, row.vici_lead_id]),
+    );
+    await db.query("UPDATE export_batches SET result_json = result_json || $2::jsonb WHERE id = $1", [
+      batchId,
+      JSON.stringify({ refill: { startedAt: new Date().toISOString(), by: input.user.email } }),
+    ]);
+    await logAudit(db, input.user, "export.vici_refill_started", `export_batch:${batchId}`, { listId: plan.listId, leads: todo.size, widened });
+    const custom = new Set(plan.filled.map(([label]) => label));
+
+    const work = (async () => {
+      let error: string | null = null;
+      try {
+        for (const [at, lead] of leads.entries()) {
+          const viciLeadId = todo.get(lead.id);
+          if (!viciLeadId) continue;
+          const all = viciFields(lead, rows[at]!, plan) ?? {};
+          const fields = Object.fromEntries(Object.entries(all).filter(([label]) => custom.has(label)));
+          // The app's own lead number is sent along unchanged, so there is always a standard field too.
+          const outcome = await viciUpdateLead(fetchImpl, api, viciLeadId, { ...fields, vendor_lead_code: `LE${lead.id}` });
+          await db.query(
+            "UPDATE export_batch_leads SET vici_refilled_at = CASE WHEN $3::boolean THEN now() ELSE NULL END, vici_refill_note = $4 WHERE batch_id = $1 AND lead_id = $2",
+            [batchId, lead.id, outcome.updated, outcome.note],
+          );
+        }
+      } catch (failure) {
+        if (!(failure instanceof ViciError)) console.error(`[vici] sending the details of batch ${batchId} again failed`, failure);
+        error = failure instanceof ViciError ? failure.message : "Something went wrong on our side, and it has been logged.";
+      }
+      const counts = await refillCounts(db, batchId).catch(() => null);
+      await db
+        .query("UPDATE export_batches SET result_json = result_json || $2::jsonb WHERE id = $1", [
+          batchId,
+          JSON.stringify({ refill: { finishedAt: new Date().toISOString(), by: input.user.email, error, ...(counts ?? {}) } }),
+        ])
+        .catch((failure) => console.error(`[vici] batch ${batchId}: could not record the result`, failure));
+      await logAudit(db, input.user, error ? "export.vici_refill_stopped" : "export.vici_refilled", `export_batch:${batchId}`, { listId: plan.listId, error, ...(counts ?? {}) }).catch(() => undefined);
+    })();
+    inFlight.add(work);
+    void work.finally(() => {
+      inFlight.delete(work);
+      refilling.delete(batchId);
+    });
+    return { leads: todo.size, listId: plan.listId, widened };
+  } catch (error) {
+    refilling.delete(batchId);
+    throw error;
+  }
 }

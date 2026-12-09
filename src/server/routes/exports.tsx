@@ -4,7 +4,7 @@ import { checkBatch, createBatch, ExportError, downloadBatch, getBatch, getBatch
 import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { loadSettings } from "../../settings.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
-import { loadCounts, loadTargets, planViciLoad, startViciLoad, ViciLoadError, type LoadPlan } from "../../viciLoad.js";
+import { loadCounts, loadTargets, planViciLoad, refillCounts, startViciLoad, startViciRefill, viciRefillRunning, ViciLoadError, type LoadPlan } from "../../viciLoad.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
 // Ticks or clears every box in the batch's lead table.
@@ -333,6 +333,18 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const loadable = (batch.status === "approved" || (batch.status === "done" && !loaded)) && Boolean(config.viciApi) && can(session, "admin");
     const load = toVici || batch.status === "running" ? await loadCounts(db, batchId) : null;
     const sentSoFar = load ? load.added + load.duplicate + load.refused : 0;
+    // Sending the details of a loaded batch again, onto the leads VICIdial already has.
+    const refill = loaded ? await refillCounts(db, batchId) : null;
+    const refillBusy = viciRefillRunning(batchId);
+    const refillLast = (result.refill ?? null) as { finishedAt?: string; by?: string; error?: string | null } | null;
+    const refillFailed = loaded
+      ? await many<{ business_name: string | null; vici_lead_id: string; vici_refill_note: string }>(
+          db,
+          `SELECT l.business_name, b.vici_lead_id, b.vici_refill_note FROM export_batch_leads b JOIN leads l ON l.id = b.lead_id
+            WHERE b.batch_id = $1 AND b.vici_refilled_at IS NULL AND b.vici_refill_note IS NOT NULL ORDER BY l.id LIMIT 20`,
+          [batchId],
+        )
+      : [];
     const lastList = (await one<{ list: string | null }>(db, "SELECT result_json->>'listId' AS list FROM export_batches WHERE result_json->>'target' = 'vicidial' ORDER BY id DESC LIMIT 1"))?.list ?? "";
     const askedList = (c.req.query("list") ?? "").trim();
     let plan: LoadPlan | null = null;
@@ -497,6 +509,60 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                 ))}
               </ul>
             ) : null}
+          </div>
+        ) : null}
+        {loaded && refill && refill.total > 0 && config.viciApi && can(session, "admin") ? (
+          <div class="card" style="display:grid;gap:10px" data-vici-refill>
+            <div style="display:grid;gap:2px">
+              <h2 style="margin:0">Send the details to VICIdial again</h2>
+              <span class="muted small" style="text-wrap:pretty">
+                Writes the business name, website, category, rating, reviews and Google Maps link onto the {count(refill.total)} lead(s) this
+                batch added to list {String(result.listId ?? "")}, found by their VICIdial lead ID. No lead is added or moved, so call
+                history and dispositions stay. The list's custom fields are set to {"255"} characters first, so nothing is cut off.
+              </span>
+            </div>
+            {refillBusy ? (
+              <>
+                <span>
+                  <b>
+                    {count(refill.updated + refill.failed)} of {count(refill.total)}
+                  </b>{" "}
+                  leads updated so far. This page updates every 5 seconds.
+                </span>
+                <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} />
+              </>
+            ) : (
+              <>
+                {refillLast?.finishedAt ? (
+                  <span class="small">
+                    Last sent {when(refillLast.finishedAt)} by {refillLast.by ?? ""}: {count(refill.updated)} of {count(refill.total)} lead(s) updated
+                    {refill.failed > 0 ? `, ${count(refill.failed)} not updated` : ""}.
+                    {refillLast.error ? <b> It stopped: {refillLast.error}</b> : null}
+                  </span>
+                ) : null}
+                {refillFailed.length > 0 ? (
+                  <ul class="small" style="margin:0">
+                    {refillFailed.map((row) => (
+                      <li>
+                        {row.business_name} (VICIdial lead {row.vici_lead_id}): {row.vici_refill_note}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {refill.updated < refill.total ? (
+                  <form method="post" action={`/exports/${batchId}/refill-vici`}>
+                    <Csrf session={session} />
+                    <button
+                      class="primary"
+                      type="submit"
+                      onclick={`return confirm('Write the details onto ${count(refill.total - refill.updated)} lead(s) already in VICIdial list ${String(result.listId ?? "")}? No lead is added.')`}
+                    >
+                      Send the details again ({count(refill.total - refill.updated)})
+                    </button>
+                  </form>
+                ) : null}
+              </>
+            )}
           </div>
         ) : null}
         {loadable && typeof result.lastError === "string" ? (
@@ -756,6 +822,15 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
       `/exports/${batchId}`,
       `${started.fieldsAdded.length > 0 ? `Added ${started.fieldsAdded.length} custom field(s) to the list first (${started.fieldsAdded.join(", ")}). ` : ""}Loading ${count(started.leads)} lead(s) into VICIdial list ${started.plan.listId} "${started.plan.listName}" has started.`,
     );
+  });
+
+  // Updates the leads a loaded batch added to VICIdial, in place. An admin starts it; the batch
+  // itself was approved before it was loaded, and nothing new leaves the app.
+  app.post("/exports/:id/refill-vici", async (c) => {
+    const session = need(c, "admin");
+    const batchId = idParam(c);
+    const started = await startViciRefill(db, config, http, { user: session.user, batchId });
+    return ok(c, `/exports/${batchId}`, `Sending the details of ${count(started.leads)} lead(s) to VICIdial list ${started.listId} again. ${count(started.widened.length)} custom field(s) were set to 255 characters first. No lead is added.`);
   });
 
   app.post("/exports/:id/download", async (c) => {
