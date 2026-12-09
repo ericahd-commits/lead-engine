@@ -464,6 +464,8 @@ export async function startViciRefill(
 
     // The custom fields VICIdial was seen to keep in this run.
     const proven = new Set<string>();
+    // Leads in a row that VICIdial answered with an error for, three times each.
+    let troubled = 0;
     const work = (async () => {
       let error: string | null = null;
       try {
@@ -513,10 +515,21 @@ export async function startViciRefill(
               }
             } catch (failure) {
               // A refusal (no permission) is final. Not reaching VICIdial is tried again, twice.
-              if (!(failure instanceof ViciError) || !/could not be reached|HTTP 5/i.test(failure.message) || attempt >= 3) throw failure;
+              if (!(failure instanceof ViciError) || !/could not be reached|HTTP 5/i.test(failure.message)) throw failure;
+              if (attempt >= 3) {
+                // Three errors for one lead. When the leads before it went through, it is this
+                // lead VICIdial chokes on (10 Dec 2026: an HTTP 500 in batch #5 ended the whole
+                // run), so it is noted and the run goes on. Five such leads in a row: VICIdial
+                // itself is down, and the run stops.
+                troubled += 1;
+                if (troubled >= 5) throw new ViciError(`${failure.message.replace(/\.$/, "")}, for ${troubled} leads in a row. VICIdial looks to be down or overloaded; press again later.`);
+                outcome = { updated: false, note: `${failure.message.replace(/\.$/, "")}, three times, for this lead only. The others went on.` };
+                break;
+              }
               await new Promise((resolve) => setTimeout(resolve, RETRY_WAIT_MS * attempt));
             }
           }
+          if (outcome.updated || !/three times, for this lead only/.test(outcome.note ?? "")) troubled = 0;
           await db.query(
             "UPDATE export_batch_leads SET vici_refilled_at = CASE WHEN $3::boolean THEN now() ELSE NULL END, vici_refill_note = $4 WHERE batch_id = $1 AND lead_id = $2",
             [batchId, lead.id, outcome.updated, outcome.note],

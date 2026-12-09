@@ -34,7 +34,7 @@ async function call(fetchImpl: FetchLike, api: ViciApi, params: Record<string, s
   try {
     const response = await fetchImpl(`${api.url}?${query}`, { method: "GET", signal: AbortSignal.timeout(TIMEOUT_MS) });
     const text = (await response.text()).trim();
-    if (!response.ok) throw new ViciError(`VICIdial answered with an error (HTTP ${response.status}).`);
+    if (!response.ok) throw new ViciError(`VICIdial answered with an error (HTTP ${response.status}) to ${params.function ?? "the request"}.`);
     return text;
   } catch (error) {
     if (error instanceof ViciError) throw error;

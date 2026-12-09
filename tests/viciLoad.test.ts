@@ -377,6 +377,15 @@ describe("loading a batch into VICIdial", () => {
     await viciLoadsIdle();
     expect(tries).toBe(2);
     expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 1, failed: 0 });
+    // VICIdial answering with an error every time for one lead does not end the run: the lead
+    // is noted with what VICIdial said and which call it was, and the next lead goes on.
+    await db.query("UPDATE export_batch_leads SET vici_refilled_at = NULL WHERE batch_id = $1", [batchId]);
+    const broken: FetchLike = async (url, init) => (new URL(String(url)).searchParams.get("function") === "update_lead" ? new Response("oops", { status: 500 }) : fakeVici().fetchImpl(url, init));
+    await startViciRefill(db, ON, broken, { user: admin, batchId });
+    await viciLoadsIdle();
+    expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 0, failed: 1 });
+    expect((await one<{ error: string | null }>(db, "SELECT result_json->'refill'->>'error' AS error FROM export_batches WHERE id = $1", [batchId]))!.error).toBeNull();
+    expect((await refillLists(db))[0]!.reasons[0]!.note).toContain("HTTP 500) to update_lead, three times, for this lead only");
     await db.close();
   });
 });
