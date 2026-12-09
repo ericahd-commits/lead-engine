@@ -218,18 +218,23 @@ export async function viciUpdateLead(
   leadId: string,
   fields: Record<string, string>,
   byPhone?: { phone: string; listId: string },
-): Promise<{ updated: boolean; note: string | null }> {
+): Promise<{ updated: boolean; note: string | null; leadId: string }> {
   const first = await viciUpdateOnce(fetchImpl, api, fields, { lead_id: leadId, search_method: "LEAD_ID" });
-  if (first.updated || !first.missing || !byPhone) return { updated: first.updated, note: first.note };
+  if (first.updated || !first.missing || !byPhone) return { updated: first.updated, note: first.note, leadId };
   const second = await viciUpdateOnce(fetchImpl, api, fields, { phone_number: byPhone.phone, search_method: "PHONE_NUMBER", search_location: "LIST", list_id: byPhone.listId });
-  if (second.updated) return { updated: true, note: null };
-  return { updated: false, note: second.missing ? `Not in VICIdial list ${byPhone.listId} any more: no lead with this ID, and none with this phone number.` : second.note };
+  // The lead it found by phone has another ID; the caller reads the lead back under that one.
+  if (second.updated) return { updated: true, note: null, leadId: second.leadId ?? leadId };
+  return { leadId, updated: false, note: second.missing ? `Not in VICIdial list ${byPhone.listId} any more: no lead with this ID, and none with this phone number.` : second.note };
 }
 
-async function viciUpdateOnce(fetchImpl: FetchLike, api: ViciApi, fields: Record<string, string>, find: Record<string, string>): Promise<{ updated: boolean; missing: boolean; note: string | null }> {
+async function viciUpdateOnce(fetchImpl: FetchLike, api: ViciApi, fields: Record<string, string>, find: Record<string, string>): Promise<{ updated: boolean; missing: boolean; note: string | null; leadId?: string | null }> {
   const text = await call(fetchImpl, api, { ...fields, ...find, function: "update_lead", insert_if_not_found: "N", custom_fields: "Y" });
   const lines = text.split(/\r?\n/);
-  if (lines.some((line) => /CUSTOM FIELDS VALUES UPDATED/i.test(line))) return { updated: true, missing: false, note: null };
+  if (lines.some((line) => /CUSTOM FIELDS VALUES UPDATED/i.test(line))) {
+    const done = lines.find((line) => /LEAD HAS BEEN UPDATED/i.test(line));
+    const id = (done?.split(" - ")[1] ?? "").split("|")[1]?.trim();
+    return { updated: true, missing: false, note: null, leadId: id && /^\d+$/.test(id) ? id : null };
+  }
   const said = (line: string) => line.split(" - ")[0]!.replace(/^(ERROR|NOTICE|SUCCESS):\s*(update_lead)?\s*/i, "").slice(0, 160);
   const error = lines.find((line) => /^ERROR/i.test(line));
   if (lines.some((line) => /NO MATCHES FOUND/i.test(line))) return { updated: false, missing: true, note: "VICIdial no longer has a lead with this ID." };
@@ -238,4 +243,18 @@ async function viciUpdateOnce(fetchImpl: FetchLike, api: ViciApi, fields: Record
   }
   const notice = lines.find((line) => /CUSTOM FIELDS NOT UPDATED/i.test(line)) ?? error ?? lines[0] ?? "";
   return { updated: false, missing: false, note: said(notice) || "VICIdial gave no answer." };
+}
+
+// Reads one custom field of a lead back, through lead_field_info, which prints only the value.
+// "VALUES UPDATED" from update_lead does not prove the value was kept whole: on 9 Dec 2026 it was
+// said for 5,616 leads whose fields still held one letter. Null: VICIdial has no such lead or field.
+//   ERROR: lead_field_info LEAD NOT FOUND - 6666||
+//   ERROR: lead_field_info LEAD FIELD NOT FOUND - 6666||
+//   ERROR: lead_field_info USER DOES NOT HAVE PERMISSION TO GET LEAD INFO - 6666|0
+export async function viciLeadField(fetchImpl: FetchLike, api: ViciApi, leadId: string, field: string): Promise<string | null> {
+  const text = await call(fetchImpl, api, { function: "lead_field_info", lead_id: leadId, field_name: field, custom_fields: "Y" });
+  if (!/^ERROR: lead_field_info/i.test(text)) return text;
+  if (/NOT FOUND/i.test(text)) return null;
+  const reason = text.split(" - ")[0]!.replace(/^ERROR:\s*(lead_field_info)?\s*/i, "").slice(0, 160);
+  throw new ViciError(`VICIdial would not let the app read a lead back to check it: ${reason}. The API user needs "modify leads" and user level 7 or higher.`);
 }

@@ -20,11 +20,16 @@ const CSV =
   "Gamma Salon,937-555-0103,9 Elm Rd,Dayton,OH,45402,\n";
 
 // A stand-in for the dialer. Beta's number is already there; Gamma's is one VICIdial will not take.
-function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?: boolean; newIds?: boolean } = {}): { fetchImpl: FetchLike; added: Record<string, string>[]; fields: Record<string, string>[]; updated: Record<string, string>[]; widened: string[] } {
+function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?: boolean; newIds?: boolean; keep?: number } = {}): { read: string[]; fetchImpl: FetchLike; added: Record<string, string>[]; fields: Record<string, string>[]; updated: Record<string, string>[]; widened: string[] } {
   const added: Record<string, string>[] = [];
   const fields: Record<string, string>[] = [];
   const updated: Record<string, string>[] = [];
   const widened: string[] = [];
+  const read: string[] = [];
+  // What the dialer holds per lead ID. A load keeps one letter, as the first real list did; an
+  // update keeps everything unless `keep` says the fields are still that short.
+  const stored = new Map<string, Record<string, string>>();
+  const cut = (values: Record<string, string>, keep: number | undefined) => Object.fromEntries(Object.entries(values).map(([key, value]) => [key, keep === undefined ? value : value.slice(0, keep)]));
   // The list's custom fields, which grow as the app adds the ones it wants.
   const listFields = ["business", "website", "googlestars", "fbadlink", "GmapLink"];
   let adds = 0;
@@ -35,12 +40,21 @@ function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?:
       return new Response(query.get("list_id") === "400003" ? "400003|Gyms Ohio|C005|N||2026-12-01 10:34:05|2099-12-31|0|" : `ERROR: list_info LIST DOES NOT EXIST: |leadengine|${query.get("list_id")}`, { status: 200 });
     }
     if (fn === "list_custom_fields") return new Response(`400003|Gyms Ohio|C005|N|||${listFields.join(" ")}`, { status: 200 });
+    if (fn === "lead_field_info") {
+      read.push(query.get("lead_id")!);
+      const lead = stored.get(query.get("lead_id")!);
+      if (!lead) return new Response("ERROR: lead_field_info LEAD NOT FOUND - leadengine||", { status: 200 });
+      return new Response(lead[query.get("field_name")!] ?? "", { status: 200 });
+    }
     if (fn === "update_lead") {
       updated.push(Object.fromEntries(query));
       // newIds: the list was emptied and loaded again, so the old lead IDs are gone.
       if (options.newIds && query.get("lead_id")) return new Response(`ERROR: update_lead NO MATCHES FOUND IN THE SYSTEM - leadengine|${query.get("lead_id")}||`, { status: 200 });
       if (options.noUpdate) return new Response("ERROR: update_lead USER DOES NOT HAVE PERMISSION TO UPDATE LEADS IN THE SYSTEM - leadengine|0", { status: 200 });
-      return new Response(`SUCCESS: update_lead LEAD HAS BEEN UPDATED - leadengine|${query.get("lead_id")}\nNOTICE: update_lead CUSTOM FIELDS VALUES UPDATED - 9375550101|${query.get("lead_id")}|400003`, { status: 200 });
+      // A lead found by its phone number has the ID the second load gave it.
+      const id = query.get("lead_id") ?? "200001";
+      stored.set(id, { ...stored.get(id), ...cut(Object.fromEntries(query), options.keep) });
+      return new Response(`SUCCESS: update_lead LEAD HAS BEEN UPDATED - leadengine|${id}\nNOTICE: update_lead CUSTOM FIELDS VALUES UPDATED - 9375550101|${id}|400003`, { status: 200 });
     }
     if (fn === "update_list" && query.get("custom_fields_update") === "Y") {
       widened.push(`${query.get("field_label")}=${query.get("field_max")}`);
@@ -61,9 +75,10 @@ function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?:
     added.push(Object.fromEntries(query));
     if (phone === "9375550102") return new Response(`ERROR: add_lead DUPLICATE PHONE NUMBER IN SYSTEM - ${phone}|999901|8765444|999901`, { status: 200 });
     if (phone === "9375550103") return new Response(`ERROR: add_lead INVALID PHONE NUMBER PREFIX - ${phone}|leadengine`, { status: 200 });
+    stored.set("193715", cut(Object.fromEntries(query), 1));
     return new Response(`SUCCESS: add_lead LEAD HAS BEEN ADDED - ${phone}|leadengine|400003|193715|-5\nNOTICE: add_lead CUSTOM FIELDS VALUES ADDED - ${phone}|193715|400003`, { status: 200 });
   };
-  return { fetchImpl, added, fields, updated, widened };
+  return { fetchImpl, added, fields, updated, widened, read };
 }
 
 async function batch(db: Db, reviewer: User): Promise<{ batchId: number; runId: number }> {
@@ -293,11 +308,14 @@ describe("loading a batch into VICIdial", () => {
     expect(await refillLists(db)).toEqual([{ listId: "400003", listName: "Gyms Ohio", batches: [], total: 1, left: 0, failed: 0, reasons: [], stopped: null }]);
     await expect(startViciRefillList(db, ON, vici.fetchImpl, { user: admin, listId: "400003" })).rejects.toThrow("No batch loaded into that list");
     await db.query("UPDATE export_batch_leads SET vici_refilled_at = NULL WHERE batch_id = $1", [batchId]);
+    // The lead was read back before and after the update. It holds the whole value now.
+    expect(vici.read).toEqual(["193715", "193715"]);
     expect(await startViciRefillList(db, ON, vici.fetchImpl, { user: admin, listId: "400003" })).toEqual({ batches: 1, leads: 1 });
     await viciLoadsIdle();
-    expect(vici.updated).toHaveLength(2);
+    // A lead that already holds the whole value is counted as done without being written again.
+    expect(vici.updated).toHaveLength(1);
+    expect(vici.read).toHaveLength(3);
     expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 1, failed: 0 });
-    vici.updated.pop();
     // A second press has nothing left to send.
     expect((await startViciRefill(db, ON, vici.fetchImpl, { user: admin, batchId })).leads).toBe(0);
     await viciLoadsIdle();
@@ -311,7 +329,21 @@ describe("loading a batch into VICIdial", () => {
     expect(reloaded.updated).toHaveLength(2);
     expect(reloaded.updated[1]).toMatchObject({ phone_number: "9375550101", search_method: "PHONE_NUMBER", search_location: "LIST", list_id: "400003", insert_if_not_found: "N", business: "Alpha Gym and Spa" });
     expect(reloaded.updated[1]!.lead_id).toBeUndefined();
+    // Read back under the ID the lead has now.
+    expect(reloaded.read).toEqual(["193715", "200001"]);
     expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 1, failed: 0 });
+
+    // VICIdial says "updated" but still keeps one letter: the lead is not counted as done, and
+    // the run stops and says so. This is what happened to 5,616 leads on 9 Dec 2026.
+    await db.query("UPDATE export_batch_leads SET vici_refilled_at = NULL WHERE batch_id = $1", [batchId]);
+    const narrow = fakeVici({ keep: 1 });
+    await startViciRefill(db, ON, narrow.fetchImpl, { user: admin, batchId });
+    await viciLoadsIdle();
+    expect(narrow.updated).toHaveLength(1);
+    expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 0, failed: 0 });
+    const cutShort = (await one<{ result_json: { refill: { error: string } } }>(db, "SELECT result_json FROM export_batches WHERE id = $1", [batchId]))!.result_json;
+    expect(cutShort.refill.error).toContain("still keeps only 1 character(s)");
+    expect(cutShort.refill.error).toContain('reads "h"');
 
     // An API user that may not change leads: it stops and says what to turn on.
     await db.query("UPDATE export_batch_leads SET vici_refilled_at = NULL WHERE batch_id = $1", [batchId]);

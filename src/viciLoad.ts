@@ -1,5 +1,5 @@
 import type { FetchLike } from "./adapters/octoparse.js";
-import { ViciError, viciAddLead, viciAddListCustomField, viciUpdateLead, viciWidenListCustomField, viciAllLists, viciListCustomFields, viciListInfo, viciNumber, type ViciApi, type ViciList } from "./adapters/vicidial.js";
+import { ViciError, viciAddLead, viciAddListCustomField, viciLeadField, viciUpdateLead, viciWidenListCustomField, viciAllLists, viciListCustomFields, viciListInfo, viciNumber, type ViciApi, type ViciList } from "./adapters/vicidial.js";
 import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
 import { many, one, type Db } from "./db/db.js";
@@ -458,11 +458,31 @@ export async function startViciRefill(
           const all = viciFields(lead, rows[at]!, plan) ?? {};
           const fields = Object.fromEntries(Object.entries(all).filter(([label]) => custom.has(label)));
           // The app's own lead number is sent along unchanged, so there is always a standard field too.
-          let outcome: Awaited<ReturnType<typeof viciUpdateLead>> | null = null;
+          // VICIdial saying "updated" is not proof: the field is read back, before (a lead that
+          // already holds the whole value is left alone) and after (a value cut short is not done).
+          const [checkLabel, checkValue] = Object.entries(fields).reduce<[string, string]>((best, entry) => (entry[1].trim().length > best[1].length ? [entry[0], entry[1].trim()] : best), ["", ""]);
+          const checked = checkValue.length >= 2;
+          let outcome: { updated: boolean; note: string | null } | null = null;
           for (let attempt = 1; !outcome; attempt += 1) {
             try {
+              if (checked && (await viciLeadField(fetchImpl, api, viciLeadId, checkLabel))?.trim() === checkValue) {
+                outcome = { updated: true, note: null };
+                break;
+              }
               const phone = viciNumber(lead.phone_e164);
-              outcome = await viciUpdateLead(fetchImpl, api, viciLeadId, { ...fields, vendor_lead_code: `LE${lead.id}` }, phone ? { phone, listId: plan.listId } : undefined);
+              const sent = await viciUpdateLead(fetchImpl, api, viciLeadId, { ...fields, vendor_lead_code: `LE${lead.id}` }, phone ? { phone, listId: plan.listId } : undefined);
+              outcome = sent;
+              if (sent.updated && checked) {
+                const kept = (await viciLeadField(fetchImpl, api, sent.leadId, checkLabel))?.trim() ?? "";
+                if (kept !== checkValue && kept.length < checkValue.length && checkValue.startsWith(kept)) {
+                  if (kept.length === 0) outcome = { updated: false, note: `VICIdial said it updated the lead, but its "${checkLabel}" is still empty.` };
+                  else {
+                    throw new ViciError(
+                      `VICIdial still keeps only ${kept.length} character(s) of the custom field "${checkLabel}" in list ${plan.listId}: it said the lead was updated, but the field reads "${kept}". Widening the field from here did not take. Ask the VICIdial admin to set the max length of this list's custom fields to ${FIELD_MAX} (Admin > Custom Fields), then press again.`,
+                    );
+                  }
+                }
+              }
             } catch (failure) {
               // A refusal (no permission) is final. Not reaching VICIdial is tried again, twice.
               if (!(failure instanceof ViciError) || !/could not be reached|HTTP 5/i.test(failure.message) || attempt >= 3) throw failure;
