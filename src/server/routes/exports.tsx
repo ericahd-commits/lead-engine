@@ -4,7 +4,7 @@ import { checkBatch, createBatch, ExportError, downloadBatch, getBatch, getBatch
 import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { loadSettings } from "../../settings.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
-import { loadCounts, loadTargets, planViciLoad, refillCounts, startViciLoad, startViciRefill, viciRefillRunning, ViciLoadError, type LoadPlan } from "../../viciLoad.js";
+import { loadCounts, loadTargets, planViciLoad, refillCounts, refillLists, startViciLoad, startViciRefill, startViciRefillList, viciListRefillRunning, viciRefillRunning, ViciLoadError, type LoadPlan } from "../../viciLoad.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
 // Ticks or clears every box in the batch's lead table.
@@ -52,6 +52,8 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const shown = rows.filter((row) => (listPick ? row.vici.listId === listPick : show === "in" ? row.vici.state !== "none" : show === "out" ? row.vici.state === "none" : true));
     const batches = shown.map((row) => row.batch);
     const waiting = await waitingByScrape(db);
+    // Whole lists whose details can be sent to VICIdial again (the one-character custom fields of 4 Dec 2026).
+    const refills = can(session, "admin") && config.viciApi ? (await refillLists(db)).filter((list) => list.left > 0 || viciListRefillRunning(list.listId)) : [];
     const waitingTotal = waiting.reduce((sum, scrape) => sum + scrape.leads, 0);
 
     const stepOf = (status: string) => (status === "done" ? 3 : status === "approved" || status === "running" ? 2 : 1);
@@ -128,6 +130,60 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
               </div>
             </div>
           )
+        ) : null}
+        {refills.length > 0 ? (
+          <div class="card flush" data-refill-lists>
+            <div class="card-h">
+              <div style="display:grid;gap:2px">
+                <h2 style="margin:0">Send the details to VICIdial again, a whole list at once</h2>
+                <span class="muted small" style="text-wrap:pretty">
+                  For a list whose custom fields were cut to one letter. Every batch loaded into the list is done, one after the other: the
+                  list's fields are set to 255 characters, then business name, website, category, rating, reviews and Google Maps link are
+                  written onto the same leads. No lead is added or moved.
+                </span>
+              </div>
+            </div>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>VICIdial list</th>
+                    <th>Leads this app added</th>
+                    <th>Still to send</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {refills.map((list) => (
+                    <tr>
+                      <td>
+                        <strong>{list.listId}</strong> {list.listName}
+                      </td>
+                      <td>{count(list.total)}</td>
+                      <td>{count(list.left)}</td>
+                      <td class="num">
+                        {viciListRefillRunning(list.listId) ? (
+                          <span class="muted small">Sending now. Refresh to see how far it is.</span>
+                        ) : (
+                          <form method="post" action="/exports/refill-list" style="display:inline">
+                            <Csrf session={session} />
+                            <input type="hidden" name="list" value={list.listId} />
+                            <button
+                              class="primary sm"
+                              type="submit"
+                              onclick={`return confirm('Write the details onto ${count(list.left)} lead(s) already in VICIdial list ${list.listId}, across ${count(list.batches.length)} batch(es)? No lead is added.')`}
+                            >
+                              Send again for all {count(list.batches.length)} batch(es)
+                            </button>
+                          </form>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
         ) : null}
         {every.length === 0 ? <div class="card muted">No batches yet.</div> : null}
         {every.length > 0 ? (
@@ -826,6 +882,13 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
 
   // Updates the leads a loaded batch added to VICIdial, in place. An admin starts it; the batch
   // itself was approved before it was loaded, and nothing new leaves the app.
+  app.post("/exports/refill-list", async (c) => {
+    const session = need(c, "admin");
+    const listId = str(c.get("form"), "list").trim();
+    const started = await startViciRefillList(db, config, http, { user: session.user, listId });
+    return ok(c, "/exports", `Sending the details of ${count(started.leads)} lead(s) in ${count(started.batches)} batch(es) to VICIdial list ${listId} again, one batch after the other. No lead is added. Each batch's page shows how it went.`);
+  });
+
   app.post("/exports/:id/refill-vici", async (c) => {
     const session = need(c, "admin");
     const batchId = idParam(c);

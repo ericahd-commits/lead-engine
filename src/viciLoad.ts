@@ -486,3 +486,66 @@ export async function startViciRefill(
     throw error;
   }
 }
+
+export type RefillList = { listId: string; listName: string; batches: number[]; total: number; left: number };
+
+/** The VICIdial lists batches were loaded into, with how many of their leads have not had their details sent again. */
+export async function refillLists(db: Db): Promise<RefillList[]> {
+  const rows = await many<{ list_id: string; list_name: string | null; batch_id: number; total: number; left: number }>(
+    db,
+    `SELECT e.result_json->>'listId' AS list_id, e.result_json->>'listName' AS list_name, e.id AS batch_id,
+            count(*)::int AS total, (count(*) FILTER (WHERE b.vici_refilled_at IS NULL))::int AS left
+       FROM export_batches e JOIN export_batch_leads b ON b.batch_id = e.id
+      WHERE e.status = 'done' AND e.result_json->>'loadedAt' IS NOT NULL AND e.result_json->>'listId' IS NOT NULL
+        AND b.vici_result = 'added' AND b.vici_lead_id IS NOT NULL
+      GROUP BY e.id ORDER BY e.id`,
+  );
+  const lists = new Map<string, RefillList>();
+  for (const row of rows) {
+    const list = lists.get(row.list_id) ?? { listId: row.list_id, listName: row.list_name ?? "", batches: [], total: 0, left: 0 };
+    if (row.left > 0) list.batches.push(row.batch_id);
+    list.total += row.total;
+    list.left += row.left;
+    lists.set(row.list_id, list);
+  }
+  return [...lists.values()];
+}
+
+const refillingLists = new Set<string>();
+export const viciListRefillRunning = (listId: string): boolean => refillingLists.has(listId);
+
+/**
+ * Sends the details again for every batch that was loaded into one VICIdial list, one batch
+ * after the other, so a whole list is repaired with one press. Stops at the first batch that
+ * VICIdial refuses; what was done stays done, and pressing again continues.
+ */
+export async function startViciRefillList(
+  db: Db,
+  config: Pick<Config, "viciApi" | "externalWritesEnabled">,
+  fetchImpl: FetchLike,
+  input: { user: User; listId: string },
+): Promise<{ batches: number; leads: number }> {
+  assertExternalWritesEnabled(config);
+  if (!config.viciApi) throw new ViciLoadError("VICIdial is not connected.");
+  const list = (await refillLists(db)).find((item) => item.listId === input.listId);
+  if (!list || list.batches.length === 0) throw new ViciLoadError("No batch loaded into that list has details left to send.");
+  if (refillingLists.has(list.listId)) throw new ViciLoadError("The details of this list are being sent right now.");
+  refillingLists.add(list.listId);
+  const work = (async () => {
+    try {
+      for (const batchId of list.batches) {
+        await startViciRefill(db, config, fetchImpl, { user: input.user, batchId });
+        while (refilling.has(batchId)) await new Promise((resolve) => setTimeout(resolve, 50));
+        const stopped = await one<{ error: string | null }>(db, "SELECT result_json->'refill'->>'error' AS error FROM export_batches WHERE id = $1", [batchId]);
+        if (stopped?.error) break;
+      }
+    } catch (error) {
+      if (!(error instanceof ExportError)) console.error(`[vici] sending the details of list ${list.listId} again failed`, error);
+    } finally {
+      refillingLists.delete(list.listId);
+    }
+  })();
+  inFlight.add(work);
+  void work.finally(() => inFlight.delete(work));
+  return { batches: list.batches.length, leads: list.left };
+}

@@ -5,7 +5,7 @@ import { testConfig } from "../src/config.js";
 import { one, type Db } from "../src/db/db.js";
 import { createBatch, downloadBatch } from "../src/exports.js";
 import { decideLeads } from "../src/reviews.js";
-import { loadTargets, missingFields, planViciLoad, releaseInterruptedViciLoads, refillCounts, startViciLoad, startViciRefill, viciLoadsIdle } from "../src/viciLoad.js";
+import { loadTargets, missingFields, planViciLoad, releaseInterruptedViciLoads, refillCounts, refillLists, startViciLoad, startViciRefill, startViciRefillList, viciLoadsIdle } from "../src/viciLoad.js";
 import { taskLoads } from "../src/scrapeDays.js";
 import type { User } from "../src/auth.js";
 import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
@@ -287,6 +287,15 @@ describe("loading a batch into VICIdial", () => {
     expect(vici.updated[0]!.list_id).toBeUndefined();
     expect(vici.added).toHaveLength(3);
     expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 1, failed: 0 });
+    // The whole list at once: nothing is left for it now, and after a reset it does every batch.
+    expect(await refillLists(db)).toEqual([{ listId: "400003", listName: "Gyms Ohio", batches: [], total: 1, left: 0 }]);
+    await expect(startViciRefillList(db, ON, vici.fetchImpl, { user: admin, listId: "400003" })).rejects.toThrow("No batch loaded into that list");
+    await db.query("UPDATE export_batch_leads SET vici_refilled_at = NULL WHERE batch_id = $1", [batchId]);
+    expect(await startViciRefillList(db, ON, vici.fetchImpl, { user: admin, listId: "400003" })).toEqual({ batches: 1, leads: 1 });
+    await viciLoadsIdle();
+    expect(vici.updated).toHaveLength(2);
+    expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 1, failed: 0 });
+    vici.updated.pop();
     // A second press has nothing left to send.
     expect((await startViciRefill(db, ON, vici.fetchImpl, { user: admin, batchId })).leads).toBe(0);
     await viciLoadsIdle();
