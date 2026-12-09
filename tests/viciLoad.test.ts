@@ -20,7 +20,7 @@ const CSV =
   "Gamma Salon,937-555-0103,9 Elm Rd,Dayton,OH,45402,\n";
 
 // A stand-in for the dialer. Beta's number is already there; Gamma's is one VICIdial will not take.
-function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?: boolean } = {}): { fetchImpl: FetchLike; added: Record<string, string>[]; fields: Record<string, string>[]; updated: Record<string, string>[]; widened: string[] } {
+function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?: boolean; newIds?: boolean } = {}): { fetchImpl: FetchLike; added: Record<string, string>[]; fields: Record<string, string>[]; updated: Record<string, string>[]; widened: string[] } {
   const added: Record<string, string>[] = [];
   const fields: Record<string, string>[] = [];
   const updated: Record<string, string>[] = [];
@@ -37,6 +37,8 @@ function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?:
     if (fn === "list_custom_fields") return new Response(`400003|Gyms Ohio|C005|N|||${listFields.join(" ")}`, { status: 200 });
     if (fn === "update_lead") {
       updated.push(Object.fromEntries(query));
+      // newIds: the list was emptied and loaded again, so the old lead IDs are gone.
+      if (options.newIds && query.get("lead_id")) return new Response(`ERROR: update_lead NO MATCHES FOUND IN THE SYSTEM - leadengine|${query.get("lead_id")}||`, { status: 200 });
       if (options.noUpdate) return new Response("ERROR: update_lead USER DOES NOT HAVE PERMISSION TO UPDATE LEADS IN THE SYSTEM - leadengine|0", { status: 200 });
       return new Response(`SUCCESS: update_lead LEAD HAS BEEN UPDATED - leadengine|${query.get("lead_id")}\nNOTICE: update_lead CUSTOM FIELDS VALUES UPDATED - 9375550101|${query.get("lead_id")}|400003`, { status: 200 });
     }
@@ -300,6 +302,16 @@ describe("loading a batch into VICIdial", () => {
     expect((await startViciRefill(db, ON, vici.fetchImpl, { user: admin, batchId })).leads).toBe(0);
     await viciLoadsIdle();
     expect(vici.updated).toHaveLength(1);
+
+    // A lead whose VICIdial ID is gone is found by its phone number, in the same list only.
+    await db.query("UPDATE export_batch_leads SET vici_refilled_at = NULL WHERE batch_id = $1", [batchId]);
+    const reloaded = fakeVici({ newIds: true });
+    await startViciRefill(db, ON, reloaded.fetchImpl, { user: admin, batchId });
+    await viciLoadsIdle();
+    expect(reloaded.updated).toHaveLength(2);
+    expect(reloaded.updated[1]).toMatchObject({ phone_number: "9375550101", search_method: "PHONE_NUMBER", search_location: "LIST", list_id: "400003", insert_if_not_found: "N", business: "Alpha Gym and Spa" });
+    expect(reloaded.updated[1]!.lead_id).toBeUndefined();
+    expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 1, failed: 0 });
 
     // An API user that may not change leads: it stops and says what to turn on.
     await db.query("UPDATE export_batch_leads SET vici_refilled_at = NULL WHERE batch_id = $1", [batchId]);

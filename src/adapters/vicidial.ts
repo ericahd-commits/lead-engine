@@ -209,16 +209,33 @@ export async function viciWidenListCustomField(fetchImpl: FetchLike, api: ViciAp
 //   NOTICE: update_lead CUSTOM FIELDS NOT UPDATED, NO CUSTOM FIELDS DEFINED FOR THIS LIST - ...
 //   ERROR: update_lead NO MATCHES FOUND IN THE SYSTEM - 6666|||
 //   ERROR: update_lead USER DOES NOT HAVE PERMISSION TO UPDATE LEADS IN THE SYSTEM - 6666|0
-export async function viciUpdateLead(fetchImpl: FetchLike, api: ViciApi, leadId: string, fields: Record<string, string>): Promise<{ updated: boolean; note: string | null }> {
-  const text = await call(fetchImpl, api, { ...fields, function: "update_lead", lead_id: leadId, search_method: "LEAD_ID", insert_if_not_found: "N", custom_fields: "Y" });
+// byPhone: when VICIdial has no lead with that ID any more (the list was emptied and loaded again,
+// say, which gives every lead a new ID), the lead is looked for by its phone number, in that list
+// only. Still never adds a lead.
+export async function viciUpdateLead(
+  fetchImpl: FetchLike,
+  api: ViciApi,
+  leadId: string,
+  fields: Record<string, string>,
+  byPhone?: { phone: string; listId: string },
+): Promise<{ updated: boolean; note: string | null }> {
+  const first = await viciUpdateOnce(fetchImpl, api, fields, { lead_id: leadId, search_method: "LEAD_ID" });
+  if (first.updated || !first.missing || !byPhone) return { updated: first.updated, note: first.note };
+  const second = await viciUpdateOnce(fetchImpl, api, fields, { phone_number: byPhone.phone, search_method: "PHONE_NUMBER", search_location: "LIST", list_id: byPhone.listId });
+  if (second.updated) return { updated: true, note: null };
+  return { updated: false, note: second.missing ? `Not in VICIdial list ${byPhone.listId} any more: no lead with this ID, and none with this phone number.` : second.note };
+}
+
+async function viciUpdateOnce(fetchImpl: FetchLike, api: ViciApi, fields: Record<string, string>, find: Record<string, string>): Promise<{ updated: boolean; missing: boolean; note: string | null }> {
+  const text = await call(fetchImpl, api, { ...fields, ...find, function: "update_lead", insert_if_not_found: "N", custom_fields: "Y" });
   const lines = text.split(/\r?\n/);
-  if (lines.some((line) => /CUSTOM FIELDS VALUES UPDATED/i.test(line))) return { updated: true, note: null };
+  if (lines.some((line) => /CUSTOM FIELDS VALUES UPDATED/i.test(line))) return { updated: true, missing: false, note: null };
   const said = (line: string) => line.split(" - ")[0]!.replace(/^(ERROR|NOTICE|SUCCESS):\s*(update_lead)?\s*/i, "").slice(0, 160);
   const error = lines.find((line) => /^ERROR/i.test(line));
-  if (error && /NO MATCHES FOUND/i.test(error)) return { updated: false, note: "VICIdial no longer has a lead with this ID." };
+  if (lines.some((line) => /NO MATCHES FOUND/i.test(line))) return { updated: false, missing: true, note: "VICIdial no longer has a lead with this ID." };
   if (error && (REFUSED.test(error) || /NO FUNCTION/i.test(error))) {
     throw new ViciError(`VICIdial refused to update leads: ${said(error)}. The API user needs "modify leads" turned on in VICIdial (Users > Modify User).`);
   }
   const notice = lines.find((line) => /CUSTOM FIELDS NOT UPDATED/i.test(line)) ?? error ?? lines[0] ?? "";
-  return { updated: false, note: said(notice) || "VICIdial gave no answer." };
+  return { updated: false, missing: false, note: said(notice) || "VICIdial gave no answer." };
 }

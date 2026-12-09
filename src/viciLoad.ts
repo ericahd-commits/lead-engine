@@ -461,7 +461,8 @@ export async function startViciRefill(
           let outcome: Awaited<ReturnType<typeof viciUpdateLead>> | null = null;
           for (let attempt = 1; !outcome; attempt += 1) {
             try {
-              outcome = await viciUpdateLead(fetchImpl, api, viciLeadId, { ...fields, vendor_lead_code: `LE${lead.id}` });
+              const phone = viciNumber(lead.phone_e164);
+              outcome = await viciUpdateLead(fetchImpl, api, viciLeadId, { ...fields, vendor_lead_code: `LE${lead.id}` }, phone ? { phone, listId: plan.listId } : undefined);
             } catch (failure) {
               // A refusal (no permission) is final. Not reaching VICIdial is tried again, twice.
               if (!(failure instanceof ViciError) || !/could not be reached|HTTP 5/i.test(failure.message) || attempt >= 3) throw failure;
