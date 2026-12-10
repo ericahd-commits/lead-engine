@@ -676,6 +676,7 @@ export async function movedCounts(db: Db, fromListId: string): Promise<{ listId:
  * and names the list.
  *   - A lead that was already called in the old list stays there, with its history, and is not
  *     added again (the dialer team asked on 9 Dec 2026 that history and dispositions stay).
+ *     When the old list no longer exists in VICIdial, every lead is added.
  *   - VICIdial's duplicate check looks at the new list only: every number is in the old list.
  *     So pressing again after a stop is safe; a lead already in the new list is found there.
  *   - Every lead is read back after it is added. A field cut short is written once more; if it is
@@ -695,6 +696,15 @@ export async function startViciMoveList(
   if (refillingLists.has(from)) throw new ViciLoadError("This list is being worked on right now.");
   let plan = await planViciLoad(db, fetchImpl, api, input.toListId);
   if (plan.listId === from) throw new ViciLoadError(`The leads are in list ${from} now. Name another list.`);
+  // The old list was deleted in VICIdial (999928 was, on 10 Dec 2026): a called lead has nowhere
+  // to stay, so every lead is added to the new list.
+  let oldListThere = true;
+  try {
+    oldListThere = (await viciListInfo(fetchImpl, api, from)) !== null;
+  } catch (error) {
+    if (error instanceof ViciError) throw new ViciLoadError(error.message);
+    throw error;
+  }
   const WHERE = "b.vici_result = 'added' AND b.vici_lead_id IS NOT NULL AND b.vici_list_id IS DISTINCT FROM $2";
   const batchIds = (
     await many<{ id: number }>(
@@ -746,7 +756,7 @@ export async function startViciMoveList(
 
   // One lead: left where it is when it was called, else added to the new list and read back.
   const moveOne = async (lead: BatchLead, row: string[], oldId: string): Promise<Moved> => {
-    const calls = await viciLeadCalls(fetchImpl, api, oldId);
+    const calls = oldListThere ? await viciLeadCalls(fetchImpl, api, oldId) : null;
     if (calls !== null && calls > 0) return { leadId: null, note: `Called ${calls} time(s) in list ${from}, so it stays there with its call history.` };
     const all = viciFields(lead, row, to);
     if (!all) return { leadId: null, note: "Not a US or Canadian ten-digit number." };

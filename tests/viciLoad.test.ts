@@ -22,7 +22,7 @@ const CSV =
 // A stand-in for the dialer. Beta's number is already there; Gamma's is one VICIdial will not take.
 // keepNew: how many characters the second list (400004) keeps on an add; everything when left out.
 // old: what the dialer already holds, by lead ID. inNew: the number is in the second list already.
-function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?: boolean; newIds?: boolean; keep?: number; keepNew?: number; old?: Record<string, Record<string, string>>; inNew?: boolean } = {}): { read: string[]; fetchImpl: FetchLike; added: Record<string, string>[]; fields: Record<string, string>[]; updated: Record<string, string>[]; widened: string[] } {
+function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?: boolean; newIds?: boolean; keep?: number; keepNew?: number; gone?: boolean; old?: Record<string, Record<string, string>>; inNew?: boolean } = {}): { read: string[]; fetchImpl: FetchLike; added: Record<string, string>[]; fields: Record<string, string>[]; updated: Record<string, string>[]; widened: string[] } {
   const added: Record<string, string>[] = [];
   const fields: Record<string, string>[] = [];
   const updated: Record<string, string>[] = [];
@@ -40,7 +40,7 @@ function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?:
     const fn = query.get("function");
     if (fn === "list_info") {
       if (query.get("list_id") === "400004") return new Response("400004|Gyms Ohio 2|C005|N||2026-12-10 09:00:00|2099-12-31|0|", { status: 200 });
-      return new Response(query.get("list_id") === "400003" ? "400003|Gyms Ohio|C005|N||2026-12-01 10:34:05|2099-12-31|0|" : `ERROR: list_info LIST DOES NOT EXIST: |leadengine|${query.get("list_id")}`, { status: 200 });
+      return new Response(query.get("list_id") === "400003" && !options.gone ? "400003|Gyms Ohio|C005|N||2026-12-01 10:34:05|2099-12-31|0|" : `ERROR: list_info LIST DOES NOT EXIST: |leadengine|${query.get("list_id")}`, { status: 200 });
     }
     if (fn === "list_custom_fields") return new Response(`${query.get("list_id")}|Gyms Ohio|C005|N|||${listFields.join(" ")}`, { status: 200 });
     if (fn === "lead_field_info") {
@@ -445,6 +445,13 @@ describe("loading a list's leads into another list", () => {
     await viciLoadsIdle();
     expect(vici.added).toHaveLength(0);
     expect(await row(db, batchId)).toMatchObject({ vici_lead_id: "193715", vici_list_id: null, done: false, vici_refill_note: "Called 2 time(s) in list 400003, so it stays there with its call history." });
+
+    // The old list was deleted in VICIdial: there is nowhere to stay, so the lead is added.
+    const gone = fakeVici({ gone: true, old: { "193715": { called_count: "2" } } });
+    await startViciMoveList(db, ON, gone.fetchImpl, { user: admin, fromListId: "400003", toListId: "400004" });
+    await viciLoadsIdle();
+    expect(gone.added).toHaveLength(1);
+    expect(await row(db, batchId)).toMatchObject({ vici_lead_id: "300001", vici_list_id: "400004", done: true, vici_refill_note: null });
   });
 
   it("stops at the first lead when the new list cuts values short, and finds that lead again on the next press", async () => {
