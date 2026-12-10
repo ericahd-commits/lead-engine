@@ -95,8 +95,11 @@ export type ViciAdded = { result: "added" | "duplicate" | "refused"; leadId: str
 // duplicate_check=DUPSYS makes VICIdial refuse a number it already has in any list. A custom field
 // is sent under its own label. A problem with the user or the list stops the whole load (thrown);
 // a problem with one lead is returned so the next lead can go on.
-export async function viciAddLead(fetchImpl: FetchLike, api: ViciApi, fields: Record<string, string>): Promise<ViciAdded> {
-  const text = await call(fetchImpl, api, { ...fields, function: "add_lead", duplicate_check: "DUPSYS", custom_fields: "Y", list_exists_check: "Y" });
+// duplicates "DUPLIST": only the list the lead goes into is checked (used when a list's leads are
+// loaded into another list, where every number is in VICIdial already, in the old list):
+//   ERROR: add_lead DUPLICATE PHONE NUMBER IN LIST - 7275551111|101|8765444
+export async function viciAddLead(fetchImpl: FetchLike, api: ViciApi, fields: Record<string, string>, duplicates: "DUPSYS" | "DUPLIST" = "DUPSYS"): Promise<ViciAdded> {
+  const text = await call(fetchImpl, api, { ...fields, function: "add_lead", duplicate_check: duplicates, custom_fields: "Y", list_exists_check: "Y" });
   const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const added = lines.find((line) => /^SUCCESS: add_lead LEAD HAS BEEN ADDED/i.test(line));
   if (added) {
@@ -203,6 +206,15 @@ export async function viciWidenListCustomField(fetchImpl: FetchLike, api: ViciAp
 }
 
 // Changes fields of a lead VICIdial already has, found by its VICIdial lead ID. Never adds a
+// How many times a lead was called. Null when VICIdial no longer has that lead.
+export async function viciLeadCalls(fetchImpl: FetchLike, api: ViciApi, leadId: string): Promise<number | null> {
+  const text = (await call(fetchImpl, api, { function: "lead_field_info", lead_id: leadId, field_name: "called_count" })).trim();
+  if (/^\d+$/.test(text)) return Number(text);
+  if (/^ERROR/i.test(text) && REFUSED.test(text)) throw refusal(text);
+  if (/^ERROR/i.test(text)) return null;
+  throw new ViciError("VICIdial sent an answer this app does not know.");
+}
+
 // lead, so call history and dispositions stay with the lead. Answers seen in the document:
 //   SUCCESS: update_lead LEAD HAS BEEN UPDATED - 6666|193716
 //   NOTICE: update_lead CUSTOM FIELDS VALUES UPDATED - 7275551111|1234|101

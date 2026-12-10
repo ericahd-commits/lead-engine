@@ -5,7 +5,7 @@ import { testConfig } from "../src/config.js";
 import { one, type Db } from "../src/db/db.js";
 import { createBatch, downloadBatch } from "../src/exports.js";
 import { decideLeads } from "../src/reviews.js";
-import { loadTargets, missingFields, planViciLoad, releaseInterruptedViciLoads, refillCounts, refillLists, startViciLoad, startViciRefill, startViciRefillList, viciLoadsIdle } from "../src/viciLoad.js";
+import { loadTargets, missingFields, planViciLoad, releaseInterruptedViciLoads, refillCounts, movedCounts, refillLists, startViciLoad, startViciMoveList, startViciRefill, startViciRefillList, viciLoadsIdle } from "../src/viciLoad.js";
 import { taskLoads } from "../src/scrapeDays.js";
 import type { User } from "../src/auth.js";
 import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
@@ -20,7 +20,9 @@ const CSV =
   "Gamma Salon,937-555-0103,9 Elm Rd,Dayton,OH,45402,\n";
 
 // A stand-in for the dialer. Beta's number is already there; Gamma's is one VICIdial will not take.
-function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?: boolean; newIds?: boolean; keep?: number } = {}): { read: string[]; fetchImpl: FetchLike; added: Record<string, string>[]; fields: Record<string, string>[]; updated: Record<string, string>[]; widened: string[] } {
+// keepNew: how many characters the second list (400004) keeps on an add; everything when left out.
+// old: what the dialer already holds, by lead ID. inNew: the number is in the second list already.
+function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?: boolean; newIds?: boolean; keep?: number; keepNew?: number; old?: Record<string, Record<string, string>>; inNew?: boolean } = {}): { read: string[]; fetchImpl: FetchLike; added: Record<string, string>[]; fields: Record<string, string>[]; updated: Record<string, string>[]; widened: string[] } {
   const added: Record<string, string>[] = [];
   const fields: Record<string, string>[] = [];
   const updated: Record<string, string>[] = [];
@@ -28,7 +30,7 @@ function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?:
   const read: string[] = [];
   // What the dialer holds per lead ID. A load keeps one letter, as the first real list did; an
   // update keeps everything unless `keep` says the fields are still that short.
-  const stored = new Map<string, Record<string, string>>();
+  const stored = new Map<string, Record<string, string>>(Object.entries(options.old ?? {}));
   const cut = (values: Record<string, string>, keep: number | undefined) => Object.fromEntries(Object.entries(values).map(([key, value]) => [key, keep === undefined ? value : value.slice(0, keep)]));
   // The list's custom fields, which grow as the app adds the ones it wants.
   const listFields = ["business", "website", "googlestars", "fbadlink", "GmapLink"];
@@ -37,9 +39,10 @@ function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?:
     const query = new URL(String(url)).searchParams;
     const fn = query.get("function");
     if (fn === "list_info") {
+      if (query.get("list_id") === "400004") return new Response("400004|Gyms Ohio 2|C005|N||2026-12-10 09:00:00|2099-12-31|0|", { status: 200 });
       return new Response(query.get("list_id") === "400003" ? "400003|Gyms Ohio|C005|N||2026-12-01 10:34:05|2099-12-31|0|" : `ERROR: list_info LIST DOES NOT EXIST: |leadengine|${query.get("list_id")}`, { status: 200 });
     }
-    if (fn === "list_custom_fields") return new Response(`400003|Gyms Ohio|C005|N|||${listFields.join(" ")}`, { status: 200 });
+    if (fn === "list_custom_fields") return new Response(`${query.get("list_id")}|Gyms Ohio|C005|N|||${listFields.join(" ")}`, { status: 200 });
     if (fn === "lead_field_info") {
       read.push(query.get("lead_id")!);
       const lead = stored.get(query.get("lead_id")!);
@@ -75,6 +78,14 @@ function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?:
     added.push(Object.fromEntries(query));
     if (phone === "9375550102") return new Response(`ERROR: add_lead DUPLICATE PHONE NUMBER IN SYSTEM - ${phone}|999901|8765444|999901`, { status: 200 });
     if (phone === "9375550103") return new Response(`ERROR: add_lead INVALID PHONE NUMBER PREFIX - ${phone}|leadengine`, { status: 200 });
+    if (query.get("list_id") === "400004") {
+      if (options.inNew) {
+        stored.set("300001", { business: "A" });
+        return new Response(`ERROR: add_lead DUPLICATE PHONE NUMBER IN LIST - ${phone}|400004|300001`, { status: 200 });
+      }
+      stored.set("300001", cut(Object.fromEntries(query), options.keepNew));
+      return new Response(`SUCCESS: add_lead LEAD HAS BEEN ADDED - ${phone}|leadengine|400004|300001|-5\nNOTICE: add_lead CUSTOM FIELDS VALUES ADDED - ${phone}|300001|400004`, { status: 200 });
+    }
     stored.set("193715", cut(Object.fromEntries(query), 1));
     return new Response(`SUCCESS: add_lead LEAD HAS BEEN ADDED - ${phone}|leadengine|400003|193715|-5\nNOTICE: add_lead CUSTOM FIELDS VALUES ADDED - ${phone}|193715|400003`, { status: 200 });
   };
@@ -266,7 +277,7 @@ describe("loading a batch into VICIdial", () => {
     await releaseInterruptedViciLoads(db);
 
     const working = fakeVici();
-    await expect(startViciLoad(db, ON, working.fetchImpl, { user: admin, batchId, listId: "400004" })).rejects.toThrow("VICIdial has no list 400004");
+    await expect(startViciLoad(db, ON, working.fetchImpl, { user: admin, batchId, listId: "400009" })).rejects.toThrow("VICIdial has no list 400009");
     expect((await startViciLoad(db, ON, working.fetchImpl, { user: admin, batchId, listId: "400003" })).leads).toBe(2);
     await viciLoadsIdle();
     expect(working.added.map((lead) => lead.phone_number)).toEqual(["9375550102", "9375550103"]);
@@ -387,5 +398,77 @@ describe("loading a batch into VICIdial", () => {
     expect((await one<{ error: string | null }>(db, "SELECT result_json->'refill'->>'error' AS error FROM export_batches WHERE id = $1", [batchId]))!.error).toBeNull();
     expect((await refillLists(db))[0]!.reasons[0]!.note).toContain("HTTP 500) to update_lead, three times, for this lead only");
     await db.close();
+  });
+});
+describe("loading a list's leads into another list", () => {
+  async function loaded(): Promise<{ db: Db; admin: User; batchId: number }> {
+    const db = await freshDb();
+    const reviewer = await addUser(db, "Rita", "reviewer");
+    const admin = await addUser(db, "Ann", "admin");
+    const { batchId } = await batch(db, reviewer);
+    const { approvalId } = await requestApproval(db, { user: reviewer, subjectType: "export_batch", subjectId: batchId });
+    await decideApproval(db, ON, { user: admin, approvalId, approve: true });
+    await startViciLoad(db, ON, fakeVici().fetchImpl, { user: admin, batchId, listId: "400003" });
+    await viciLoadsIdle();
+    return { db, admin, batchId };
+  }
+  const row = async (db: Db, batchId: number) =>
+    (await db.query<{ vici_lead_id: string; vici_list_id: string | null; vici_old_lead_id: string | null; vici_refill_note: string | null; done: boolean }>(
+      "SELECT vici_lead_id, vici_list_id, vici_old_lead_id, vici_refill_note, vici_refilled_at IS NOT NULL AS done FROM export_batch_leads WHERE batch_id = $1 AND vici_result = 'added'",
+      [batchId],
+    )).rows[0]!;
+
+  it("adds each lead to the new list, checks it only against that list, and reads it back", async () => {
+    const { db, admin, batchId } = await loaded();
+    const vici = fakeVici({ old: { "193715": { called_count: "0" } } });
+    await expect(startViciMoveList(db, OFF, vici.fetchImpl, { user: admin, fromListId: "400003", toListId: "400004" })).rejects.toThrow();
+    await expect(startViciMoveList(db, ON, vici.fetchImpl, { user: admin, fromListId: "400003", toListId: "400003" })).rejects.toThrow("Name another list");
+    await expect(startViciMoveList(db, ON, vici.fetchImpl, { user: admin, fromListId: "400003", toListId: "777777" })).rejects.toThrow("VICIdial has no list 777777");
+    expect(await startViciMoveList(db, ON, vici.fetchImpl, { user: admin, fromListId: "400003", toListId: "400004" })).toMatchObject({ batches: 1, leads: 1, listId: "400004" });
+    await viciLoadsIdle();
+    // Only Alpha was added by the first load, so only Alpha goes into the new list.
+    expect(vici.added).toHaveLength(1);
+    expect(vici.added[0]).toMatchObject({ list_id: "400004", duplicate_check: "DUPLIST", custom_fields: "Y", business: "Alpha Gym and Spa", vendor_lead_code: expect.stringMatching(/^LE\d+$/) });
+    expect(vici.read).toContain("300001");
+    expect(vici.updated).toHaveLength(0);
+    expect(await row(db, batchId)).toEqual({ vici_lead_id: "300001", vici_list_id: "400004", vici_old_lead_id: "193715", vici_refill_note: null, done: true });
+    expect(await movedCounts(db, "400003")).toEqual([{ listId: "400004", n: 1 }]);
+    // Nothing is left for that list, so a second press adds nothing.
+    await expect(startViciMoveList(db, ON, vici.fetchImpl, { user: admin, fromListId: "400003", toListId: "400004" })).rejects.toThrow("No lead this app loaded into list 400003 is left");
+    expect(vici.added).toHaveLength(1);
+  });
+
+  it("leaves a lead that was already called in the old list", async () => {
+    const { db, admin, batchId } = await loaded();
+    const vici = fakeVici({ old: { "193715": { called_count: "2" } } });
+    await startViciMoveList(db, ON, vici.fetchImpl, { user: admin, fromListId: "400003", toListId: "400004" });
+    await viciLoadsIdle();
+    expect(vici.added).toHaveLength(0);
+    expect(await row(db, batchId)).toMatchObject({ vici_lead_id: "193715", vici_list_id: null, done: false, vici_refill_note: "Called 2 time(s) in list 400003, so it stays there with its call history." });
+  });
+
+  it("stops at the first lead when the new list cuts values short, and finds that lead again on the next press", async () => {
+    const { db, admin, batchId } = await loaded();
+    const short = fakeVici({ keep: 1, keepNew: 1 });
+    await startViciMoveList(db, ON, short.fetchImpl, { user: admin, fromListId: "400003", toListId: "400004" });
+    await viciLoadsIdle();
+    // Added, read back, written once more, read back again, then stopped.
+    expect(short.added).toHaveLength(1);
+    expect(short.updated).toHaveLength(1);
+    expect(short.updated[0]).toMatchObject({ lead_id: "300001", business: "Alpha Gym and Spa" });
+    expect(await row(db, batchId)).toMatchObject({ vici_lead_id: "193715", vici_list_id: null, done: false });
+    const [list] = await refillLists(db);
+    expect(list!.stopped?.error).toContain("List 400004 keeps only 1 character(s) of the custom field");
+    expect(list!.stopped?.error).toContain("Stopped at this one lead");
+
+    // The list was set right in VICIdial. The lead is in the new list already: it is not added
+    // twice, its details are written onto it and it counts as done.
+    const fixed = fakeVici({ inNew: true });
+    await startViciMoveList(db, ON, fixed.fetchImpl, { user: admin, fromListId: "400003", toListId: "400004" });
+    await viciLoadsIdle();
+    expect(fixed.added).toHaveLength(1);
+    expect(fixed.updated).toHaveLength(1);
+    expect(await row(db, batchId)).toMatchObject({ vici_lead_id: "300001", vici_list_id: "400004", done: true });
+    expect((await refillLists(db))[0]!.stopped).toBeNull();
   });
 });

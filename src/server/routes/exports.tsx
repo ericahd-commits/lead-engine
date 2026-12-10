@@ -4,7 +4,7 @@ import { checkBatch, createBatch, ExportError, downloadBatch, getBatch, getBatch
 import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { loadSettings } from "../../settings.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
-import { loadCounts, loadTargets, planViciLoad, refillCounts, refillLists, startViciLoad, startViciRefill, startViciRefillList, viciListRefillRunning, viciRefillRunning, ViciLoadError, type LoadPlan } from "../../viciLoad.js";
+import { loadCounts, loadTargets, planViciLoad, refillCounts, movedCounts, refillLists, startViciLoad, startViciMoveList, startViciRefill, startViciRefillList, viciListRefillRunning, viciRefillRunning, ViciLoadError, type LoadPlan } from "../../viciLoad.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
 // Ticks or clears every box in the batch's lead table.
@@ -54,6 +54,8 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const waiting = await waitingByScrape(db);
     // Whole lists whose details can be sent to VICIdial again (the one-character custom fields of 4 Dec 2026).
     const refills = can(session, "admin") && config.viciApi ? (await refillLists(db)).filter((list) => list.left > 0 || viciListRefillRunning(list.listId)) : [];
+    const movedTo = new Map<string, { listId: string; n: number }[]>();
+    for (const list of refills) movedTo.set(list.listId, await movedCounts(db, list.listId));
     const waitingTotal = waiting.reduce((sum, scrape) => sum + scrape.leads, 0);
 
     const stepOf = (status: string) => (status === "done" ? 3 : status === "approved" || status === "running" ? 2 : 1);
@@ -141,6 +143,12 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                   list's fields are set to 255 characters, then business name, website, category, rating, reviews and Google Maps link are
                   written onto the same leads. No lead is added or moved.
                 </span>
+                <span class="muted small" style="text-wrap:pretty" data-move-help>
+                  When that does not repair a list: make a new, empty list in VICIdial, type its ID next to the old list and press Load into
+                  that list. Every lead is added there as a new lead and read back, and the run stops at the first lead whose business name
+                  is cut short. A lead already called stays in the old list with its history. The old list is not changed: turn it off or
+                  delete it in VICIdial, so nobody is dialled twice.
+                </span>
               </div>
             </div>
             <div class="scroll">
@@ -169,9 +177,14 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                             Press the button to carry on; leads already updated are skipped.
                           </div>
                         ) : null}
+                        {(movedTo.get(list.listId) ?? []).map((moved) => (
+                          <div class="tiny muted" data-moved>
+                            {count(moved.n)} lead(s) are in list {moved.listId} now, added there as new leads.
+                          </div>
+                        ))}
                         {list.failed > 0 ? (
                           <div class="tiny muted" data-refill-failed>
-                            {count(list.failed)} lead(s) VICIdial did not update:{" "}
+                            {count(list.failed)} lead(s) not done:{" "}
                             {list.reasons
                               .slice(0, 3)
                               .map((reason) => `${reason.note} (${count(reason.n)})`)
@@ -185,6 +198,7 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                         {viciListRefillRunning(list.listId) ? (
                           <span class="muted small">Sending now. Refresh to see how far it is.</span>
                         ) : (
+                          <>
                           <form method="post" action="/exports/refill-list" style="display:inline">
                             <Csrf session={session} />
                             <input type="hidden" name="list" value={list.listId} />
@@ -196,6 +210,19 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                               Send again for all {count(list.batches.length)} batch(es)
                             </button>
                           </form>
+                          <form method="post" action="/exports/move-list" style="display:flex;gap:6px;justify-content:flex-end;margin-top:6px" data-move-list>
+                            <Csrf session={session} />
+                            <input type="hidden" name="list" value={list.listId} />
+                            <input type="text" name="to" required pattern="[0-9]{3,12}" inputmode="numeric" placeholder="New list ID" aria-label={`New VICIdial list ID for the leads of list ${list.listId}`} style="width:110px" />
+                            <button
+                              class="sm"
+                              type="submit"
+                              onclick={`return confirm('Add the leads of list ${list.listId} to the list you typed, as new leads? A lead already called stays in list ${list.listId}. List ${list.listId} is not changed: turn it off or delete it in VICIdial so nobody is dialled twice.')`}
+                            >
+                              Load into that list
+                            </button>
+                          </form>
+                          </>
                         )}
                       </td>
                     </tr>
@@ -907,6 +934,19 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const listId = str(c.get("form"), "list").trim();
     const started = await startViciRefillList(db, config, http, { user: session.user, listId });
     return ok(c, "/exports", `Sending the details of ${count(started.leads)} lead(s) in ${count(started.batches)} batch(es) to VICIdial list ${listId} again, one batch after the other. No lead is added. Each batch's page shows how it went.`);
+  });
+
+  // Adds a list's leads to another list, as new leads. An admin starts it and names the list;
+  // the batches were approved before they were loaded the first time.
+  app.post("/exports/move-list", async (c) => {
+    const session = need(c, "admin");
+    const listId = str(c.get("form"), "list").trim();
+    const started = await startViciMoveList(db, config, http, { user: session.user, fromListId: listId, toListId: str(c.get("form"), "to") });
+    return ok(
+      c,
+      "/exports",
+      `Adding ${count(started.leads)} lead(s) from ${count(started.batches)} batch(es) to VICIdial list ${started.listId}, one after the other. Each is read back after it is added; it stops at the first one whose details are cut short. Leads already called stay in list ${listId}. Refresh to see how far it is.`,
+    );
   });
 
   app.post("/exports/:id/refill-vici", async (c) => {

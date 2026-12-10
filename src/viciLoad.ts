@@ -1,5 +1,5 @@
 import type { FetchLike } from "./adapters/octoparse.js";
-import { ViciError, viciAddLead, viciAddListCustomField, viciLeadField, viciUpdateLead, viciWidenListCustomField, viciAllLists, viciListCustomFields, viciListInfo, viciNumber, type ViciApi, type ViciList } from "./adapters/vicidial.js";
+import { ViciError, viciAddLead, viciAddListCustomField, viciLeadCalls, viciLeadField, viciUpdateLead, viciWidenListCustomField, viciAllLists, viciListCustomFields, viciListInfo, viciNumber, type ViciApi, type ViciList } from "./adapters/vicidial.js";
 import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
 import { many, one, type Db } from "./db/db.js";
@@ -654,4 +654,200 @@ export async function startViciRefillList(
   inFlight.add(work);
   void work.finally(() => inFlight.delete(work));
   return { batches: list.batches.length, leads: list.left };
+}
+// ---- Loading a list's leads into another list -----------------------------------------------
+
+/** How many leads this app loaded into one list are now in another list, by that other list. */
+export async function movedCounts(db: Db, fromListId: string): Promise<{ listId: string; n: number }[]> {
+  return many<{ listId: string; n: number }>(
+    db,
+    `SELECT b.vici_list_id AS "listId", count(*)::int AS n
+       FROM export_batches e JOIN export_batch_leads b ON b.batch_id = e.id
+      WHERE e.result_json->>'listId' = $1 AND b.vici_list_id IS NOT NULL
+      GROUP BY 1 ORDER BY 1`,
+    [fromListId],
+  );
+}
+
+/**
+ * Adds every lead the app loaded into one VICIdial list to another list, as new leads, batch
+ * after batch (asked for by Ericah on 10 Dec 2026: list 999928 kept one letter of every custom
+ * field for 5,617 leads, and writing onto the same leads did not repair it). An admin starts it
+ * and names the list.
+ *   - A lead that was already called in the old list stays there, with its history, and is not
+ *     added again (the dialer team asked on 9 Dec 2026 that history and dispositions stay).
+ *   - VICIdial's duplicate check looks at the new list only: every number is in the old list.
+ *     So pressing again after a stop is safe; a lead already in the new list is found there.
+ *   - Every lead is read back after it is added. A field cut short is written once more; if it is
+ *     still cut short the run stops at that one lead, before the rest of the list goes the same way.
+ * The old list is not touched. Nothing is deleted.
+ */
+export async function startViciMoveList(
+  db: Db,
+  config: Pick<Config, "viciApi" | "externalWritesEnabled">,
+  fetchImpl: FetchLike,
+  input: { user: User; fromListId: string; toListId: string },
+): Promise<{ batches: number; leads: number; listId: string; fieldsAdded: string[] }> {
+  assertExternalWritesEnabled(config);
+  const api = config.viciApi;
+  if (!api) throw new ViciLoadError("VICIdial is not connected.");
+  const from = input.fromListId.trim();
+  if (refillingLists.has(from)) throw new ViciLoadError("This list is being worked on right now.");
+  let plan = await planViciLoad(db, fetchImpl, api, input.toListId);
+  if (plan.listId === from) throw new ViciLoadError(`The leads are in list ${from} now. Name another list.`);
+  const WHERE = "b.vici_result = 'added' AND b.vici_lead_id IS NOT NULL AND b.vici_list_id IS DISTINCT FROM $2";
+  const batchIds = (
+    await many<{ id: number }>(
+      db,
+      `SELECT DISTINCT e.id FROM export_batches e JOIN export_batch_leads b ON b.batch_id = e.id
+        WHERE e.status = 'done' AND e.result_json->>'loadedAt' IS NOT NULL AND e.result_json->>'listId' = $1 AND ${WHERE} ORDER BY e.id`,
+      [from, plan.listId],
+    )
+  ).map((row) => row.id);
+  if (batchIds.length === 0) throw new ViciLoadError(`No lead this app loaded into list ${from} is left to load into list ${plan.listId}.`);
+  if (batchIds.some((id) => refilling.has(id))) throw new ViciLoadError("The details of a batch in this list are being sent right now.");
+  refillingLists.add(from);
+  const fieldsAdded: string[] = [];
+  let total = 0;
+  try {
+    // The new list gets the custom fields it lacks, 255 characters long, before the first lead.
+    try {
+      const have = plan.filled.length + plan.empty.length;
+      for (const [at, field] of plan.missing.entries()) {
+        await viciAddListCustomField(fetchImpl, api, { listId: plan.listId, label: field.label, name: field.name, size: field.size, max: field.max, rank: have + at + 1 });
+        fieldsAdded.push(field.label);
+      }
+      if (fieldsAdded.length > 0) {
+        await logAudit(db, input.user, "export.vici_fields_added", `vici_list:${plan.listId}`, { listId: plan.listId, fields: fieldsAdded });
+        plan = await planViciLoad(db, fetchImpl, api, input.toListId);
+        const still = plan.missing.map((field) => field.label);
+        if (still.length > 0) throw new ViciError(`VICIdial said it added ${still.join(", ")} to list ${plan.listId}, but the list still does not show them. Check the list in VICIdial, then press again.`);
+      }
+    } catch (error) {
+      if (error instanceof ViciError) throw new ViciLoadError(`${error.message} No lead was sent.`);
+      throw error;
+    }
+    // Every lead not yet in the new list is done again, whatever an earlier run said about it.
+    for (const id of batchIds) {
+      await db.query(`UPDATE export_batch_leads b SET vici_refilled_at = NULL, vici_refill_note = NULL WHERE b.batch_id = $1 AND ${WHERE}`, [id, plan.listId]);
+      total += (await one<{ n: number }>(db, `SELECT count(*)::int AS n FROM export_batch_leads b WHERE b.batch_id = $1 AND ${WHERE}`, [id, plan.listId]))?.n ?? 0;
+    }
+    await logAudit(db, input.user, "export.vici_move_started", `vici_list:${from}`, { fromListId: from, toListId: plan.listId, batches: batchIds, leads: total, fieldsAdded });
+  } catch (error) {
+    refillingLists.delete(from);
+    throw error;
+  }
+
+  const to = plan;
+  const custom = new Set(to.filled.map(([label]) => label));
+  const proven = new Set<string>();
+  let troubled = 0;
+  type Moved = { leadId: string | null; note: string | null };
+
+  // One lead: left where it is when it was called, else added to the new list and read back.
+  const moveOne = async (lead: BatchLead, row: string[], oldId: string): Promise<Moved> => {
+    const calls = await viciLeadCalls(fetchImpl, api, oldId);
+    if (calls !== null && calls > 0) return { leadId: null, note: `Called ${calls} time(s) in list ${from}, so it stays there with its call history.` };
+    const all = viciFields(lead, row, to);
+    if (!all) return { leadId: null, note: "Not a US or Canadian ten-digit number." };
+    const added = await viciAddLead(fetchImpl, api, all, "DUPLIST");
+    if (added.result === "refused" || !added.leadId) return { leadId: null, note: added.note ?? "VICIdial did not add it and gave no reason." };
+    const newId = added.leadId;
+    const values = Object.entries(all).filter(([label]) => custom.has(label)).map(([label, text]) => [label, text.trim()] as const).filter(([, text]) => text.length >= 2);
+    const [checkLabel, checkValue] = values.reduce<readonly [string, string]>((best, entry) => (entry[1].length > best[1].length ? entry : best), ["", ""]);
+    const toRead = checkLabel ? [[checkLabel, checkValue] as const, ...values.filter(([label]) => label !== checkLabel && !proven.has(label))] : [];
+    for (let round = 1; round <= 2; round += 1) {
+      let short: { label: string; kept: string } | null = null;
+      for (const [label, value] of toRead) {
+        const kept = (await viciLeadField(fetchImpl, api, newId, label))?.trim() ?? "";
+        if (wholeEnough(kept, value)) proven.add(label);
+        else if (!short) short = { label, kept };
+      }
+      if (!short) return { leadId: newId, note: null };
+      if (round === 1) {
+        // Written once more onto the new lead, in case only the add cuts values short.
+        await viciUpdateLead(fetchImpl, api, newId, { ...Object.fromEntries(values), vendor_lead_code: `LE${lead.id}` });
+        continue;
+      }
+      throw new ViciError(
+        short.kept.length === 0
+          ? `List ${to.listId} keeps nothing in the custom field "${short.label}": lead ${newId} was added and written once more, and the field is still empty. Stopped at this one lead. Check that list's custom fields in VICIdial (Admin > Custom Fields), then press again.`
+          : `List ${to.listId} keeps only ${short.kept.length} character(s) of the custom field "${short.label}": lead ${newId} was added and written once more, and the field reads "${short.kept}". Stopped at this one lead. Set the max length of that list's custom fields to ${FIELD_MAX} in VICIdial (Admin > Custom Fields), then press again.`,
+      );
+    }
+    return { leadId: newId, note: null };
+  };
+
+  const work = (async () => {
+    let current = batchIds[0]!;
+    let error: string | null = null;
+    let moved = 0;
+    try {
+      for (const batchId of batchIds) {
+        current = batchId;
+        refilling.add(batchId);
+        try {
+          await db.query("UPDATE export_batches SET result_json = result_json || $2::jsonb WHERE id = $1", [
+            batchId,
+            JSON.stringify({ refill: { startedAt: new Date().toISOString(), by: input.user.email, toListId: to.listId } }),
+          ]);
+          const leads = await getBatchLeads(db, batchId);
+          const rows = batchRows(leads, await getBatchOriginals(db, batchId));
+          const todo = new Map(
+            (await many<{ lead_id: number; vici_lead_id: string }>(db, `SELECT b.lead_id, b.vici_lead_id FROM export_batch_leads b WHERE b.batch_id = $1 AND ${WHERE}`, [batchId, to.listId])).map((row) => [row.lead_id, row.vici_lead_id]),
+          );
+          for (const [at, lead] of leads.entries()) {
+            const oldId = todo.get(lead.id);
+            if (!oldId) continue;
+            let outcome: Moved | null = null;
+            for (let attempt = 1; !outcome; attempt += 1) {
+              try {
+                outcome = await moveOne(lead, rows[at]!, oldId);
+                troubled = 0;
+              } catch (failure) {
+                if (!(failure instanceof ViciError) || !/could not be reached|HTTP 5/i.test(failure.message)) throw failure;
+                if (attempt >= 3) {
+                  troubled += 1;
+                  if (troubled >= 5) throw new ViciError(`${failure.message.replace(/\.$/, "")}, for ${troubled} leads in a row. VICIdial looks to be down or overloaded; press again later.`);
+                  outcome = { leadId: null, note: `${failure.message.replace(/\.$/, "")}, three times, for this lead only. The others went on.` };
+                  break;
+                }
+                await new Promise((resolve) => setTimeout(resolve, RETRY_WAIT_MS * attempt));
+              }
+            }
+            if (outcome.leadId) {
+              moved += 1;
+              await db.query(
+                "UPDATE export_batch_leads SET vici_old_lead_id = coalesce(vici_old_lead_id, vici_lead_id), vici_lead_id = $3, vici_list_id = $4, vici_refilled_at = now(), vici_refill_note = NULL WHERE batch_id = $1 AND lead_id = $2",
+                [batchId, lead.id, outcome.leadId, to.listId],
+              );
+            } else {
+              await db.query("UPDATE export_batch_leads SET vici_refilled_at = NULL, vici_refill_note = $3 WHERE batch_id = $1 AND lead_id = $2", [batchId, lead.id, outcome.note]);
+            }
+          }
+          await db.query("UPDATE export_batches SET result_json = result_json || $2::jsonb WHERE id = $1", [
+            batchId,
+            JSON.stringify({ refill: { finishedAt: new Date().toISOString(), by: input.user.email, toListId: to.listId, error: null } }),
+          ]);
+        } finally {
+          refilling.delete(batchId);
+        }
+      }
+    } catch (failure) {
+      if (!(failure instanceof ViciError)) console.error(`[vici] loading list ${from} into list ${to.listId} failed`, failure);
+      error = failure instanceof ViciError ? failure.message : "Something went wrong on our side, and it has been logged.";
+      await db
+        .query("UPDATE export_batches SET result_json = result_json || $2::jsonb WHERE id = $1", [
+          current,
+          JSON.stringify({ refill: { finishedAt: new Date().toISOString(), by: input.user.email, toListId: to.listId, error } }),
+        ])
+        .catch((failed) => console.error(`[vici] batch ${current}: could not record the result`, failed));
+    } finally {
+      refillingLists.delete(from);
+    }
+    await logAudit(db, input.user, error ? "export.vici_move_stopped" : "export.vici_moved", `vici_list:${from}`, { fromListId: from, toListId: to.listId, moved, error }).catch(() => undefined);
+  })();
+  inFlight.add(work);
+  void work.finally(() => inFlight.delete(work));
+  return { batches: batchIds.length, leads: total, listId: to.listId, fieldsAdded };
 }
