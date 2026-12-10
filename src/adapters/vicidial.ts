@@ -103,8 +103,18 @@ export async function viciAddLead(fetchImpl: FetchLike, api: ViciApi, fields: Re
   const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const added = lines.find((line) => /^SUCCESS: add_lead LEAD HAS BEEN ADDED/i.test(line));
   if (added) {
-    const leadId = (added.split(" - ")[1] ?? "").split("|")[3]?.trim() || null;
+    // The live dialer does not always answer as the document says: on 10 Dec 2026 the fourth
+    // cell was the time zone (-8), not the lead ID. So the ID is taken from wherever it is: the
+    // custom fields line (phone|lead id|list), else the fourth cell when it is a number, else the
+    // one whole number in the line that is neither the phone nor the list.
+    const cells = added.slice(added.indexOf(" - ") + 3).split("|").map((cell) => cell.trim());
+    const whole = (cell: string | undefined) => (cell && /^\d+$/.test(cell) ? cell : null);
+    const custom = lines.find((line) => /CUSTOM FIELDS VALUES ADDED/i.test(line));
+    const fromCustom = custom ? custom.slice(custom.indexOf(" - ") + 3).split("|").map((cell) => cell.trim()) : [];
+    const others = cells.slice(1).filter((cell) => whole(cell) && cell !== fields.list_id && cell !== fields.phone_number);
+    const leadId = (fromCustom[2] === fields.list_id ? whole(fromCustom[1]) : null) ?? whole(cells[3]) ?? (others.length > 0 ? others[others.length - 1]! : null);
     const missed = lines.find((line) => /CUSTOM FIELDS NOT ADDED/i.test(line));
+    if (!leadId) return { result: "added", leadId: null, note: `Added, but its lead ID could not be read from VICIdial's answer: "${added.slice(0, 200)}"` };
     return { result: "added", leadId, note: missed ? "Added, but VICIdial did not store the custom fields." : null };
   }
   const error = lines.find((line) => /^ERROR/i.test(line));
@@ -208,6 +218,7 @@ export async function viciWidenListCustomField(fetchImpl: FetchLike, api: ViciAp
 // Changes fields of a lead VICIdial already has, found by its VICIdial lead ID. Never adds a
 // How many times a lead was called. Null when VICIdial no longer has that lead.
 export async function viciLeadCalls(fetchImpl: FetchLike, api: ViciApi, leadId: string): Promise<number | null> {
+  if (!/^\d+$/.test(leadId)) return null;
   const text = (await call(fetchImpl, api, { function: "lead_field_info", lead_id: leadId, field_name: "called_count" })).trim();
   if (/^\d+$/.test(text)) return Number(text);
   if (/^ERROR/i.test(text) && REFUSED.test(text)) throw refusal(text);
@@ -231,7 +242,12 @@ export async function viciUpdateLead(
   fields: Record<string, string>,
   byPhone?: { phone: string; listId: string },
 ): Promise<{ updated: boolean; note: string | null; leadId: string }> {
-  const first = await viciUpdateOnce(fetchImpl, api, fields, { lead_id: leadId, search_method: "LEAD_ID" });
+  // Only a whole number is a lead ID. Until 10 Dec 2026 the app kept the time zone ("-8") as the
+  // ID of every lead it added; VICIdial reads that as lead 8 and writes onto that lead. Such an
+  // ID is never sent: the lead is looked for by its phone number.
+  const first = /^\d+$/.test(leadId)
+    ? await viciUpdateOnce(fetchImpl, api, fields, { lead_id: leadId, search_method: "LEAD_ID" })
+    : { updated: false, missing: true, note: "The lead ID this app kept is not a VICIdial lead ID." };
   if (first.updated || !first.missing || !byPhone) return { updated: first.updated, note: first.note, leadId };
   const second = await viciUpdateOnce(fetchImpl, api, fields, { phone_number: byPhone.phone, search_method: "PHONE_NUMBER", search_location: "LIST", list_id: byPhone.listId });
   // The lead it found by phone has another ID; the caller reads the lead back under that one.
@@ -264,6 +280,7 @@ async function viciUpdateOnce(fetchImpl: FetchLike, api: ViciApi, fields: Record
 //   ERROR: lead_field_info LEAD FIELD NOT FOUND - 6666||
 //   ERROR: lead_field_info USER DOES NOT HAVE PERMISSION TO GET LEAD INFO - 6666|0
 export async function viciLeadField(fetchImpl: FetchLike, api: ViciApi, leadId: string, field: string): Promise<string | null> {
+  if (!/^\d+$/.test(leadId)) return null;
   const text = await call(fetchImpl, api, { function: "lead_field_info", lead_id: leadId, field_name: field, custom_fields: "Y" });
   if (!/^ERROR: lead_field_info/i.test(text)) return text;
   if (/NOT FOUND/i.test(text)) return null;

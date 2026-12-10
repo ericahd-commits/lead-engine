@@ -84,7 +84,8 @@ function fakeVici(options: { failAt?: number; refuseFields?: boolean; noUpdate?:
         return new Response(`ERROR: add_lead DUPLICATE PHONE NUMBER IN LIST - ${phone}|400004|300001`, { status: 200 });
       }
       stored.set("300001", cut(Object.fromEntries(query), options.keepNew));
-      return new Response(`SUCCESS: add_lead LEAD HAS BEEN ADDED - ${phone}|leadengine|400004|300001|-5\nNOTICE: add_lead CUSTOM FIELDS VALUES ADDED - ${phone}|300001|400004`, { status: 200 });
+      // As the live dialer answers: phone|list|lead ID|time zone, with no user in it.
+      return new Response(`SUCCESS: add_lead LEAD HAS BEEN ADDED - ${phone}|400004|300001|-5\nNOTICE: add_lead CUSTOM FIELDS VALUES ADDED - ${phone}|300001|400004`, { status: 200 });
     }
     stored.set("193715", cut(Object.fromEntries(query), 1));
     return new Response(`SUCCESS: add_lead LEAD HAS BEEN ADDED - ${phone}|leadengine|400003|193715|-5\nNOTICE: add_lead CUSTOM FIELDS VALUES ADDED - ${phone}|193715|400003`, { status: 200 });

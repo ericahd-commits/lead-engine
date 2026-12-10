@@ -761,6 +761,8 @@ export async function startViciMoveList(
     const all = viciFields(lead, row, to);
     if (!all) return { leadId: null, note: "Not a US or Canadian ten-digit number." };
     const added = await viciAddLead(fetchImpl, api, all, "DUPLIST");
+    // Added, but under an ID the app cannot read: it could not be checked, so the run stops here.
+    if (added.result === "added" && !added.leadId) throw new ViciError(`${added.note} Stopped at this one lead, because it cannot be read back. Send this line to whoever looks after the app.`);
     if (added.result === "refused" || !added.leadId) return { leadId: null, note: added.note ?? "VICIdial did not add it and gave no reason." };
     const newId = added.leadId;
     const values = Object.entries(all).filter(([label]) => custom.has(label)).map(([label, text]) => [label, text.trim()] as const).filter(([, text]) => text.length >= 2);
