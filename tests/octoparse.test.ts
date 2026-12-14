@@ -112,7 +112,7 @@ describe("pulling from Octoparse through the pages", () => {
     await db.close();
   });
 
-  it("brings a task's rows in as an import that still needs its columns matched", async () => {
+  it("brings a task's rows in and makes them leads when their columns are sure", async () => {
     const db = await freshDb();
     await addUser(db, "Rita", "reviewer");
     await addUser(db, "Vic", "viewer");
@@ -172,14 +172,15 @@ describe("pulling from Octoparse through the pages", () => {
     const run = await db.query<{ status: string; row_count: number; name: string }>(
       "SELECT r.status, r.row_count, s.name FROM runs r JOIN sources s ON s.id = r.source_id",
     );
-    expect(run.rows).toEqual([{ status: "needs_mapping", row_count: 2, name: "Octoparse: Google Maps gyms Dayton" }]);
-    // Nothing becomes a lead until a person has matched the columns.
-    expect((await db.query("SELECT 1 FROM leads")).rows).toHaveLength(0);
+    // Title and Phone are names the app knows, so nobody has to match the columns.
+    expect(run.rows).toEqual([{ status: "done", row_count: 2, name: "Octoparse: Google Maps gyms Dayton" }]);
+    expect((await db.query("SELECT 1 FROM leads")).rows).toHaveLength(2);
     const log = await db.query<{ action: string }>("SELECT action FROM audit_log WHERE action = 'octoparse.pulled'");
     expect(log.rows).toHaveLength(1);
     // The task list now says it was pulled, and links to that import.
     const after = await (await app.request(`http://${HOST}/scrape`, { headers: { host: HOST, cookie: rita.cookie } })).text();
-    expect(after).toContain("Pulled, columns not matched yet");
+    expect(after).not.toContain("Pulled, columns not matched yet");
+    expect(after).toContain("Pulled");
     expect(after).toContain('href="/imports/1"');
     expect(after).toContain("Pull again");
     expect(after).toContain("1 already pulled");
@@ -253,6 +254,26 @@ describe("pulling from Octoparse through the pages", () => {
     await db.query("INSERT INTO pull_jobs (task_id, task_name, status, requested_by) VALUES ('t9', 'Cut off', 'running', $1)", [rita.id]);
     expect(await failInterruptedPulls(db)).toBe(1);
     expect((await db.query<{ error: string }>("SELECT error FROM pull_jobs WHERE task_id = 't9'")).rows[0]!.error).toContain("The app restarted");
+    await db.close();
+  });
+});
+
+describe("a pull whose columns are not sure", () => {
+  it("is left for a person to match, with the reason kept on the import", async () => {
+    const db = await freshDb();
+    const rita = await addUser(db, "Rita", "reviewer");
+    // No column says which one is the business name.
+    const { fetchImpl } = fakeOctoparse([
+      { Field1: "Alpha Gym", Phone: "937-555-0101" },
+      { Field1: "Beta Spa", Phone: "937-555-0102" },
+    ]);
+    await startPull(db, testConfig({ octoparseApiKey: "op_sk_test" }), fetchImpl, { user: rita, taskId: "t9", taskName: "Unnamed columns" });
+    await pullsIdle();
+    const run = await db.query<{ status: string; stopped: string[] }>("SELECT status, params_json->'auto'->'stopped' AS stopped FROM runs");
+    expect(run.rows[0]!.status).toBe("needs_mapping");
+    expect(run.rows[0]!.stopped).toEqual(["No column was found for the business name, which a lead must have."]);
+    expect((await db.query("SELECT 1 FROM leads")).rows).toHaveLength(0);
+    expect((await db.query<{ status: string }>("SELECT status FROM pull_jobs")).rows).toEqual([{ status: "done" }]);
     await db.close();
   });
 });

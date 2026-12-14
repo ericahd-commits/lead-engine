@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CsvError, parseCsv } from "../src/pipeline/csv.js";
 import { extractDncNumbers, uploadDncList } from "../src/pipeline/dnc.js";
-import { guessMapping } from "../src/pipeline/mapping.js";
+import { autoMatch, guessMapping } from "../src/pipeline/mapping.js";
 import { findSearches } from "../src/pipeline/importRun.js";
 import { nameCityKey, normalizeDomain, normalizeEmail, normalizePhone, streetOnly, usStateCode, zipFromAddress } from "../src/pipeline/normalize.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
@@ -115,6 +115,34 @@ describe("reading CSV files", () => {
       city: "",
     });
     expect(guessMapping(headers, { business_name: "Biz" }).business_name).toBe("Biz");
+  });
+
+  it("recognises a column by what it holds, and says when it is not sure", () => {
+    const rows = [
+      { Title: "Alpha Gym", A: "(937) 555-0101", B: "https://alphagym.com", C: "info@alphagym.com", D: "907 Dell Ave", E: "OH", F: "45402", G: "ChIJN1t_tDeuEmsRUsoyG83frY4", Map: "https://www.google.com/maps/place/?q=1" },
+      { Title: "Beta Spa", A: "937-555-0102", B: "betaspa.com", C: "null", D: "12 Main St", E: "Ohio", F: "45373", G: "ChIJN1t_tDeuEmsRUsoyG83frY5", Map: "https://www.google.com/maps/place/?q=2" },
+      { Title: "Gamma Salon", A: "937.555.0103", B: "www.gamma.com", C: "hi@gamma.com", D: "4B Oak Road", E: "KY", F: "41011-1234", G: "ChIJN1t_tDeuEmsRUsoyG83frY6", Map: "https://www.google.com/maps/place/?q=3" },
+      { Title: "Delta Yoga", A: "9375550104", B: "", C: "yo@delta.org", D: "77 Pine Blvd", E: "IN", F: "46201", G: "ChIJN1t_tDeuEmsRUsoyG83frY7", Map: "https://www.google.com/maps/place/?q=4" },
+    ];
+    const sure = autoMatch(Object.keys(rows[0]!), rows, { required: ["business_name", "phone_e164"] });
+    // The Google Maps link is a web address, but it is not the business's website.
+    expect(sure.mapping).toMatchObject({ business_name: "Title", phone: "A", website: "B", email: "C", address: "D", region: "E", postal_code: "F", place_id: "G", city: "" });
+    expect(sure.how).toMatchObject({ business_name: "name", phone: "values", website: "values", place_id: "values" });
+    expect(sure.doubts).toEqual([]);
+
+    // Two columns of phone numbers and none called phone: a person decides.
+    const two = rows.map((row) => ({ Title: row.Title, Office: row.A, Cell: row.A }));
+    expect(autoMatch(["Title", "Office", "Cell"], two, { required: ["business_name", "phone_e164"] }).doubts).toEqual([
+      'Two columns both look like the phone: "Office" and "Cell". "Office" is picked below; check it.',
+    ]);
+    // A field a lead must have with no column, and a column this source had last time that is gone.
+    const bare = autoMatch(["Title", "Notes"], rows.map((row) => ({ Title: row.Title, Notes: "call back" })), { required: ["business_name", "phone_e164"], saved: { category: "Kind" } });
+    expect(bare.doubts).toEqual([
+      "No column was found for the phone, which a lead must have.",
+      'Last time this source\'s "Kind" column gave the category. This file has no such column, and no other was found for it.',
+    ]);
+    // Too few filled cells to tell what a column holds: it is not guessed.
+    expect(autoMatch(["Title", "A"], rows.slice(0, 2), {}).mapping.phone).toBe("");
   });
 
   it("matches the columns of an Apify Google Maps enrichment file", () => {

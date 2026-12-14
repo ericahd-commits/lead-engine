@@ -3,7 +3,8 @@ import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
 import { many, one, type Db } from "./db/db.js";
 import { CsvError } from "./pipeline/csv.js";
-import { createImport, ImportError } from "./pipeline/importRun.js";
+import { autoImport, createImport, ImportError } from "./pipeline/importRun.js";
+import { startViciCheck } from "./viciCheck.js";
 
 // Pulls from Octoparse run in the background, inside this same server process: the page that
 // starts one answers at once and the Scrape page shows how far it is. There is no separate
@@ -51,7 +52,7 @@ export async function failInterruptedPulls(db: Db): Promise<number> {
 
 export async function startPull(
   db: Db,
-  config: Pick<Config, "octoparseApiKey" | "maxImportRows">,
+  config: Pick<Config, "octoparseApiKey" | "maxImportRows" | "viciApi">,
   fetchImpl: FetchLike,
   input: { user: User; taskId: string; taskName: string },
   options: { retryDelayMs?: number } = {},
@@ -93,6 +94,13 @@ export async function startPull(
       });
       await logAudit(db, input.user, "octoparse.pulled", `run:${runId}`, { taskId: input.taskId, taskName: input.taskName, rows: fetched, pullJob: jobId });
       await db.query("UPDATE pull_jobs SET status = 'done', run_id = $2, rows_fetched = $3, finished_at = now(), updated_at = now() WHERE id = $1", [jobId, runId, fetched]);
+      // The rows become leads straight away when their columns can be matched without a doubt.
+      // The pull itself is done either way: when they cannot, the import waits for a person.
+      try {
+        if (await autoImport(db, { runId, user: input.user })) await startViciCheck(db, config, fetchImpl, { user: input.user });
+      } catch (error) {
+        if (!(error instanceof ImportError)) console.error(`[pull] job ${jobId}: matching the columns of import ${runId} failed`, error);
+      }
     } catch (error) {
       const known = error instanceof OctoparseError || error instanceof ImportError || error instanceof CsvError;
       if (!known) console.error(`[pull] job ${jobId} failed`, error);

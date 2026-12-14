@@ -3,7 +3,7 @@ import { many, one, type Db } from "../db/db.js";
 import { loadSettings, type DedupeKey, type Settings } from "../settings.js";
 import { parseCsv } from "./csv.js";
 import { getKnownState, KNOWN_STATUS, knownReason, phonesKnown, type KnownHit } from "./known.js";
-import { cleanMapping, guessMapping, type ColumnMapping } from "./mapping.js";
+import { autoMatch, cleanMapping, type AutoMatch, type ColumnMapping, type LeadField, type MatchHow } from "./mapping.js";
 import { cleanText, nameCityKey, normalizeDomain, normalizeEmail, normalizePhone, streetOnly, usStateCode, zipFromAddress } from "./normalize.js";
 
 export class ImportError extends Error {}
@@ -102,7 +102,10 @@ export async function createImport(
   });
 }
 
-export async function getSuggestedMapping(db: Db, runId: number): Promise<{ headers: string[]; mapping: ColumnMapping }> {
+// How many of the file's first rows are read to recognise a column by what it holds.
+const ROWS_LOOKED_AT = 200;
+
+export async function getSuggestedMapping(db: Db, runId: number): Promise<{ headers: string[] } & AutoMatch> {
   const run = await one<{ params_json: { headers?: string[] }; config_json: { mapping?: Partial<ColumnMapping> } }>(
     db,
     `SELECT r.params_json, s.config_json FROM runs r JOIN sources s ON s.id = r.source_id WHERE r.id = $1`,
@@ -110,7 +113,9 @@ export async function getSuggestedMapping(db: Db, runId: number): Promise<{ head
   );
   if (!run) throw new ImportError("That import does not exist.");
   const headers = run.params_json.headers ?? [];
-  return { headers, mapping: guessMapping(headers, run.config_json.mapping) };
+  const rows = (await many<{ payload_json: Record<string, string> }>(db, "SELECT payload_json FROM raw_records WHERE run_id = $1 ORDER BY row_number LIMIT $2", [runId, ROWS_LOOKED_AT])).map((row) => row.payload_json);
+  const settings = await loadSettings(db);
+  return { headers, ...autoMatch(headers, rows, { saved: run.config_json.mapping, required: settings.requiredFields, country: settings.defaultCountry }) };
 }
 
 type Candidate = {
@@ -225,7 +230,8 @@ export const KEY_LABEL: Record<DedupeKey, string> = { place_id: "Google place ID
 
 export async function processImport(
   db: Db,
-  input: { runId: number; mapping: Record<string, unknown>; user: { id: number; email: string } },
+  // auto: set when the columns were matched without a person, with how each one was found.
+  input: { runId: number; mapping: Record<string, unknown>; user: { id: number; email: string }; auto?: Partial<Record<LeadField, MatchHow>> },
 ): Promise<RunSummary> {
   const run = await one<{ id: number; status: string; source_id: number; params_json: { headers?: string[] } }>(
     db,
@@ -433,14 +439,14 @@ export async function processImport(
 
       await tx.query(
         `UPDATE runs SET status = 'done', finished_at = now(), summary_json = $2::jsonb,
-                         params_json = params_json || $3::jsonb WHERE id = $1`,
-        [run.id, JSON.stringify(summary), JSON.stringify({ mapping })],
+                         params_json = (params_json - 'auto') || $3::jsonb WHERE id = $1`,
+        [run.id, JSON.stringify(summary), JSON.stringify({ mapping, ...(input.auto ? { auto: { how: input.auto } } : {}) })],
       );
       await tx.query("UPDATE sources SET config_json = config_json || $2::jsonb WHERE id = $1", [
         run.source_id,
         JSON.stringify({ mapping }),
       ]);
-      await logAudit(tx, input.user, "import.processed", `run:${run.id}`, { ...summary, mapping });
+      await logAudit(tx, input.user, "import.processed", `run:${run.id}`, { ...summary, mapping, matchedAutomatically: Boolean(input.auto) });
       return summary;
     });
   } catch (error) {
@@ -449,4 +455,76 @@ export async function processImport(
     await logAudit(db, "system" as Actor, "import.failed", `run:${run.id}`, { error: message });
     throw new ImportError(`The import failed and nothing was saved: ${message}`);
   }
+}
+// ---- Importing without a person ---------------------------------------------------------------
+
+// What automatic matching did with an import, kept on the run (params_json.auto).
+//   how      the import went through by itself, and how each field's column was found
+//   stopped  it did not, and why; a person matches the columns
+export type AutoNote = { how?: Partial<Record<LeadField, MatchHow>>; stopped?: string[] };
+
+// Fewer than this share of rows giving a valid lead means the columns are probably matched wrong.
+const VALID_SHARE_NEEDED = 0.5;
+
+/**
+ * Matches the columns of a new import and, when nothing is in doubt, turns its rows into leads
+ * straight away. Returns null when a person has to match the columns; the import then waits as
+ * it always did, with the reasons shown on its page.
+ */
+export async function autoImport(db: Db, input: { runId: number; user: { id: number; email: string } }): Promise<RunSummary | null> {
+  const { mapping, how, doubts } = await getSuggestedMapping(db, input.runId);
+  const stop = async (reasons: string[]) => {
+    await db.query("UPDATE runs SET params_json = params_json || $2::jsonb WHERE id = $1 AND status = 'needs_mapping'", [input.runId, JSON.stringify({ auto: { stopped: reasons } })]);
+    await logAudit(db, "system" as Actor, "import.auto_stopped", `run:${input.runId}`, { reasons });
+    return null;
+  };
+  if (doubts.length > 0) return await stop(doubts);
+
+  // The match looks sure. Before anything is saved, it is tried on the rows: a wrong match shows
+  // as rows with no valid phone or name.
+  const settings = await loadSettings(db);
+  const raws = await many<{ id: number; payload_json: Record<string, string> }>(db, "SELECT id, payload_json FROM raw_records WHERE run_id = $1 ORDER BY row_number", [input.runId]);
+  const valid = raws.filter((raw) => !missingRequired(buildCandidate(raw.id, raw.payload_json, mapping, settings), settings)).length;
+  if (raws.length > 0 && valid < raws.length * VALID_SHARE_NEEDED) {
+    const needs = settings.requiredFields.map((field) => FIELD_NAMES[field] ?? field).join(" and ");
+    return await stop([`With the columns matched automatically, only ${valid} of ${raws.length} rows had a valid ${needs}. That usually means a column is matched wrong, so nothing was imported. Check the match below.`]);
+  }
+  return await processImport(db, { runId: input.runId, mapping, user: input.user, auto: how });
+}
+
+const UNTOUCHED = ["invalid", "duplicate", "blocked_dnc", "in_close", "in_vici", "in_review"];
+
+/**
+ * Puts an imported file back to "match the columns": its leads are removed and the file's rows
+ * stay, so a wrong match can be put right. Only while nobody has worked on its leads.
+ */
+export async function rematchImport(db: Db, input: { runId: number; user: { id: number; email: string } }): Promise<void> {
+  await db.tx(async (tx) => {
+    const run = await one<{ status: string; source_id: number }>(tx, "SELECT status, source_id FROM runs WHERE id = $1", [input.runId]);
+    if (!run) throw new ImportError("That import does not exist.");
+    if (run.status !== "done") throw new ImportError("Only a finished import can have its columns matched again.");
+    const used = await one<{ worked: number; batched: number; enriched: number; decided: number; dependents: number }>(
+      tx,
+      `SELECT (SELECT count(*)::int FROM leads l WHERE l.run_id = $1 AND NOT (l.status = ANY($2::text[]))) AS worked,
+              (SELECT count(*)::int FROM export_batch_leads b JOIN leads l ON l.id = b.lead_id WHERE l.run_id = $1) AS batched,
+              (SELECT count(*)::int FROM leads l WHERE l.run_id = $1 AND (EXISTS (SELECT 1 FROM lead_enrichment e WHERE e.lead_id = l.id) OR EXISTS (SELECT 1 FROM enrich_run_leads e WHERE e.lead_id = l.id))) AS enriched,
+              (SELECT count(*)::int FROM audit_decisions d JOIN leads l ON l.id = d.lead_id WHERE l.run_id = $1) AS decided,
+              (SELECT count(*)::int FROM dedupe_matches m JOIN leads o ON o.id = m.matched_lead_id AND o.run_id = $1 JOIN leads d ON d.id = m.lead_id AND d.run_id <> $1) AS dependents`,
+      [input.runId, UNTOUCHED],
+    );
+    const why = [
+      used!.worked + used!.decided > 0 ? "some were approved, rejected or exported" : "",
+      used!.batched > 0 ? "some are in an export batch" : "",
+      used!.enriched > 0 ? "some were sent to enrichment" : "",
+      used!.dependents > 0 ? "leads of a later import are marked as duplicates of them" : "",
+    ].filter(Boolean);
+    if (why.length > 0) {
+      throw new ImportError(`This import's leads have been worked on since (${why.join("; ")}), so its columns cannot be matched again here. To redo it, ask an admin to delete the import, then bring the file in again.`);
+    }
+    const removed = await many<{ id: number }>(tx, "DELETE FROM leads WHERE run_id = $1 RETURNING id", [input.runId]);
+    await tx.query("UPDATE runs SET status = 'needs_mapping', summary_json = NULL, started_at = NULL, finished_at = NULL, error = NULL, params_json = params_json - 'auto' - 'mapping' WHERE id = $1", [input.runId]);
+    // The match that was just undone is not offered again as "what this source used last time".
+    await tx.query("UPDATE sources SET config_json = config_json - 'mapping' WHERE id = $1", [run.source_id]);
+    await logAudit(tx, input.user, "import.rematch", `run:${input.runId}`, { leadsRemoved: removed.length });
+  });
 }

@@ -104,6 +104,13 @@ const isUs = (country: string | null) => /^(us|usa|u\.s\.a?\.?|united states( of
 
 // A state as its two-letter code. A two-letter value is upper-cased; a US state written out
 // ("California") becomes its code when the lead is in the US. Anything else is left as it is.
+const US_STATE_CODES = new Set(Object.values(US_STATES));
+/** True for a US state written as its two letters ("OH") or its name ("Ohio"). */
+export function isUsState(value: string): boolean {
+  const text = value.replace(/\./g, "").replace(/\s+/g, " ").trim();
+  return US_STATE_CODES.has(text.toUpperCase()) || text.toLowerCase() in US_STATES;
+}
+
 export function usStateCode(region: string | null, country: string | null): string | null {
   if (!region) return null;
   if (/^[A-Za-z]{2}$/.test(region)) return region.toUpperCase();

@@ -3,9 +3,9 @@ import { requestApproval } from "../../approvals.js";
 import { many, one } from "../../db/db.js";
 import { startViciCheck } from "../../viciCheck.js";
 import { describeRunDelete } from "../../deletes.js";
-import { createImport, getSuggestedMapping, ImportError, KEY_LABEL, processImport, type RunSummary, type Searches } from "../../pipeline/importRun.js";
+import { autoImport, createImport, getSuggestedMapping, ImportError, KEY_LABEL, processImport, rematchImport, type AutoNote, type RunSummary, type Searches } from "../../pipeline/importRun.js";
 import { getKnownState } from "../../pipeline/known.js";
-import { FIELD_LABELS, LEAD_FIELDS } from "../../pipeline/mapping.js";
+import { FIELD_LABELS, HOW_LABEL, LEAD_FIELDS, type ColumnMapping } from "../../pipeline/mapping.js";
 import { loadSettings } from "../../settings.js";
 import { can, file, idParam, need, ok, readUpload, str, type App, type Ctx, type Deps } from "../http.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
@@ -21,6 +21,9 @@ type RunRow = {
   error: string | null;
   created_at: Date;
   uploader: string | null;
+  // Only read on an import's own page.
+  mapping?: Partial<ColumnMapping> | null;
+  auto?: AutoNote | null;
 };
 
 // Settings name the stored columns; the matching form names the lead fields.
@@ -206,7 +209,18 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
       text,
       maxRows: config.maxImportRows,
     });
-    return ok(c, `/imports/${runId}`, "File uploaded. Match its columns below to finish the import.");
+    // The rows become leads straight away when the columns can be matched without a doubt.
+    const summary = await autoImport(db, { runId, user: session.user });
+    if (!summary) return ok(c, `/imports/${runId}`, "File uploaded. Its columns could not all be matched automatically. Match them below to finish the import.");
+    const viciStarted = await startViciCheck(db, config, fetchImpl ?? ((url, init) => fetch(url, init)), { user: session.user }).catch((error) => {
+      console.error("[vici] could not start the check after an import", error);
+      return null;
+    });
+    return ok(
+      c,
+      `/imports/${runId}`,
+      `${importedLine(summary)} The columns were matched automatically; the match is shown below.${viciStarted ? " The leads sent to review are now being looked up in VICIdial." : ""}`,
+    );
   });
 
   app.get("/imports/:id", async (c) => {
@@ -214,7 +228,8 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const runId = idParam(c);
     const run = await one<RunRow>(
       db,
-      `SELECT r.id, s.name AS source, r.file_name, r.status, r.row_count, r.params_json->'searches' AS searches, r.summary_json, r.error, r.created_at, u.name AS uploader
+      `SELECT r.id, s.name AS source, r.file_name, r.status, r.row_count, r.params_json->'searches' AS searches, r.summary_json, r.error, r.created_at, u.name AS uploader,
+              r.params_json->'mapping' AS mapping, r.params_json->'auto' AS auto
        FROM runs r JOIN sources s ON s.id = r.source_id LEFT JOIN users u ON u.id = r.created_by WHERE r.id = $1`,
       [runId],
     );
@@ -223,7 +238,9 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const sub = `${run.source} · ${run.file_name ?? "file"} · ${count(run.row_count)} rows · uploaded ${when(run.created_at)}${run.uploader ? ` by ${run.uploader}` : ""}`;
 
     if (run.status === "needs_mapping" || run.status === "failed") {
-      const { headers, mapping } = await getSuggestedMapping(db, runId);
+      const { headers, mapping, doubts } = await getSuggestedMapping(db, runId);
+      // Why the app did not import this by itself: what it noted then, or what is in doubt now.
+      const whyHere = run.auto?.stopped?.length ? run.auto.stopped : doubts;
       const settings = await loadSettings(db);
       const required = new Set(settings.requiredFields.map((field) => REQUIRED_AS[field] ?? field));
       const matched = LEAD_FIELDS.filter((field) => mapping[field]).length;
@@ -236,6 +253,11 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
         c,
         <Page c={c} title={title} active="imports" step="Step 2" crumb={`Import / #${run.id}`} sub={sub}>
           {run.status === "failed" ? <div class="note err">The last attempt failed: {run.error}. No leads were saved. You can try again.</div> : null}
+          {whyHere.length > 0 ? (
+            <div class="note warn" data-auto-stopped>
+              <b>This import was not finished automatically.</b> {whyHere.join(" ")}
+            </div>
+          ) : null}
           <SearchesCard searches={run.searches} />
           <form method="post" action={`/imports/${run.id}/process`} class="card flush" style="animation:rzFade 180ms ease">
             <Csrf session={session} />
@@ -245,7 +267,7 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
                 <span class="muted small">Pick which column of the file holds each field. Fields left as "Not in this file" stay empty.</span>
               </div>
               <span class="muted tiny" style="max-width:360px;text-wrap:pretty">
-                {count(matched)} of {LEAD_FIELDS.length} fields were matched from the column names. Check them. Required for a valid
+                {count(matched)} of {LEAD_FIELDS.length} fields were matched from the column names and from what the columns hold. Check them. Required for a valid
                 lead right now: {settings.requiredFields.map((field) => field.replace("phone_e164", "valid phone").replace("website_domain", "website").replace(/_/g, " ")).join(", ") || "nothing"}.
                 Numbers with no country code are read as {settings.defaultCountry}.
               </span>
@@ -388,10 +410,19 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
             </p>
           </>
         ) : null}
+        <MatchCard run={run} canChange={run.status === "done" && can(session, "reviewer")} csrf={<Csrf session={session} />} />
         <SearchesCard searches={run.searches} />
         <DeleteCard c={c} runId={run.id} db={db} />
       </Page>,
     );
+  });
+
+  // Back to "match the columns", for an import whose columns were matched wrong.
+  app.post("/imports/:id/rematch", async (c) => {
+    const session = need(c, "reviewer");
+    const runId = idParam(c);
+    await rematchImport(db, { runId, user: session.user });
+    return ok(c, `/imports/${runId}`, "The leads of this import were removed. Match its columns below and import it again.");
   });
 
   app.post("/imports/:id/process", async (c) => {
@@ -410,14 +441,7 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
     return ok(
       c,
       `/imports/${runId}`,
-      `Imported ${count(summary.total)} rows: ${[
-        `${count(summary.in_review)} to review`,
-        `${count(summary.duplicate)} duplicate`,
-        ...(summary.in_vici ? [`${count(summary.in_vici)} already in VICIdial`] : []),
-        ...(summary.in_close ? [`${count(summary.in_close)} already in Close`] : []),
-        `${count(summary.blocked_dnc)} blocked by DNC`,
-        `${count(summary.invalid)} invalid`,
-      ].join(", ")}.${viciStarted ? " The leads sent to review are now being looked up in VICIdial." : ""}`,
+      `${importedLine(summary)}${viciStarted ? " The leads sent to review are now being looked up in VICIdial." : ""}`,
     );
   });
 
@@ -501,6 +525,73 @@ async function DeleteCard({ c, runId, db }: { c: Ctx; runId: number; db: Deps["d
           </div>
         </form>
       )}
+    </div>
+  );
+}
+// "Imported 3 rows: 2 to review, 1 duplicate, ..." for the message after an import.
+function importedLine(summary: RunSummary): string {
+  return `Imported ${count(summary.total)} rows: ${[
+    `${count(summary.in_review)} to review`,
+    `${count(summary.duplicate)} duplicate`,
+    ...(summary.in_vici ? [`${count(summary.in_vici)} already in VICIdial`] : []),
+    ...(summary.in_close ? [`${count(summary.in_close)} already in Close`] : []),
+    `${count(summary.blocked_dnc)} blocked by DNC`,
+    `${count(summary.invalid)} invalid`,
+  ].join(", ")}.`;
+}
+
+// Which column of the file gave each field, on a finished import. When the app matched them
+// itself it says so and how, so a wrong match is seen and can be put right.
+function MatchCard({ run, canChange, csrf }: { run: RunRow; canChange: boolean; csrf: unknown }) {
+  const mapping = run.mapping;
+  if (!mapping) return null;
+  const how = run.auto?.how ?? null;
+  const fields = LEAD_FIELDS.filter((field) => mapping[field]);
+  return (
+    <div class="card flush" data-match-card>
+      <div class="card-h" style="align-items:flex-start">
+        <div style="display:grid;gap:2px">
+          <h2>{how ? "The columns were matched automatically" : "How the columns were matched"}</h2>
+          <span class="muted small" style="text-wrap:pretty">
+            {how
+              ? "Nobody had to confirm this import: every field a lead must have found its column, and most rows gave a valid lead. Check the list once. "
+              : ""}
+            Fields not listed were not in the file.
+          </span>
+        </div>
+      </div>
+      <div class="scroll">
+        <table class="tiny">
+          <thead>
+            <tr>
+              <th>Lead field</th>
+              <th>Column of the file</th>
+              {how ? <th>How it was found</th> : null}
+            </tr>
+          </thead>
+          <tbody>
+            {fields.map((field) => (
+              <tr>
+                <td>{FIELD_LABELS[field]}</td>
+                <td>{mapping[field]}</td>
+                {how ? <td class="muted">{how[field] ? HOW_LABEL[how[field]!] : ""}</td> : null}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {canChange ? (
+        <form method="post" action={`/imports/${run.id}/rematch`} class="card-f">
+          {csrf}
+          <span class="fill muted small" style="text-wrap:pretty">
+            A column is wrong? Match them again: this import's leads are removed, the file's rows stay, and you pick the columns
+            yourself. Possible only while nobody has worked on these leads.
+          </span>
+          <button class="btn" type="submit" onclick="return confirm('Remove the leads of this import and match its columns again? The rows of the file are kept.')">
+            Match the columns again
+          </button>
+        </form>
+      ) : null}
     </div>
   );
 }

@@ -118,7 +118,8 @@ describe("the whole path through the pages", () => {
 
     // Viewer: can look, cannot act. Reviewer: cannot reach admin pages.
     expect((await vic.get("/imports")).text).not.toContain("Upload a file");
-    const csv = "Business,Phone Number,Website,City,State\n<b>Alpha</b> Gym,937-555-0101,alpha.com,Dayton,OH\nBeta Spa,937-555-0102,beta.com,Troy,OH\nBeta Again,937-555-0102,,Troy,OH\n";
+    // "Biz" is not a name the app knows for the business name, so a person matches the columns.
+    const csv = "Biz,Phone Number,Website,City,State\n<b>Alpha</b> Gym,937-555-0101,alpha.com,Dayton,OH\nBeta Spa,937-555-0102,beta.com,Troy,OH\nBeta Again,937-555-0102,,Troy,OH\n";
     const upload = () => new File([csv], "octoparse.csv", { type: "text/csv" });
     expect((await vic.post("/imports", { source: "Octoparse gyms", file: upload() })).status).toBe(403);
     expect((await rita.get("/settings")).status).toBe(403);
@@ -129,9 +130,12 @@ describe("the whole path through the pages", () => {
     expect(uploaded.location).toMatch(/^\/imports\/1\?ok=/);
     const mapping = await rita.get("/imports/1");
     expect(mapping.text).toContain("Match the columns");
+    expect(mapping.text).toContain("This import was not finished automatically.");
+    expect(mapping.text).toContain("No column was found for the business name, which a lead must have.");
+    expect((await db.query("SELECT 1 FROM leads")).rows).toHaveLength(0);
     expect(mapping.text).toMatch(/<option value="Phone Number" selected(="")?>/);
     const processed = await rita.post("/imports/1/process", {
-      business_name: "Business",
+      business_name: "Biz",
       phone: "Phone Number",
       website: "Website",
       city: "City",
@@ -424,6 +428,74 @@ describe("the live VICIdial check on the pages", () => {
     expect(page.text).toContain("VICI_API_URL");
     expect(page.text).toContain("Upload VICIdial export");
     expect(message((await browser.post("/checks/run", {})).location, "ok")).toBe("No waiting lead has too few Google reviews. VICIdial is not connected, so nothing was looked up there.");
+    await db.close();
+  });
+});
+
+describe("matching the columns without a person", () => {
+  it("imports a file whose columns are sure straight away, shows the match, and lets it be matched again", async () => {
+    const { db, app } = await setup();
+    const rita = new Browser(app);
+    const vic = new Browser(app);
+    await rita.login("rita");
+    await vic.login("vic");
+    // "Contact #" and "Link" are no names the app knows; what they hold says what they are.
+    const csv = [
+      "Business,Contact #,Link,City,State",
+      "Alpha Gym,937-555-0101,https://alphagym.com,Dayton,OH",
+      "Beta Spa,937-555-0102,betaspa.com,Troy,OH",
+      "Gamma Salon,(937) 555-0103,www.gammasalon.com,Dayton,OH",
+      "Delta Yoga,937-555-0104,,Dayton,OH",
+    ].join("\n");
+    const upload = (text = csv) => new File([text], "gyms.csv", { type: "text/csv" });
+    const uploaded = await rita.post("/imports", { source: "Gyms Ohio", file: upload() });
+    expect(message(uploaded.location, "ok")).toBe("Imported 4 rows: 4 to review, 0 duplicate, 0 blocked by DNC, 0 invalid. The columns were matched automatically; the match is shown below.");
+    const leads = await db.query<{ business_name: string; phone_e164: string; website_domain: string | null }>("SELECT business_name, phone_e164, website_domain FROM leads ORDER BY id");
+    expect(leads.rows[0]).toEqual({ business_name: "Alpha Gym", phone_e164: "+19375550101", website_domain: "alphagym.com" });
+    expect(leads.rows).toHaveLength(4);
+
+    const page = await rita.get("/imports/1");
+    expect(page.text).toContain("The columns were matched automatically");
+    expect(page.text).toContain("by what the column holds");
+    expect(page.text).toContain("by the column&#39;s name");
+    expect(page.text).toContain("Match the columns again");
+    expect((await vic.get("/imports/1")).text).not.toContain("Match the columns again");
+    expect((await vic.post("/imports/1/rematch", {})).status).toBe(403);
+
+    // The same source again: the match is remembered, and said so.
+    const again = await rita.post("/imports", { source: "Gyms Ohio", file: upload("Business,Contact #,Link,City,State\nEpsilon Gym,937-555-0105,epsilon.com,Dayton,OH\n") });
+    expect(message(again.location, "ok")).toContain("Imported 1 rows: 1 to review");
+    expect((await rita.get("/imports/2")).text).toContain("as in this source&#39;s last import");
+
+    // Matched again: the leads go, the rows stay, and a person picks the columns.
+    const back = await rita.post("/imports/2/rematch", {});
+    expect(message(back.location, "ok")).toContain("The leads of this import were removed");
+    expect((await db.query("SELECT 1 FROM leads WHERE run_id = 2")).rows).toHaveLength(0);
+    expect((await db.query("SELECT 1 FROM raw_records WHERE run_id = 2")).rows).toHaveLength(1);
+    expect((await rita.get("/imports/2")).text).toContain("Match the columns");
+    const redone = await rita.post("/imports/2/process", { business_name: "Business", phone: "Contact #", website: "", city: "City", region: "State" });
+    expect(message(redone.location, "ok")).toContain("Imported 1 rows: 1 to review");
+    expect((await rita.get("/imports/2")).text).toContain("How the columns were matched");
+
+    // Once a lead of the import has been decided on, its columns cannot be matched again here.
+    await rita.post("/leads/decide", { lead: ["1"], decision: "approve" }, { referer: "/leads?status=in_review" });
+    const refused = await rita.post("/imports/1/rematch", {});
+    expect(message(refused.location, "err")).toContain("have been worked on since");
+    expect((await db.query("SELECT 1 FROM leads WHERE run_id = 1")).rows).toHaveLength(4);
+    await db.close();
+  });
+
+  it("waits for a person when the match gives too few valid leads", async () => {
+    const { db, app } = await setup();
+    const rita = new Browser(app);
+    await rita.login("rita");
+    // The column called Phone holds something else in most rows.
+    const csv = ["Name,Phone", "Alpha Gym,see website", "Beta Spa,ask at the desk", "Gamma Salon,937-555-0103", "Delta Yoga,none given"].join("\n");
+    const uploaded = await rita.post("/imports", { source: "Odd file", file: new File([csv], "odd.csv", { type: "text/csv" }) });
+    expect(message(uploaded.location, "ok")).toContain("could not all be matched automatically");
+    expect((await db.query("SELECT 1 FROM leads")).rows).toHaveLength(0);
+    expect((await db.query<{ status: string }>("SELECT status FROM runs")).rows).toEqual([{ status: "needs_mapping" }]);
+    expect((await rita.get("/imports/1")).text).toContain("only 1 of 4 rows had a valid business name and phone");
     await db.close();
   });
 });
