@@ -31,6 +31,29 @@ import { Chip, count, Csrf, Page, render, when } from "../views.js";
 // A running run is checked again every 10 seconds while the page is open.
 const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 10000);";
 
+// The box in the head of a scrape's category table ticks every category of that scrape, the small
+// ones folded away under the table included (asked for by Ericah on 15 Dec 2026). The line under
+// the table says what is ticked and what it can cost, so nothing is enriched unseen.
+const TICK_ALL_SCRIPT = `(function(){
+[].forEach.call(document.querySelectorAll('form[data-categories-of]'),function(form){
+var all=form.querySelector('[data-all]');if(!all)return;
+var small=form.querySelector('[data-small]'),out=form.querySelector('[data-ticked]'),per=Number(form.getAttribute('data-per-lead'))||0;
+function list(q){return [].slice.call(form.querySelectorAll(q))}
+function rows(){return list('input[name="category"]:not([data-small-item])')}
+function smalls(){return list('input[data-small-item]')}
+function show(){
+var picked=rows().concat(smalls()).filter(function(b){return b.checked});
+var leads=picked.reduce(function(s,b){return s+Number(b.getAttribute('data-n')||0)},0);
+var total=rows().length+(small?1:0),on=rows().filter(function(b){return b.checked}).length+(small&&small.checked?1:0);
+all.checked=total>0&&on===total;all.indeterminate=on>0&&on<total;
+if(out)out.textContent=picked.length?'Ticked: '+picked.length+(picked.length===1?' category, ':' categories, ')+leads+' lead(s), at most $'+(leads*per).toFixed(2)+'.':'Nothing is ticked yet.';
+}
+all.addEventListener('change',function(){rows().forEach(function(b){b.checked=all.checked});if(small){small.checked=all.checked;smalls().forEach(function(b){b.checked=all.checked})}show()});
+if(small)small.addEventListener('change',function(){smalls().forEach(function(b){b.checked=small.checked});show()});
+form.addEventListener('change',show);show();
+});
+})();`;
+
 type Discarded = { lead_id: number; business_name: string | null; outcome: string; outcome_reason: string | null; returned_name: string | null; returned_address: string | null };
 
 // Enrichment: a paid lookup on Apify of leads that passed the duplicate check. Asking is free;
@@ -78,7 +101,8 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
         const all = categories.filter((item) => item.runId === scrape.id);
         const fold = all.length > 12 && openCategories !== "all" && openCategories !== String(scrape.id);
         const rows = fold ? all.filter((item) => item.n >= FEW) : all;
-        return { scrape, rows, folded: all.length - rows.length };
+        // small: the categories folded away. They are on the page as hidden boxes, so "tick all" can tick them.
+        return { scrape, rows, folded: all.length - rows.length, small: fold ? all.filter((item) => item.n < FEW) : [] };
       })
       .filter((table) => table.rows.length + table.folded > 0);
     // For each scrape: how many of its rows were taken out when it was imported because an
@@ -237,8 +261,8 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
           </div>
         ) : null}
 
-        {categoryTables.map(({ scrape, rows: shownCategories, folded: foldedCategories }) => (
-          <form id={`categories-${scrape.id}`} method="post" action="/enrich" class="card flush" data-categories-of={String(scrape.id)}>
+        {categoryTables.map(({ scrape, rows: shownCategories, folded: foldedCategories, small: smallCategories }) => (
+          <form id={`categories-${scrape.id}`} method="post" action="/enrich" class="card flush" data-categories-of={String(scrape.id)} data-per-lead={String(perLead)}>
             <Csrf session={session} />
             <input type="hidden" name="from" value="categories" />
             <input type="hidden" name="import_id" value={String(scrape.id)} />
@@ -297,7 +321,11 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
               <table>
                 <thead>
                   <tr>
-                    {can(session, "reviewer") ? <th></th> : null}
+                    {can(session, "reviewer") ? (
+                      <th>
+                        <input type="checkbox" data-all title="Tick every category of this scrape" aria-label={`Tick every category of ${scrapeName(scrape.name)}`} />
+                      </th>
+                    ) : null}
                     <th>Category in the file</th>
                     <th title="The industry this category belongs to. Other: none of the industries the app knows. A lead's name can still rescue it in a one-industry run.">Industry</th>
                     <th>Waiting</th>
@@ -309,7 +337,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                     <tr data-category={item.key}>
                       {can(session, "reviewer") ? (
                         <td>
-                          <input type="checkbox" name="category" value={item.key || NO_CATEGORY} aria-label={`Enrich ${item.label || "the leads with no category"}`} />
+                          <input type="checkbox" name="category" value={item.key || NO_CATEGORY} data-n={String(item.n)} aria-label={`Enrich ${item.label || "the leads with no category"}`} />
                         </td>
                       ) : null}
                       <td>{item.key ? <strong>{item.label}</strong> : <span class="muted">No category in the file</span>}</td>
@@ -322,11 +350,28 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
               </table>
             </div>
             {foldedCategories > 0 ? (
-              <div class="pad small muted">
-                {count(foldedCategories)} more categor{foldedCategories === 1 ? "y" : "ies"} with fewer than {FEW} leads each.{" "}
+              <div class="pad small muted" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                {can(session, "reviewer") ? (
+                  <>
+                    <input
+                      type="checkbox"
+                      data-small
+                      id={`small-${scrape.id}`}
+                      aria-label={`Tick the ${foldedCategories} categories with fewer than ${FEW} leads each`}
+                    />
+                    {smallCategories.map((item) => (
+                      <input type="checkbox" name="category" value={item.key || NO_CATEGORY} data-small-item data-n={String(item.n)} hidden tabindex={-1} aria-hidden="true" />
+                    ))}
+                  </>
+                ) : null}
+                <label for={`small-${scrape.id}`}>
+                  {count(foldedCategories)} more categor{foldedCategories === 1 ? "y" : "ies"} with fewer than {FEW} leads each (
+                  {count(smallCategories.reduce((sum, item) => sum + item.n, 0))} leads).
+                </label>
                 <a href={`/enrich?categories=${scrape.id}#categories-${scrape.id}`}>Show them all</a>
               </div>
             ) : null}
+            {can(session, "reviewer") ? <div class="pad small" data-ticked aria-live="polite" style="padding-top:0"></div> : null}
             {can(session, "reviewer") ? (
               <div class="card-f">
                 <label class="fill small" style="display:flex;gap:8px;align-items:center">
@@ -399,6 +444,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
             {running ? <span class="muted small">A run is in progress. This page updates every 10 seconds.</span> : null}
           </div>
           {running ? <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} /> : null}
+          {categoryTables.length > 0 && can(session, "reviewer") ? <script dangerouslySetInnerHTML={{ __html: TICK_ALL_SCRIPT }} /> : null}
           {runs.length === 0 ? (
             <div class="empty">No enrichment runs yet.</div>
           ) : (

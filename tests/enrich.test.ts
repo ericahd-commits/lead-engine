@@ -456,6 +456,42 @@ describe("enrichment through the pages", () => {
       "Grand Hotel,410-555-0104,78 Pine St,Baltimore,MD,21201,Hotel\n" +
       "Mystery Place,951-555-0105,90 Fir St,Riverside,CA,92501,\n";
 
+    it("offers a box that ticks every category of a scrape, the small ones folded away included", async () => {
+      const db = await freshDb();
+      const reviewer = await addUser(db, "Rita", "reviewer");
+      const admin = await addUser(db, "Ann", "admin");
+      await saveSettings(db, MANUAL, admin.id);
+      // Five gyms, and thirteen categories with one lead each: more than twelve categories, so the
+      // small ones are folded away under the table.
+      const kinds = ["Yoga studio", "Pilates studio", "Hotel", "Bakery", "Florist", "Dentist", "Lawyer", "Bank", "Cafe", "Bar", "Museum", "Library", "Pharmacy"];
+      const csv =
+        "Name,Phone,Address,City,State,Zip,Category\n" +
+        [1, 2, 3, 4, 5].map((n) => `Iron Gym ${n},314-555-010${n},${n} Oak Ave,St. Louis,MO,63102,Gym\n`).join("") +
+        kinds.map((kind, at) => `Place ${at},314-555-02${String(at).padStart(2, "0")},${at + 10} Elm St,St. Louis,MO,63103,${kind}\n`).join("");
+      await importCsv(db, reviewer, csv, "Octoparse: Mixed St. Louis");
+      const app = createApp({ db, config: testConfig(), fetchImpl: fakeApify([]).fetchImpl });
+      const rita = await signIn(app, "rita");
+
+      const page = await get(app, rita, "/enrich");
+      expect(page).toContain("data-all");
+      expect(page).toMatch(/<tr data-category="gym">[\s\S]*?name="category" value="gym" data-n="5"/);
+      expect(page).not.toMatch(/<tr data-category="hotel">/);
+      expect(page).toContain("13 more categories with fewer than 5 leads each");
+      expect(page).toContain("data-small");
+      // The folded categories are on the page as hidden boxes, so ticking all can tick them.
+      const small = [...page.matchAll(/<input type="checkbox" name="category" value="([^"]+)" data-small-item="true" data-n="1" hidden/g)].map((found) => found[1]!);
+      expect(small).toHaveLength(13);
+      expect(small).toContain("hotel");
+      // The script that does the ticking is on the page, and is valid JavaScript.
+      const script = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((found) => found[1]!).find((code) => code.includes("data-categories-of"));
+      expect(script).toBeDefined();
+      expect(() => new Function(script!)).not.toThrow();
+
+      // What the browser sends with everything ticked: the gyms and every small category.
+      expect(message(await post(app, rita, "/enrich", { from: "categories", category: ["gym", ...small] }))).toContain("Asked for approval to enrich 18 lead(s)");
+      await db.close();
+    });
+
     it("counts a mixed scrape's leads by industry, and can enrich only the ones of one industry", async () => {
       const db = await freshDb();
       const reviewer = await addUser(db, "Rita", "reviewer");
