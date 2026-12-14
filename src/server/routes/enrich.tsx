@@ -29,7 +29,15 @@ import { getViciState } from "../../viciCheck.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
 // A running run is checked again every 10 seconds while the page is open.
-const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 10000);";
+// While a run is going the page reloads itself to show its progress. Not while someone is
+// working on it: a reload unticked every category box (15 Dec 2026: "whenever I tick they
+// disappear"). So it waits while a category is ticked, or a field or a list is being used.
+const REFRESH_SCRIPT = `(function(){
+window.leRefreshing=true;
+function busy(){var a=document.activeElement;
+return !!document.querySelector('form[data-categories-of] input[name="category"]:checked')||!!(a&&/^(SELECT|TEXTAREA|INPUT)$/.test(a.tagName)&&a.type!=='checkbox');}
+setInterval(function(){if(!busy())location.reload()},10000);
+})();`;
 
 // The box in the head of a scrape's category table ticks every category of that scrape, the small
 // ones folded away under the table included (asked for by Ericah on 15 Dec 2026). The line under
@@ -46,7 +54,7 @@ var picked=rows().concat(smalls()).filter(function(b){return b.checked});
 var leads=picked.reduce(function(s,b){return s+Number(b.getAttribute('data-n')||0)},0);
 var total=rows().length+(small?1:0),on=rows().filter(function(b){return b.checked}).length+(small&&small.checked?1:0);
 all.checked=total>0&&on===total;all.indeterminate=on>0&&on<total;
-if(out)out.textContent=picked.length?'Ticked: '+picked.length+(picked.length===1?' category, ':' categories, ')+leads+' lead(s), at most $'+(leads*per).toFixed(2)+'.':'Nothing is ticked yet.';
+if(out)out.textContent=picked.length?'Ticked: '+picked.length+(picked.length===1?' category, ':' categories, ')+leads+' lead(s), at most $'+(leads*per).toFixed(2)+'.'+(window.leRefreshing?' A run is going: this page does not refresh itself while boxes are ticked, so the run\\'s progress above stands still until you press Enrich or untick them.':''):'Nothing is ticked yet.';
 }
 all.addEventListener('change',function(){rows().forEach(function(b){b.checked=all.checked});if(small){small.checked=all.checked;smalls().forEach(function(b){b.checked=all.checked})}show()});
 if(small)small.addEventListener('change',function(){smalls().forEach(function(b){b.checked=small.checked});show()});
