@@ -225,6 +225,19 @@ describe("the whole path through the pages", () => {
     const ann = new Browser(app);
     await ann.login("ann");
 
+    // The VICIdial repair tools have a page of their own under More, for admins. The Export page
+    // no longer carries them.
+    const rita = new Browser(app);
+    await rita.login("rita");
+    const exportsPage = await ann.get("/exports");
+    expect(exportsPage.text).toContain('href="/vici-repair"');
+    expect(exportsPage.text).not.toContain("Send the details to VICIdial again");
+    expect((await rita.get("/exports")).text).not.toContain('href="/vici-repair"');
+    expect((await rita.get("/vici-repair")).status).toBe(403);
+    const repair = await ann.get("/vici-repair");
+    expect(repair.status).toBe(200);
+    expect(repair.text).toContain("VICIdial is not connected");
+
     const saved = await ann.post("/settings", { dedupeKeys: "phone", requiredFields: ["business_name", "phone_e164", "city"], defaultCountry: "us", sharedDomains: "Facebook.com\n\nyelp.com" });
     expect(message(saved.location, "ok")).toContain("Settings saved");
     const stored = await db.query<{ key: string; value: unknown }>("SELECT key, value FROM settings ORDER BY key");

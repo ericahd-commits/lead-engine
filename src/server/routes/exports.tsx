@@ -52,10 +52,6 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const shown = rows.filter((row) => (listPick ? row.vici.listId === listPick : show === "in" ? row.vici.state !== "none" : show === "out" ? row.vici.state === "none" : true));
     const batches = shown.map((row) => row.batch);
     const waiting = await waitingByScrape(db);
-    // Whole lists whose details can be sent to VICIdial again (the one-character custom fields of 4 Dec 2026).
-    const refills = can(session, "admin") && config.viciApi ? (await refillLists(db)).filter((list) => list.left > 0 || viciListRefillRunning(list.listId)) : [];
-    const movedTo = new Map<string, { listId: string; n: number }[]>();
-    for (const list of refills) movedTo.set(list.listId, await movedCounts(db, list.listId));
     const waitingTotal = waiting.reduce((sum, scrape) => sum + scrape.leads, 0);
 
     const stepOf = (status: string) => (status === "done" ? 3 : status === "approved" || status === "running" ? 2 : 1);
@@ -132,105 +128,6 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
               </div>
             </div>
           )
-        ) : null}
-        {refills.length > 0 ? (
-          <div class="card flush" data-refill-lists>
-            <div class="card-h">
-              <div style="display:grid;gap:2px">
-                <h2 style="margin:0">Send the details to VICIdial again, a whole list at once</h2>
-                <span class="muted small" style="text-wrap:pretty">
-                  For a list whose custom fields were cut to one letter. Every batch loaded into the list is done, one after the other: the
-                  list's fields are set to 255 characters, then business name, website, category, rating, reviews and Google Maps link are
-                  written onto the same leads. No lead is added or moved.
-                </span>
-                <span class="muted small" style="text-wrap:pretty" data-move-help>
-                  When that does not repair a list: make a new, empty list in VICIdial, type its ID next to the old list and press Load into
-                  that list. Every lead is added there as a new lead and read back, and the run stops at the first lead whose business name
-                  is cut short. A lead already called stays in the old list with its history. The old list is not changed: turn it off or
-                  delete it in VICIdial, so nobody is dialled twice.
-                </span>
-              </div>
-            </div>
-            <div class="scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>VICIdial list</th>
-                    <th>Leads this app added</th>
-                    <th>Still to send</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {refills.map((list) => (
-                    <tr>
-                      <td style="white-space:normal;max-width:520px">
-                        <strong>{list.listId}</strong> {list.listName}
-                        {!viciListRefillRunning(list.listId) && list.stopped ? (
-                          <div class="tiny" style="color:var(--bad, #b42318)" data-refill-stopped>
-                            Stopped in <a href={`/exports/${list.stopped.batchId}`}>batch #{list.stopped.batchId}</a>: {list.stopped.error}
-                          </div>
-                        ) : null}
-                        {!viciListRefillRunning(list.listId) && !list.stopped && list.left > list.failed ? (
-                          <div class="tiny muted" data-refill-cut>
-                            {count(list.left - list.failed)} lead(s) were never reached. The run was cut off, most likely because the app restarted.
-                            Press the button to carry on; leads already updated are skipped.
-                          </div>
-                        ) : null}
-                        {(movedTo.get(list.listId) ?? []).map((moved) => (
-                          <div class="tiny muted" data-moved>
-                            {count(moved.n)} lead(s) are in list {moved.listId} now, added there as new leads.
-                          </div>
-                        ))}
-                        {list.failed > 0 ? (
-                          <div class="tiny muted" data-refill-failed>
-                            {count(list.failed)} lead(s) not done:{" "}
-                            {list.reasons
-                              .slice(0, 3)
-                              .map((reason) => `${reason.note} (${count(reason.n)})`)
-                              .join("; ")}
-                          </div>
-                        ) : null}
-                      </td>
-                      <td>{count(list.total)}</td>
-                      <td>{count(list.left)}</td>
-                      <td class="num">
-                        {viciListRefillRunning(list.listId) ? (
-                          <span class="muted small">Sending now. Refresh to see how far it is.</span>
-                        ) : (
-                          <>
-                          <form method="post" action="/exports/refill-list" style="display:inline">
-                            <Csrf session={session} />
-                            <input type="hidden" name="list" value={list.listId} />
-                            <button
-                              class="primary sm"
-                              type="submit"
-                              onclick={`return confirm('Write the details onto ${count(list.left)} lead(s) already in VICIdial list ${list.listId}, across ${count(list.batches.length)} batch(es)? No lead is added.')`}
-                            >
-                              Send again for all {count(list.batches.length)} batch(es)
-                            </button>
-                          </form>
-                          <form method="post" action="/exports/move-list" style="display:flex;gap:6px;justify-content:flex-end;margin-top:6px" data-move-list>
-                            <Csrf session={session} />
-                            <input type="hidden" name="list" value={list.listId} />
-                            <input type="text" name="to" required pattern="[0-9]{3,12}" inputmode="numeric" placeholder="New list ID" aria-label={`New VICIdial list ID for the leads of list ${list.listId}`} style="width:110px" />
-                            <button
-                              class="sm"
-                              type="submit"
-                              onclick={`return confirm('Add the leads of list ${list.listId} to the list you typed, as new leads? A lead already called stays in list ${list.listId}. List ${list.listId} is not changed: turn it off or delete it in VICIdial so nobody is dialled twice.')`}
-                            >
-                              Load into that list
-                            </button>
-                          </form>
-                          </>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
         ) : null}
         {every.length === 0 ? <div class="card muted">No batches yet.</div> : null}
         {every.length > 0 ? (
@@ -927,13 +824,147 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     );
   });
 
+  // The repair tools for a VICIdial list, on a page of their own under More (asked for by Ericah
+  // on 15 Dec 2026: the card sat on the Export page the whole time, for every list ever loaded).
+  app.get("/vici-repair", async (c) => {
+    const session = need(c, "admin");
+    const refills = config.viciApi ? await refillLists(db) : [];
+    const movedTo = new Map<string, { listId: string; n: number }[]>();
+    for (const list of refills) movedTo.set(list.listId, await movedCounts(db, list.listId));
+    return render(
+      c,
+      <Page
+        c={c}
+        title="VICIdial repair"
+        active="vicirepair"
+        crumb="VICIdial repair"
+        sub="For a VICIdial list whose leads lost their details. Nothing here is part of a normal export; use it only when a list shows cut-off business names."
+      >
+        {!config.viciApi ? <div class="note warn">VICIdial is not connected, so nothing can be sent from here.</div> : null}
+        {config.viciApi && refills.length === 0 ? <div class="card muted">This app has not loaded a batch into a VICIdial list yet.</div> : null}
+        {refills.length > 0 ? (
+          <div class="card flush" data-refill-lists>
+            <div class="card-h">
+              <div style="display:grid;gap:2px">
+                <h2 style="margin:0">Send the details to VICIdial again, a whole list at once</h2>
+                <span class="muted small" style="text-wrap:pretty">
+                  For a list whose custom fields were cut to one letter. Every batch loaded into the list is done, one after the other: the
+                  list's fields are set to 255 characters, then business name, website, category, rating, reviews and Google Maps link are
+                  written onto the same leads. No lead is added or moved.
+                </span>
+                <span class="muted small" style="text-wrap:pretty" data-move-help>
+                  When that does not repair a list: make a new, empty list in VICIdial, type its ID next to the old list and press Load into
+                  that list. Every lead is added there as a new lead and read back, and the run stops at the first lead whose business name
+                  is cut short. A lead already called stays in the old list with its history. The old list is not changed: turn it off or
+                  delete it in VICIdial, so nobody is dialled twice.
+                </span>
+              </div>
+            </div>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>VICIdial list</th>
+                    <th>Leads this app added</th>
+                    <th>Still to send</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {refills.map((list) => (
+                    <tr>
+                      <td style="white-space:normal;max-width:520px">
+                        <strong>{list.listId}</strong> {list.listName}
+                        {!viciListRefillRunning(list.listId) && list.stopped ? (
+                          <div class="tiny" style="color:var(--bad, #b42318)" data-refill-stopped>
+                            Stopped in <a href={`/exports/${list.stopped.batchId}`}>batch #{list.stopped.batchId}</a>: {list.stopped.error}
+                          </div>
+                        ) : null}
+                        {!list.started && !viciListRefillRunning(list.listId) ? (
+                          <div class="tiny muted" data-refill-not-asked>
+                            Nothing has been sent again for this list, and nothing has to be: a list is repaired only when its leads show
+                            one-letter business names in VICIdial.
+                          </div>
+                        ) : null}
+                        {list.started && !viciListRefillRunning(list.listId) && !list.stopped && list.left > list.failed ? (
+                          <div class="tiny muted" data-refill-cut>
+                            {count(list.left - list.failed)} lead(s) were never reached. The run was cut off, most likely because the app restarted.
+                            Press the button to carry on; leads already updated are skipped.
+                          </div>
+                        ) : null}
+                        {list.started && list.left === 0 && !viciListRefillRunning(list.listId) ? (
+                          <div class="tiny muted" data-refill-done>
+                            Done: every lead this app added to this list has its details, or is in another list now.
+                          </div>
+                        ) : null}
+                        {(movedTo.get(list.listId) ?? []).map((moved) => (
+                          <div class="tiny muted" data-moved>
+                            {count(moved.n)} lead(s) are in list {moved.listId} now, added there as new leads.
+                          </div>
+                        ))}
+                        {list.failed > 0 ? (
+                          <div class="tiny muted" data-refill-failed>
+                            {count(list.failed)} lead(s) not done:{" "}
+                            {list.reasons
+                              .slice(0, 3)
+                              .map((reason) => `${reason.note} (${count(reason.n)})`)
+                              .join("; ")}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td>{count(list.total)}</td>
+                      <td>{list.started ? count(list.left) : <span class="muted">Not asked for</span>}</td>
+                      <td class="num">
+                        {viciListRefillRunning(list.listId) ? (
+                          <span class="muted small">Sending now. Refresh to see how far it is.</span>
+                        ) : (
+                          <>
+                          {list.left > 0 ? (
+                          <form method="post" action="/exports/refill-list" style="display:inline">
+                            <Csrf session={session} />
+                            <input type="hidden" name="list" value={list.listId} />
+                            <button
+                              class="primary sm"
+                              type="submit"
+                              onclick={`return confirm('Write the details onto ${count(list.left)} lead(s) already in VICIdial list ${list.listId}, across ${count(list.batches.length)} batch(es)? No lead is added.')`}
+                            >
+                              Send again for all {count(list.batches.length)} batch(es)
+                            </button>
+                          </form>
+                          ) : null}
+                          <form method="post" action="/exports/move-list" style="display:flex;gap:6px;justify-content:flex-end;margin-top:6px" data-move-list>
+                            <Csrf session={session} />
+                            <input type="hidden" name="list" value={list.listId} />
+                            <input type="text" name="to" required pattern="[0-9]{3,12}" inputmode="numeric" placeholder="New list ID" aria-label={`New VICIdial list ID for the leads of list ${list.listId}`} style="width:110px" />
+                            <button
+                              class="sm"
+                              type="submit"
+                              onclick={`return confirm('Add the leads of list ${list.listId} to the list you typed, as new leads? A lead already called stays in list ${list.listId}. List ${list.listId} is not changed: turn it off or delete it in VICIdial so nobody is dialled twice.')`}
+                            >
+                              Load into that list
+                            </button>
+                          </form>
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : null}
+      </Page>,
+    );
+  });
+
   // Updates the leads a loaded batch added to VICIdial, in place. An admin starts it; the batch
   // itself was approved before it was loaded, and nothing new leaves the app.
   app.post("/exports/refill-list", async (c) => {
     const session = need(c, "admin");
     const listId = str(c.get("form"), "list").trim();
     const started = await startViciRefillList(db, config, http, { user: session.user, listId });
-    return ok(c, "/exports", `Sending the details of ${count(started.leads)} lead(s) in ${count(started.batches)} batch(es) to VICIdial list ${listId} again, one batch after the other. No lead is added. Each batch's page shows how it went.`);
+    return ok(c, "/vici-repair", `Sending the details of ${count(started.leads)} lead(s) in ${count(started.batches)} batch(es) to VICIdial list ${listId} again, one batch after the other. No lead is added. Each batch's page shows how it went.`);
   });
 
   // Adds a list's leads to another list, as new leads. An admin starts it and names the list;
@@ -944,7 +975,7 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const started = await startViciMoveList(db, config, http, { user: session.user, fromListId: listId, toListId: str(c.get("form"), "to") });
     return ok(
       c,
-      "/exports",
+      "/vici-repair",
       `Adding ${count(started.leads)} lead(s) from ${count(started.batches)} batch(es) to VICIdial list ${started.listId}, one after the other. Each is read back after it is added; it stops at the first one whose details are cut short. Leads already called stay in list ${listId}. Refresh to see how far it is.`,
     );
   });

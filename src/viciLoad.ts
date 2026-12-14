@@ -564,6 +564,9 @@ export type RefillList = {
   listId: string;
   listName: string;
   batches: number[];
+  // False while nobody has asked for this list's details to be sent again: a list loaded the
+  // normal way needs no repair, and must not read as a run that was cut off.
+  started: boolean;
   total: number;
   left: number;
   // Leads VICIdial answered for but did not update, with what it said, most common first.
@@ -575,9 +578,10 @@ export type RefillList = {
 
 /** The VICIdial lists batches were loaded into, with how many of their leads have not had their details sent again. */
 export async function refillLists(db: Db): Promise<RefillList[]> {
-  const rows = await many<{ list_id: string; list_name: string | null; batch_id: number; total: number; left: number }>(
+  const rows = await many<{ list_id: string; list_name: string | null; batch_id: number; started: boolean; total: number; left: number }>(
     db,
     `SELECT e.result_json->>'listId' AS list_id, e.result_json->>'listName' AS list_name, e.id AS batch_id,
+            (e.result_json->'refill' IS NOT NULL) AS started,
             count(*)::int AS total, (count(*) FILTER (WHERE b.vici_refilled_at IS NULL))::int AS left
        FROM export_batches e JOIN export_batch_leads b ON b.batch_id = e.id
       WHERE e.status = 'done' AND e.result_json->>'loadedAt' IS NOT NULL AND e.result_json->>'listId' IS NOT NULL
@@ -586,8 +590,9 @@ export async function refillLists(db: Db): Promise<RefillList[]> {
   );
   const lists = new Map<string, RefillList>();
   for (const row of rows) {
-    const list: RefillList = lists.get(row.list_id) ?? { listId: row.list_id, listName: row.list_name ?? "", batches: [], total: 0, left: 0, failed: 0, reasons: [], stopped: null };
+    const list: RefillList = lists.get(row.list_id) ?? { listId: row.list_id, listName: row.list_name ?? "", batches: [], started: false, total: 0, left: 0, failed: 0, reasons: [], stopped: null };
     if (row.left > 0) list.batches.push(row.batch_id);
+    if (row.started) list.started = true;
     list.total += row.total;
     list.left += row.left;
     lists.set(row.list_id, list);

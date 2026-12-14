@@ -298,6 +298,8 @@ describe("loading a batch into VICIdial", () => {
     await expect(startViciRefill(db, ON, vici.fetchImpl, { user: admin, batchId })).rejects.toThrow("Only a batch that was loaded");
     await startViciLoad(db, ON, vici.fetchImpl, { user: admin, batchId, listId: "400003" });
     await viciLoadsIdle();
+    // A list that was only loaded is listed, but not as a repair that was started and cut off.
+    expect(await refillLists(db)).toMatchObject([{ listId: "400003", started: false, total: 1, left: 1, stopped: null }]);
     // Every field the app adds says how many characters it keeps. Left out, VICIdial keeps one.
     expect(vici.fields.length).toBeGreaterThan(0);
     expect(vici.fields.every((field) => field.field_max === "255")).toBe(true);
@@ -317,7 +319,7 @@ describe("loading a batch into VICIdial", () => {
     expect(vici.added).toHaveLength(3);
     expect(await refillCounts(db, batchId)).toEqual({ total: 1, updated: 1, failed: 0 });
     // The whole list at once: nothing is left for it now, and after a reset it does every batch.
-    expect(await refillLists(db)).toEqual([{ listId: "400003", listName: "Gyms Ohio", batches: [], total: 1, left: 0, failed: 0, reasons: [], stopped: null }]);
+    expect(await refillLists(db)).toEqual([{ listId: "400003", listName: "Gyms Ohio", batches: [], started: true, total: 1, left: 0, failed: 0, reasons: [], stopped: null }]);
     await expect(startViciRefillList(db, ON, vici.fetchImpl, { user: admin, listId: "400003" })).rejects.toThrow("No batch loaded into that list");
     await db.query("UPDATE export_batch_leads SET vici_refilled_at = NULL WHERE batch_id = $1", [batchId]);
     // The lead was read back before and after the update. It holds the whole value now.

@@ -337,6 +337,8 @@ export const Page: FC<{
     { href: "/leads", label: "Leads", key: "review", tag: "Le" },
     { href: "/not-eligible", label: "Not eligible", key: "noteligible", tag: "Ne" },
     { href: "/audit-log", label: "Audit log", key: "audit", tag: "Lg" },
+    // Sending a list's details again, or loading a list into another one. Rarely needed.
+    { href: "/vici-repair", label: "VICIdial repair", key: "vicirepair", tag: "Vr", admin: true },
     { href: "/users", label: "Users", key: "users", tag: "Us", admin: true },
     { href: "/settings", label: "Settings", key: "settings", tag: "St", admin: true },
   ];
