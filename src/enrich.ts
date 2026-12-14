@@ -1,4 +1,4 @@
-import { getEnrichmentItems, getEnrichmentRun, REVIEW_PRICE_USD, startEnrichment, type EnrichTarget } from "./adapters/apify.js";
+import { CONTACTS_PRICE_USD, getEnrichmentItems, getEnrichmentRun, PERSON_PRICE_USD, REVIEW_PRICE_USD, startEnrichment, type EnrichTarget } from "./adapters/apify.js";
 import type { FetchLike } from "./adapters/octoparse.js";
 import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
@@ -26,6 +26,9 @@ export type EnrichRun = {
   // Started by the app itself in hands-free mode, with no per-run approval.
   auto: boolean;
   reviews_per_lead: number;
+  // The contact add-ons this run pays for, as Settings had them when it was asked for.
+  contacts: boolean;
+  people: boolean;
   created_at: Date;
   started_at: Date | null;
   finished_at: Date | null;
@@ -33,8 +36,21 @@ export type EnrichRun = {
 
 // The most one lead can cost: the place, its contacts and a named person, plus every review read.
 export const APIFY_MIN_RUN_LIMIT_USD = 0.5;
-export const perLeadMaxUsd = (settings: Pick<Settings, "enrichMaxPerLeadUsd" | "enrichReviewsPerLead">) =>
-  settings.enrichMaxPerLeadUsd + settings.enrichReviewsPerLead * REVIEW_PRICE_USD;
+// The per-lead amount in Settings is the price with both contact add-ons; one that is switched
+// off is taken off it.
+export const perLeadMaxUsd = (settings: Pick<Settings, "enrichMaxPerLeadUsd" | "enrichReviewsPerLead" | "enrichContacts" | "enrichPeople">) =>
+  Math.max(0.001, settings.enrichMaxPerLeadUsd - (settings.enrichContacts ? 0 : CONTACTS_PRICE_USD) - (settings.enrichPeople ? 0 : PERSON_PRICE_USD)) +
+  settings.enrichReviewsPerLead * REVIEW_PRICE_USD;
+
+/** What a lookup reads besides the place itself, in words for the pages. */
+export const addOnsLine = (on: { contacts: boolean; people: boolean }): string =>
+  on.contacts && on.people
+    ? "The business email and social links are read, and one owner or executive is looked for"
+    : on.contacts
+      ? "The business email and social links are read. No owner or executive is looked for (switched off in Settings)"
+      : on.people
+        ? "One owner or executive is looked for. The business email and social links are not read (switched off in Settings)"
+        : "No business email, social links or owner are read (both switched off in Settings)";
 
 export type EnrichSummary = {
   matched: number;
@@ -300,6 +316,7 @@ export async function describeEnrichRun(db: Db, runId: number): Promise<{ hash: 
       service: "Apify, Google Maps Scraper",
       cost: `Up to ${usd(run.max_cost_usd)}. Apify is told to stop the run at that amount; most runs cost well under the limit.`,
       reviews: run.reviews_per_lead > 0 ? `Up to ${run.reviews_per_lead} newest Google reviews are read per lead` : "No reviews are read",
+      contacts: addOnsLine(run),
       monthlyCap: `${usd(await monthSpend(db))} of ${usd(settings.enrichMonthlyCapUsd)} set aside this month, this run included`,
     },
   };
@@ -358,9 +375,9 @@ export async function createEnrichRun(
     }
     const run = await one<{ id: number }>(
       tx,
-      "INSERT INTO enrich_runs (status, lead_count, max_cost_usd, requested_by, auto, reviews_per_lead) VALUES ($4, $1, $2, $3, $5, $6) RETURNING id",
+      "INSERT INTO enrich_runs (status, lead_count, max_cost_usd, requested_by, auto, reviews_per_lead, contacts, people) VALUES ($4, $1, $2, $3, $5, $6, $7, $8) RETURNING id",
       // A hands-free run needs no per-run approval: it is made ready to start.
-      [leads.length, maxCostUsd, input.user.id, input.auto ? "approved" : "awaiting_approval", Boolean(input.auto), settings.enrichReviewsPerLead],
+      [leads.length, maxCostUsd, input.user.id, input.auto ? "approved" : "awaiting_approval", Boolean(input.auto), settings.enrichReviewsPerLead, settings.enrichContacts, settings.enrichPeople],
     );
     await tx.query("INSERT INTO enrich_run_leads (run_id, lead_id) SELECT $1, x::int FROM jsonb_array_elements_text($2::jsonb) AS x", [
       run!.id,
@@ -453,7 +470,7 @@ export async function startEnrichRun(
   );
   if (!claimed) throw new EnrichError("This run has already been started.");
   try {
-    const started = await startEnrichment(fetchImpl, config.apifyApiToken, targetOf(await runLeads(db, run.id)), run.max_cost_usd, run.reviews_per_lead);
+    const started = await startEnrichment(fetchImpl, config.apifyApiToken, targetOf(await runLeads(db, run.id)), run.max_cost_usd, run.reviews_per_lead, { contacts: run.contacts, people: run.people });
     await db.query("UPDATE enrich_runs SET external_run_id = $2, dataset_id = $3 WHERE id = $1", [run.id, started.runId, started.datasetId]);
     if (approval) await db.query("UPDATE approvals SET status = 'used' WHERE id = $1", [approval.id]);
     await logAudit(db, input.user, "enrich.started", `enrich_run:${run.id}`, {

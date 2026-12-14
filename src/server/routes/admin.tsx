@@ -105,7 +105,7 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
                 <input id="cap" type="number" name="enrichMonthlyCapUsd" value={String(settings.enrichMonthlyCapUsd)} min="0" max="5000" step="1" required />
               </label>
               <label>
-                Enrichment: most one lead can cost before reviews (USD)
+                Enrichment: most one lead can cost before reviews, with both add-ons below on (USD)
                 <input id="perlead" type="number" name="enrichMaxPerLeadUsd" value={String(settings.enrichMaxPerLeadUsd)} min="0.001" max="1" step="0.001" required />
               </label>
               <label>
@@ -117,6 +117,23 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
                 <input id="minreviews" type="number" name="enrichMinReviews" value={String(settings.enrichMinReviews)} min="0" max="10000" step="1" required />
               </label>
             </div>
+            <label style="display:flex;gap:10px;align-items:flex-start">
+              <input type="hidden" name="enrichContactsShown" value="1" />
+              <input type="checkbox" name="enrichContacts" value="1" checked={settings.enrichContacts} style="margin-top:3px" />
+              <span>
+                <b>Enrichment: read the business email and social links.</b> Taken from the business's own website. Costs $0.002 a
+                lead. Switched off, new runs bring back no business email, Facebook or Instagram.
+              </span>
+            </label>
+            <label style="display:flex;gap:10px;align-items:flex-start">
+              <input type="hidden" name="enrichPeopleShown" value="1" />
+              <input type="checkbox" name="enrichPeople" value="1" checked={settings.enrichPeople} style="margin-top:3px" />
+              <span>
+                <b>Enrichment: look for an owner or executive.</b> One named person per business, with their email where one is
+                found. Costs $0.005 for each person found. Switched off, new runs bring back no owner name, so the export's owner
+                columns and the dialer's first and last name stay empty for those leads.
+              </span>
+            </label>
             <label style="display:flex;gap:10px;align-items:flex-start">
               <input type="hidden" name="handsFreeShown" value="1" />
               <input type="checkbox" name="handsFree" value="1" checked={settings.handsFree} style="margin-top:3px" />
@@ -239,6 +256,8 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
       enrichReviewsPerLead: str(form, "enrichReviewsPerLead") !== "" ? Number(str(form, "enrichReviewsPerLead")) : current.enrichReviewsPerLead,
       enrichMinReviews: str(form, "enrichMinReviews") !== "" ? Number(str(form, "enrichMinReviews")) : current.enrichMinReviews,
       // An unticked box is not sent, so the hidden field says the box was on the form.
+      enrichContacts: "enrichContactsShown" in form ? "enrichContacts" in form : current.enrichContacts,
+      enrichPeople: "enrichPeopleShown" in form ? "enrichPeople" in form : current.enrichPeople,
       handsFree: "handsFreeShown" in form ? "handsFree" in form : current.handsFree,
       autoApprove: "autoApproveShown" in form ? "autoApprove" in form : current.autoApprove,
       categoryCheck: "categoryCheckShown" in form ? "categoryCheck" in form : current.categoryCheck,

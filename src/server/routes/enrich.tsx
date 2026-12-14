@@ -17,6 +17,7 @@ import {
   listEnrichRuns,
   monthSpend,
   perLeadMaxUsd,
+  addOnsLine,
   startEnrichRun,
   usd,
 } from "../../enrich.js";
@@ -121,12 +122,12 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
         active="enrich"
         step="Step 4"
         crumb="Enrich"
-        sub="Adds Google rating and review details, a business email, Instagram and Facebook, and an owner or executive where one is found. Only leads that passed the duplicate check are looked up."
+        sub={`Adds Google rating and review details${settings.enrichContacts ? ", a business email, Instagram and Facebook" : ""}${settings.enrichPeople ? ", and an owner or executive where one is found" : ""}. Only leads that passed the duplicate check are looked up.`}
       >
         <div class="note">
           Each lead is looked up on Google Maps by its place ID, through Apify
           {settings.enrichReviewsPerLead > 0 ? `, and its ${settings.enrichReviewsPerLead} newest reviews are read` : ""}. This costs
-          money: up to {usd(perLead)} a lead, usually less.{" "}
+          money: up to {usd(perLead)} a lead, usually less. <span data-addons>{addOnsLine({ contacts: settings.enrichContacts, people: settings.enrichPeople })}.</span>{" "}
           {handsFree
             ? "Hands-free is on: runs start by themselves once VICIdial has been checked, and never go past the monthly limit."
             : "A run starts only after an admin approves it."}{" "}

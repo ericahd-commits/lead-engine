@@ -234,6 +234,8 @@ describe("the whole path through the pages", () => {
       enrichMaxPerLeadUsd: 0.012,
       enrichMonthlyCapUsd: 25,
       enrichReviewsPerLead: 0,
+      enrichContacts: true,
+      enrichPeople: true,
       enrichMinReviews: 9,
       autoApprove: true,
       categoryCheck: true,

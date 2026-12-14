@@ -19,6 +19,9 @@ const TIMEOUT_MS = 60_000;
 // A place can come back with a hundred reviews, so pages are small.
 const PAGE = 100;
 export const REVIEW_PRICE_USD = 0.0005;
+// The two contact add-ons, which Settings can switch off (price list read on 2 Dec 2026).
+export const CONTACTS_PRICE_USD = 0.002;
+export const PERSON_PRICE_USD = 0.005;
 const FIELDS = [
   "title", "address", "street", "city", "state", "postalCode", "phone", "phoneUnformatted", "website", "domain", "placeId",
   "totalScore", "reviewsCount", "reviewsDistribution", "categoryName", "permanentlyClosed", "searchString", "emails", "instagrams",
@@ -72,6 +75,8 @@ export async function startEnrichment(
   target: EnrichTarget,
   maxChargeUsd: number,
   reviewsPerPlace = 0,
+  // contacts: the business email and social links. people: one named owner or executive.
+  addOns: { contacts: boolean; people: boolean } = { contacts: true, people: true },
 ): Promise<{ runId: string; datasetId: string }> {
   const input = {
     ...(target.placeIds.length ? { placeIds: target.placeIds } : {}),
@@ -79,11 +84,10 @@ export async function startEnrichment(
     maxCrawledPlacesPerSearch: 1,
     language: "en",
     // Business email and social links, read from the business's own website.
-    scrapeContacts: true,
-    // One named person per business, owners and executives only.
-    maximumLeadsEnrichmentRecords: 1,
-    leadsEnrichmentDepartments: ["c_suite"],
-    verifyLeadsEnrichmentEmails: false,
+    scrapeContacts: addOns.contacts,
+    // One named person per business, owners and executives only. Switched off, none is asked for.
+    maximumLeadsEnrichmentRecords: addOns.people ? 1 : 0,
+    ...(addOns.people ? { leadsEnrichmentDepartments: ["c_suite"], verifyLeadsEnrichmentEmails: false } : {}),
     skipClosedPlaces: false,
     scrapePlaceDetailPage: false,
     includeWebResults: false,

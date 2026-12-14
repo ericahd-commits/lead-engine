@@ -35,6 +35,11 @@ const settingsSchema = z.object({
   // How many of each place's newest Google reviews enrichment reads, for the review columns of
   // the export (owner responses, recent and bad reviews). 0 reads none. Each review costs money.
   enrichReviewsPerLead: z.number().int().min(0).max(500),
+  // The two paid contact add-ons of a lookup (switches asked for by Ericah on 15 Dec 2026).
+  // enrichContacts: the business email, Facebook and Instagram, read from the business's website.
+  // enrichPeople: one named owner or executive, charged only when one is found.
+  enrichContacts: z.boolean(),
+  enrichPeople: z.boolean(),
   // A lead needs at least this many Google reviews to be enriched (asked for by Ericah on
   // 3 Dec 2026: 9 or more). A lead with fewer is rejected with that reason. 0 switches it off.
   enrichMinReviews: z.number().int().min(0).max(10000),
@@ -91,6 +96,9 @@ export const DEFAULT_SETTINGS: Settings = {
   // 0 since 4 Dec 2026: reading 100 reviews a lead made a run cost about five times as much
   // ($0.03 a lead against $0.006). An admin can turn it back on in Settings.
   enrichReviewsPerLead: 0,
+  // Both on, as every run was before the switches existed.
+  enrichContacts: true,
+  enrichPeople: true,
   enrichMinReviews: 9,
   // Off until an admin ticks it in Settings, so the first automatic spend is a person's choice.
   handsFree: false,

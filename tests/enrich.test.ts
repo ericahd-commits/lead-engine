@@ -3,7 +3,7 @@ import type { FetchLike } from "../src/adapters/octoparse.js";
 import { decideApproval, requestApproval } from "../src/approvals.js";
 import { startEnrichment } from "../src/adapters/apify.js";
 import { testConfig } from "../src/config.js";
-import { collectEnrichRun, countEligible, createEnrichRun, getEnrichRun, holdLowReviewLeads, judge, reviewRuleState, monthSpend, sameName, startEnrichRun } from "../src/enrich.js";
+import { collectEnrichRun, countEligible, createEnrichRun, getEnrichRun, holdLowReviewLeads, judge, reviewRuleState, monthSpend, sameName, startEnrichRun, describeEnrichRun, perLeadMaxUsd } from "../src/enrich.js";
 import { batchCsv, createBatch, getBatchLeads } from "../src/exports.js";
 import { approveEnrichRun, decideLeads, runExportStates } from "../src/reviews.js";
 import { createApp } from "../src/server/app.js";
@@ -186,6 +186,29 @@ describe("an enrichment run", () => {
     // A lead whose lookup returned another business is exported with its own details only.
     expect(csv).toContain("Echo Clinic,,,,");
     expect(csv).not.toContain("Totally Other Place");
+    await db.close();
+  });
+
+  it("leaves out the contact add-ons that are switched off in Settings, and counts a lead cheaper", async () => {
+    const { db, reviewer, admin } = await setup();
+    const full = { ...MANUAL, enrichMaxPerLeadUsd: 0.012 };
+    expect(perLeadMaxUsd(full)).toBeCloseTo(0.012);
+    expect(perLeadMaxUsd({ ...full, enrichPeople: false })).toBeCloseTo(0.007);
+    expect(perLeadMaxUsd({ ...full, enrichContacts: false, enrichPeople: false })).toBeCloseTo(0.005);
+    // Reviews are counted on top, whatever is switched off.
+    expect(perLeadMaxUsd({ ...full, enrichContacts: false, enrichPeople: false, enrichReviewsPerLead: 10 })).toBeCloseTo(0.01);
+
+    await saveSettings(db, { ...full, enrichContacts: false, enrichPeople: false }, admin.id);
+    const { runId } = await createEnrichRun(db, { user: reviewer, importId: null, limit: null });
+    // The admin sees what the run leaves out before approving it.
+    expect((await describeEnrichRun(db, runId)).estimate.contacts).toBe("No business email, social links or owner are read (both switched off in Settings)");
+    await approve(db, reviewer, admin, runId);
+    // Switched back on after the run was asked for: the run that was approved is the run that starts.
+    await saveSettings(db, full, admin.id);
+    const { fetchImpl, calls } = fakeApify(ITEMS);
+    await startEnrichRun(db, testConfig({ apifyApiToken: "apify_test" }), fetchImpl, { user: admin, runId });
+    expect(calls[0]!.body).toMatchObject({ scrapeContacts: false, maximumLeadsEnrichmentRecords: 0 });
+    expect(calls[0]!.body).not.toHaveProperty("leadsEnrichmentDepartments");
     await db.close();
   });
 
