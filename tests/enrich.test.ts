@@ -139,7 +139,7 @@ describe("an enrichment run", () => {
     await startEnrichRun(db, config, fetchImpl, { user: admin, runId });
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ method: "POST", auth: "Bearer apify_test" });
-    expect(calls[0]!.url).toContain("/acts/compass~crawler-google-places/runs?maxTotalChargeUsd=0.50");
+    expect(calls[0]!.url).toContain("/acts/compass~crawler-google-places/runs?maxTotalChargeUsd=0.50&memory=8192");
     // The duplicate (place C) is not sent. The lead with no place ID is searched by name and address.
     expect(calls[0]!.body).toMatchObject({
       placeIds: [ID("A"), ID("B"), ID("D")],

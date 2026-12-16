@@ -2,7 +2,7 @@ import type { FetchLike } from "./octoparse.js";
 
 // Apify, for enrichment only. One actor is used: the Google Maps Scraper (compass/crawler-google-places),
 // the same one the lead team ran by hand. Checked against the live account on 30 Nov 2026 (reads only):
-//   POST /v2/acts/{actor}/runs?maxTotalChargeUsd=  body = actor input -> { data: { id, status, defaultDatasetId } }
+//   POST /v2/acts/{actor}/runs?maxTotalChargeUsd=&memory=  body = actor input -> { data: { id, status, defaultDatasetId } }
 //   GET  /v2/actor-runs/{id}                        -> { data: { status, usageTotalUsd, defaultDatasetId } }
 //   GET  /v2/datasets/{id}/items?clean=1&offset=&limit=&fields= -> [item]
 // The actor is paid per event. On this account's plan a place costs $0.003, website contacts
@@ -15,6 +15,9 @@ export class ApifyError extends Error {}
 
 export const ENRICH_ACTOR = "compass~crawler-google-places";
 const BASE = "https://api.apify.com/v2";
+// The most this actor takes per run (its build says 1024 to 8192; read on 16 Dec 2026). Its own
+// guide names more memory as the way to a faster run; left out, a run gets 4096.
+export const RUN_MEMORY_MB = 8192;
 const TIMEOUT_MS = 60_000;
 // A place can come back with a hundred reviews, so pages are small.
 const PAGE = 100;
@@ -44,6 +47,10 @@ async function call(fetchImpl: FetchLike, token: string, path: string, post?: un
   }
   const text = await response.text();
   if (response.status === 401 || response.status === 403) throw new ApifyError("Apify refused the API token (APIFY_API_TOKEN).");
+  // 402 also covers the account's memory, shared by all runs going at once.
+  if (response.status === 402 && text.includes("actor-memory-limit-exceeded")) {
+    throw new ApifyError("Apify has no memory left for another run right now. Wait for a run that is going to finish, then start this one again.");
+  }
   if (response.status === 402) throw new ApifyError("Apify refused the run: the account's spending limit or balance does not cover it.");
   if (!response.ok) {
     // Apify says why in { error: { type, message } }; without it a refused run cannot be fixed
@@ -99,7 +106,7 @@ export async function startEnrichment(
     maxImages: 0,
     maxQuestions: 0,
   };
-  const answer = await call(fetchImpl, token, `/acts/${ENRICH_ACTOR}/runs?maxTotalChargeUsd=${maxChargeUsd.toFixed(2)}`, input);
+  const answer = await call(fetchImpl, token, `/acts/${ENRICH_ACTOR}/runs?maxTotalChargeUsd=${maxChargeUsd.toFixed(2)}&memory=${RUN_MEMORY_MB}`, input);
   const data = isRecord(answer) && isRecord(answer.data) ? answer.data : null;
   if (!data || typeof data.id !== "string" || typeof data.defaultDatasetId !== "string") {
     throw new ApifyError("Apify did not confirm that the run started.");
