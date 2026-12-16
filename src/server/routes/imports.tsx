@@ -4,6 +4,7 @@ import { many, one } from "../../db/db.js";
 import { startViciCheck } from "../../viciCheck.js";
 import { describeRunDelete } from "../../deletes.js";
 import { autoImport, createImport, getSuggestedMapping, ImportError, KEY_LABEL, processImport, rematchImport, type AutoNote, type RunSummary, type Searches } from "../../pipeline/importRun.js";
+import { setCategoryColumn } from "../../pipeline/categoryColumn.js";
 import { getKnownState } from "../../pipeline/known.js";
 import { FIELD_LABELS, HOW_LABEL, LEAD_FIELDS, type ColumnMapping } from "../../pipeline/mapping.js";
 import { loadSettings } from "../../settings.js";
@@ -424,6 +425,19 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const runId = idParam(c);
     await rematchImport(db, { runId, user: session.user });
     return ok(c, `/imports/${runId}`, "The leads of this import were removed. Match its columns below and import it again.");
+  });
+
+  // The category of leads that are already in, read again from another column of their file.
+  app.post("/imports/:id/category-column", async (c) => {
+    const session = need(c, "reviewer");
+    const runId = idParam(c);
+    const column = str(c.get("form"), "category_column");
+    const { filled, held } = await setCategoryColumn(db, { runId, column, user: session.user });
+    return ok(
+      c,
+      `/enrich?categories=${runId}#categories-${runId}`,
+      `The category is now read from the "${column}" column: ${count(filled)} lead(s) of import #${runId} got one.${held > 0 ? ` ${count(held)} were then held by the lead filters.` : ""}`,
+    );
   });
 
   app.post("/imports/:id/process", async (c) => {

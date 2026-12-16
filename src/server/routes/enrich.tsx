@@ -23,6 +23,7 @@ import {
   usd,
 } from "../../enrich.js";
 import { many } from "../../db/db.js";
+import { categoryState } from "../../pipeline/categoryColumn.js";
 import { loadSettings } from "../../settings.js";
 import { topicByKey, TOPICS } from "../../topics.js";
 import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
@@ -70,6 +71,55 @@ type Discarded = { lead_id: number; business_name: string | null; outcome: strin
 // What the "No category in the file" box sends: an empty value would be dropped from the form.
 const NO_CATEGORY = "__none__";
 
+// Shown on a scrape whose leads have no category: which column of its file says what each is.
+function CategoryPick({ state, runId, canChange }: { state: (NonNullable<Awaited<ReturnType<typeof categoryState>>> & { mostlyEmpty: boolean }) | undefined; runId: number; canChange: boolean }) {
+  if (!state) return null;
+  const other = state.choices.filter((item) => item.header !== state.current);
+  const picker =
+    canChange && other.length > 0 ? (
+      <div class="row" style="align-items:flex-end">
+        <label>
+          Column that says what each business is
+          <select name="category_column">
+            <option value="">Pick a column</option>
+            {other.map((item) => (
+              <option value={item.header} selected={state.mostlyEmpty && item.header === state.suggested}>
+                {item.header}: {item.samples.join(", ")}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div class="fit">
+          <button class="btn" type="submit" formaction={`/imports/${runId}/category-column`} formnovalidate>
+            Use this column
+          </button>
+        </div>
+      </div>
+    ) : null;
+  if (!state.mostlyEmpty) {
+    return (
+      <details class="small" data-category-pick={String(runId)}>
+        <summary style="cursor:pointer">The category is read from the "{state.current}" column, picked by hand.{picker ? " Wrong column?" : ""}</summary>
+        {picker}
+      </details>
+    );
+  }
+  return (
+    <div class="note warn" style="display:grid;gap:8px;margin:6px 0 0" data-category-pick={String(runId)}>
+      <span>
+        <b>The app does not know what kind of business these leads are.</b>{" "}
+        {state.current ? `The column it reads the category from, "${state.current}", is empty for most of them.` : "No column of this file was read as the category."}{" "}
+        {other.length === 0
+          ? "The file has no other column to read it from."
+          : state.suggested && state.suggested !== state.current
+            ? `The "${state.suggested}" column looks like it. Use it and the categories are listed here to tick; nothing is spent.`
+            : "None of its other columns looks like one. If you know which it is, pick it here. Otherwise Google's own category comes with enrichment, and the export is sorted by that."}
+      </span>
+      {picker}
+    </div>
+  );
+}
+
 export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps): void {
   const http: FetchLike = fetchImpl ?? ((url, init) => fetch(url, init));
 
@@ -114,6 +164,17 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
         return { scrape, rows, folded: all.length - rows.length, small: fold ? all.filter((item) => item.n < FEW) : [] };
       })
       .filter((table) => table.rows.length + table.folded > 0);
+    // A scrape whose waiting leads mostly have no category cannot be picked from by category. Its
+    // file may still hold one under another name, so a person can point at the column.
+    // After that the choice stays changeable here, in case it was the wrong one.
+    const categoryPicks = new Map<number, NonNullable<Awaited<ReturnType<typeof categoryState>>> & { mostlyEmpty: boolean }>();
+    const pickedRuns = new Set((await many<{ id: number }>(db, "SELECT id FROM runs WHERE params_json->>'categoryPicked' = 'true'")).map((row) => row.id));
+    for (const { scrape } of categoryTables) {
+      const without = categories.find((item) => item.runId === scrape.id && !item.key)?.n ?? 0;
+      const mostlyEmpty = without * 2 >= scrape.n;
+      const state = mostlyEmpty || pickedRuns.has(scrape.id) ? await categoryState(db, scrape.id) : null;
+      if (state) categoryPicks.set(scrape.id, { ...state, mostlyEmpty });
+    }
     // For each scrape: how many of its rows were taken out when it was imported because an
     // earlier file already had the same business (asked on 7 Dec 2026: how to know two files
     // were checked against each other), and whether a delete of it is waiting for an admin.
@@ -325,6 +386,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                   ) : null}
                 </div>
               ) : null}
+              <CategoryPick state={categoryPicks.get(scrape.id)} runId={scrape.id} canChange={can(session, "reviewer")} />
             </div>
             <div class="scroll">
               <table>

@@ -2,12 +2,14 @@ import { logAudit, type Actor } from "../audit.js";
 import { many, one, type Db } from "../db/db.js";
 import { applyFilters } from "../filters.js";
 import { loadSettings, type DedupeKey, type Settings } from "../settings.js";
+import { categoryColumnsOf } from "./categoryColumn.js";
 import { parseCsv } from "./csv.js";
+import { ImportError } from "./errors.js";
 import { getKnownState, KNOWN_STATUS, knownReason, phonesKnown, type KnownHit } from "./known.js";
 import { autoMatch, cleanMapping, type AutoMatch, type ColumnMapping, type LeadField, type MatchHow } from "./mapping.js";
 import { cleanText, nameCityKey, normalizeDomain, normalizeEmail, normalizePhone, streetOnly, usStateCode, zipFromAddress } from "./normalize.js";
 
-export class ImportError extends Error {}
+export { ImportError };
 
 export type RunSummary = {
   total: number;
@@ -119,7 +121,19 @@ export async function getSuggestedMapping(db: Db, runId: number): Promise<{ head
   const headers = run.params_json.headers ?? [];
   const rows = (await many<{ payload_json: Record<string, string> }>(db, "SELECT payload_json FROM raw_records WHERE run_id = $1 ORDER BY row_number LIMIT $2", [runId, ROWS_LOOKED_AT])).map((row) => row.payload_json);
   const settings = await loadSettings(db);
-  return { headers, ...autoMatch(headers, rows, { saved: run.config_json.mapping, required: settings.requiredFields, country: settings.defaultCountry }) };
+  const match = autoMatch(headers, rows, { saved: run.config_json.mapping, required: settings.requiredFields, country: settings.defaultCountry });
+  // No column is called a category: one that holds categories is taken, whatever its name.
+  if (!match.mapping.category) {
+    const { suggested } = await categoryColumnsOf(db, runId, headers, Object.values(match.mapping).filter(Boolean));
+    if (suggested) {
+      match.mapping.category = suggested;
+      match.how.category = "values";
+      // "Last time's category column is not in this file" is no longer a question.
+      const missing = run.config_json.mapping?.category;
+      if (missing) match.doubts = match.doubts.filter((doubt) => !doubt.startsWith(`Last time this source's "${missing}" column gave the category.`));
+    }
+  }
+  return { headers, ...match };
 }
 
 type Candidate = {
