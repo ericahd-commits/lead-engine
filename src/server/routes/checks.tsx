@@ -4,7 +4,7 @@ import { many } from "../../db/db.js";
 import { getDncState } from "../../pipeline/dnc.js";
 import { getKnownState, KNOWN_KINDS, KNOWN_LABEL, type KnownKind } from "../../pipeline/known.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
-import { applyFilters } from "../../filters.js";
+import { applyFilters, filterState } from "../../filters.js";
 import { countEligible, holdLowReviewLeads, reviewRuleState } from "../../enrich.js";
 import { loadSettings } from "../../settings.js";
 import { getViciState, startViciCheck, viciCounts } from "../../viciCheck.js";
@@ -159,6 +159,9 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
       askedRun === "all" ? null : (files.find((file) => file.id === Number(askedRun))?.id ?? files.find((file) => file.id === checkingRun)?.id ?? files[0]?.id ?? null);
     const shown = shownRun === null ? vici : await viciCounts(db, shownRun);
     const reviewRule = await reviewRuleState(db, shownRun);
+    const filters = await filterState(db, shownRun);
+    const words = settings.blockedWords;
+    const heldLink = (why: "brand" | "word") => `/not-eligible?why=${why}${shownRun === null ? "" : `&run=${shownRun}`}`;
     const fileName = (name: string) => name.replace(/^Octoparse: /, "");
     // Why a file shows nothing to look up (asked on 7 Dec 2026: a file pulled a second time
     // showed four zeros and no reason). Only leads in review are looked up, so the page says
@@ -167,6 +170,7 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
       duplicate: "duplicate",
       invalid: "invalid (no usable phone number)",
       rejected: "rejected or set aside",
+      held: "held by the lead filters",
       in_vici: "already in VICIdial",
       in_close: "already in Close",
       blocked_dnc: "on a do-not-call list",
@@ -177,7 +181,7 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
     const idle =
       shownRun !== null && shown.waiting === 0
         ? {
-            statuses: await many<{ status: string; n: number }>(db, "SELECT status, count(*)::int AS n FROM leads WHERE run_id = $1 GROUP BY status ORDER BY 2 DESC", [shownRun]),
+            statuses: await many<{ status: string; n: number }>(db, "SELECT CASE WHEN status = 'rejected' AND filter_hold IS NOT NULL THEN 'held' ELSE status END AS status, count(*)::int AS n FROM leads WHERE run_id = $1 GROUP BY 1 ORDER BY 2 DESC", [shownRun]),
             dupesOf: await many<{ id: number; name: string; n: number }>(
               db,
               `SELECT o.run_id AS id, s.name, count(DISTINCT d.id)::int AS n
@@ -229,8 +233,8 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
         step="Step 3"
         sub={
           anyPanel
-            ? "Leads are checked by phone number: looked up live in VICIdial, and matched against the files you upload here (each file is a snapshot as of the day it was exported). They are also checked for enough Google reviews."
-            : "Leads are checked by phone number, looked up live in VICIdial, and for enough Google reviews."
+            ? "Leads are checked by phone number: looked up live in VICIdial, and matched against the files you upload here (each file is a snapshot as of the day it was exported). They also go through the lead filters, and are checked for enough Google reviews."
+            : "Leads go through the lead filters, are looked up by phone number live in VICIdial, and are checked for enough Google reviews."
         }
       >
         {can(session, "reviewer") ? (
@@ -240,7 +244,7 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
               {vici.running ? "Checks are running" : "Run every check again"}
             </button>
             <span class="muted small fill" style="text-wrap:pretty;max-width:none">
-              Optional, both run by themselves. Rejects leads with too few reviews, then{" "}
+              Optional, they all run by themselves. Runs the lead filters, rejects leads with too few reviews, then{" "}
               {!vici.connected
                 ? "would look leads up in VICIdial, once it is connected."
                 : vici.running
@@ -273,6 +277,36 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
             </noscript>
           </form>
         ) : null}
+        <div class="card" style="display:grid;gap:12px" data-lead-filters>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+            <h2 style="margin:0">Lead filters</h2>
+            <a class="small" href="/filters">
+              See the rules
+            </a>
+          </div>
+          <div class="tiles">
+            <div>
+              <span>Passed the filters</span>
+              <strong>{count(filters.passed)}</strong>
+            </div>
+            <div>
+              <span>Franchise or corporate, held</span>
+              <strong>{filters.brand > 0 ? <a href={heldLink("brand")}>{count(filters.brand)}</a> : "0"}</strong>
+            </div>
+            <div>
+              <span>{words.length > 0 && words.length <= 3 ? `Mentions ${words.join(" or ")}, held` : "Mentions a blocked word, held"}</span>
+              <strong>{filters.word > 0 ? <a href={heldLink("word")}>{count(filters.word)}</a> : "0"}</strong>
+            </div>
+            <div>
+              <span title="Leads in an enrichment run or a batch that is being loaded are filtered when that has finished.">Still to filter</span>
+              <strong>{count(filters.waiting)}</strong>
+            </div>
+          </div>
+          <span class="muted small">
+            These run first, right after the import. Held leads are not looked up in VICIdial and not enriched. Duplicates and invalid rows are
+            not counted here.
+          </span>
+        </div>
         <div class="card" style="display:grid;gap:12px">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
             <h2 style="margin:0">VICIdial, checked live</h2>

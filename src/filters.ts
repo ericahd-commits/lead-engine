@@ -200,6 +200,27 @@ export async function heldCounts(db: Db): Promise<{ brands: Map<number, number>;
   };
 }
 
+export type FilterState = { passed: number; brand: number; word: number; waiting: number };
+
+/**
+ * The filters as the Checks page shows them, for one import or for all. passed: judged and not
+ * held. waiting: can still move but was not judged yet. Duplicates and invalid rows are in
+ * neither, because the filters never look at them.
+ */
+export async function filterState(db: Db, runId: number | null = null): Promise<FilterState> {
+  const row = await one<FilterState>(
+    db,
+    `SELECT (count(*) FILTER (WHERE x.filter_key IS NOT NULL AND NOT x.held))::int AS passed,
+            (count(*) FILTER (WHERE x.held AND x.filter_hold = 'brand'))::int AS brand,
+            (count(*) FILTER (WHERE x.held AND x.filter_hold = 'word'))::int AS word,
+            (count(*) FILTER (WHERE x.filter_key IS NULL AND x.status IN ('in_review', 'approved')))::int AS waiting
+       FROM (SELECT l.status, l.filter_key, l.filter_hold, (l.status = 'rejected' AND l.filter_hold IS NOT NULL) AS held
+               FROM leads l WHERE $1::int IS NULL OR l.run_id = $1::int) x`,
+    [runId],
+  );
+  return row ?? { passed: 0, brand: 0, word: 0, waiting: 0 };
+}
+
 const isKind = (value: string): value is Kind => KINDS.some(([key]) => key === value);
 const isDecision = (value: string): value is BrandDecision => DECISIONS.some(([key]) => key === value);
 

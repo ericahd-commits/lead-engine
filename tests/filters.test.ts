@@ -179,6 +179,14 @@ describe("the Lead filters page", () => {
     expect(onlyOne).not.toContain("Cliffs of Id");
     expect(onlyOne).toContain("Not this brand, let it through");
 
+    // The Checks page counts them for the file shown, with links to the held leads.
+    const checks = (await (await admin.get("/checks")).text()).replace(/\s+/g, " ");
+    const tile = (label: string) => new RegExp(`<span[^>]*>${label}</span> ?<strong>(.*?)</strong>`).exec(checks)?.[1];
+    expect(tile("Passed the filters")).toBe("2");
+    expect(tile("Franchise or corporate, held")).toBe('<a href="/not-eligible?why=brand&amp;run=1">2</a>');
+    expect(tile("Mentions holistic or reiki, held")).toBe('<a href="/not-eligible?why=word&amp;run=1">2</a>');
+    expect(tile("Still to filter")).toBe("0");
+
     const brand = (await loadBrands(db))[0]!;
     const saved = await admin.post(`/filters/brands/${brand.id}`, { decision: "approved", kind: brand.kind, names: brand.names, sites: brand.sites });
     expect(decodeURIComponent(saved.headers.get("location")!.replace(/\+/g, " "))).toContain("Planet Fitness saved. 1 lead(s) were released and go on as usual.");
