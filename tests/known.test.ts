@@ -6,7 +6,7 @@ import { uploadDncList } from "../src/pipeline/dnc.js";
 import { extractKnownNumbers, uploadKnownList } from "../src/pipeline/known.js";
 import { decideLeads } from "../src/reviews.js";
 import { createApp } from "../src/server/app.js";
-import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
+import { addUser, freshDb, importCsv, leadStatuses, oneBatch } from "./helpers.js";
 
 const config = testConfig();
 const THREE = "Name,Phone\nAlpha Gym,937-555-0101\nBeta Spa,937-555-0102\nGamma Salon,937-555-0103\n";
@@ -60,6 +60,7 @@ describe("leads that already exist elsewhere", () => {
     const user = await addUser(db, "Rita", "reviewer");
     const { runId } = await importCsv(db, user, THREE);
     await decideLeads(db, { user, leadIds: [1, 2, 3], decision: "approve", reason: null });
+    await oneBatch(db);
     const { batchId } = await createBatch(db, { user, name: "Week 48", targetRef: null, runId: null });
 
     const result = await uploadKnownList(db, { user, ...upload("vici", "Fresh export", "phone\n937-555-0102\n") });

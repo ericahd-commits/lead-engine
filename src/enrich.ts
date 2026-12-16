@@ -3,6 +3,7 @@ import type { FetchLike } from "./adapters/octoparse.js";
 import { logAudit } from "./audit.js";
 import type { Config } from "./config.js";
 import { many, one, type Db } from "./db/db.js";
+import { applyFilters } from "./filters.js";
 import { assertApproved, snapshotHash } from "./gate.js";
 import { normalizeDomain, normalizeEmail, normalizePhone } from "./pipeline/normalize.js";
 import { loadSettings, type Settings } from "./settings.js";
@@ -337,7 +338,9 @@ export async function createEnrichRun(
   input: { user: User; importId: number | null; limit: number | null; kind?: string | null; categories?: string[] | null; setAsideOthers?: boolean; auto?: boolean },
 ): Promise<{ runId: number; leads: number; maxCostUsd: number; setAside: number }> {
   const settings = await loadSettings(db);
-  // Leads with too few reviews leave the queue first, so the run is not made of them.
+  // Held brands, blocked words and leads with too few reviews leave the queue first, so the run
+  // is not made of them.
+  await applyFilters(db);
   await holdLowReviewLeads(db);
   const limit = input.limit && input.limit > 0 ? Math.min(input.limit, 5000) : 5000;
   const topic = input.kind ? topicByKey(input.kind) : null;

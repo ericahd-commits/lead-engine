@@ -10,6 +10,7 @@ import type { Config } from "../config.js";
 import type { Db } from "../db/db.js";
 import { DeleteError } from "../deletes.js";
 import { ExportError } from "../exports.js";
+import { FilterError } from "../filters.js";
 import { GateError } from "../gate.js";
 import { CsvError } from "../pipeline/csv.js";
 import { DncError } from "../pipeline/dnc.js";
@@ -96,7 +97,7 @@ export function ok(c: Ctx, path: string, message: string): Response {
 // Mistakes a person can fix (a bad file, a missing reason, an action that is not allowed yet).
 // They go back to the page they came from with the message; anything else is a real error.
 export function isUserError(error: unknown): boolean {
-  return [ApifyError, EnrichError, ApprovalError, AuthError, DeleteError, ExportError, GateError, CsvError, DncError, ImportError, KnownError, OctoparseError, ReviewError].some(
+  return [ApifyError, EnrichError, ApprovalError, AuthError, DeleteError, ExportError, FilterError, GateError, CsvError, DncError, ImportError, KnownError, OctoparseError, ReviewError].some(
     (type) => error instanceof type,
   );
 }

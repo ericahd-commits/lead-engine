@@ -3,6 +3,7 @@ import { ApifyError, getEnrichmentRun, type EnrichRunState } from "../../adapter
 import { ApprovalError, requestApproval } from "../../approvals.js";
 import { createBatch, ExportError } from "../../exports.js";
 import { approveEnrichRun, runExportStates } from "../../reviews.js";
+import { sendForApproval } from "./exports.js";
 import {
   cancelEnrichRun,
   collectEnrichRun,
@@ -747,20 +748,9 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
       if (!(error instanceof ExportError)) throw error;
       return ok(c, "/enrich", `No lead of run #${runId} was left to put into a batch.${left}`);
     }
-    const split = batch.other ? ` ${count(batch.other.leadCount)} lead(s) that are not ${batch.other.label} related were put into batch #${batch.other.batchId}, which waits as a draft.` : "";
-    if (batch.offTopic) {
-      return c.redirect(
-        withMessage(`/exports/${batch.batchId}`, "err", `${count(done.approved)} lead(s) approved, but none of the ${count(batch.leadCount)} in the batch passed the category check, so it was not sent for approval. Look at them here first.${left}`),
-        303,
-      );
-    }
-    try {
-      await requestApproval(db, { user: session.user, subjectType: "export_batch", subjectId: batch.batchId, note: `Approved from the Enrich page (run #${runId}).` });
-    } catch (error) {
-      if (!(error instanceof ApprovalError) && !(error instanceof ExportError)) throw error;
-      return c.redirect(withMessage(`/exports/${batch.batchId}`, "err", `Batch made with ${count(batch.leadCount)} lead(s), but approval was not requested: ${error.message}${split}${left}`), 303);
-    }
-    return ok(c, `/exports/${batch.batchId}`, `${count(done.approved)} lead(s) approved. Batch made with ${count(batch.leadCount)} lead(s) and sent to an admin; nothing goes to VICIdial before that approval.${split}${left}`);
+    const asked = await sendForApproval(db, session.user, batch.batches, `Approved from the Enrich page (run #${runId}).`);
+    const text = `${count(done.approved)} lead(s) approved. ${asked.text}${left}`;
+    return asked.sent > 0 ? ok(c, batch.batches.length > 1 ? "/exports" : `/exports/${batch.batchId}`, text) : c.redirect(withMessage(`/exports/${batch.batchId}`, "err", text), 303);
   });
 
   // For a run that was approved but could not be started (Apify was unreachable, for example).

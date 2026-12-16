@@ -7,7 +7,8 @@ import { getDncState, phonesOnDnc } from "./pipeline/dnc.js";
 import type { GoogleFacts } from "./enrich.js";
 import { splitPhone } from "./pipeline/normalize.js";
 import { loadSettings } from "./settings.js";
-import { judgeTopic, topicFor } from "./topics.js";
+import { applyFilters, brandOf, loadBrands } from "./filters.js";
+import { groupOf, GROUPS, hasCategory, type GroupKey } from "./topics.js";
 
 export class ExportError extends Error {}
 
@@ -24,11 +25,23 @@ export type BatchRow = {
   approved_by: number | null;
   approved_at: Date | null;
   result_json: Record<string, unknown> | null;
-  topic_json: BatchTopic | null;
+  topic_json: BatchTopic | BatchGroup | null;
   created_at: Date;
 };
 
-// What the category check found when the batch was made (see topics.ts).
+// How the batch was sorted when it was made (see groupOf in topics.ts).
+export type BatchGroup = {
+  group: GroupKey;
+  groupName: string;
+  // Leads with no category anywhere, which went with the industry their scrape was looking for.
+  unknown: number;
+  // The other batches made from the same leads.
+  siblings: { batchId: number; groupName: string; leads: number }[];
+  // The categories in this batch, most frequent first.
+  categories: { category: string; leads: number }[];
+};
+
+// Batches from before 16 Dec 2026: one main batch, and one of the leads that did not fit the scrape.
 export type BatchTopic = {
   label: string;
   // True for the batch that holds the leads that are NOT that kind of business.
@@ -59,6 +72,7 @@ export type BatchLead = {
   country: string | null;
   category: string | null;
   status: string;
+  status_reason?: string | null;
   dnc_checked_at: Date | null;
   source_name: string;
   // Filled when an enrichment run looked the lead up.
@@ -86,7 +100,7 @@ export async function getBatchLeads(db: Db, batchId: number): Promise<BatchLead[
   return await many<BatchLead>(
     db,
     `SELECT l.id, l.business_name, l.phone_e164, l.place_id, l.website, l.website_domain, l.email, l.owner_name, l.address,
-            l.city, l.region, l.postal_code, l.country, l.category, l.status, l.dnc_checked_at, s.name AS source_name,
+            l.city, l.region, l.postal_code, l.country, l.category, l.status, l.status_reason, l.dnc_checked_at, s.name AS source_name,
             e.outcome AS enrich_outcome, e.business_email, e.instagram, e.facebook, e.rating, e.reviews_count,
             e.permanently_closed, e.contact_name, e.contact_title, e.contact_email, e.contact_linkedin, e.google_json
      FROM export_batch_leads b
@@ -115,102 +129,82 @@ export async function waitingByScrape(db: Db): Promise<WaitingScrape[]> {
   );
 }
 
-// Puts every approved lead that is not already in another batch into a new draft batch. With
-// runId, only the leads of that scrape; with enrichRunId, only the leads of that enrichment run.
+export type MadeBatch = { batchId: number; group: GroupKey | null; groupName: string; leadCount: number; draft: boolean };
+
+// Puts every approved lead that is not already in another batch into new draft batches, one for
+// each industry found (Alonso's VICIdial lists, 16 Dec 2026), so each can be loaded into its own
+// list. With runId, only the leads of that scrape; with enrichRunId, only the leads of that
+// enrichment run. Switched off in Settings (categoryCheck), everything goes into one batch.
+// draft: leads that fit no industry. Their batch is not sent for approval by itself.
 export async function createBatch(
   db: Db,
   input: { user: User; name: string; targetRef: string | null; runId: number | null; enrichRunId?: number | null },
-): Promise<{ batchId: number; leadCount: number; offTopic: boolean; other: { batchId: number; leadCount: number; label: string } | null }> {
+): Promise<{ batchId: number; leadCount: number; batches: MadeBatch[] }> {
   const name = input.name.replace(/\s+/g, " ").trim();
   if (!name) throw new ExportError("Give the batch a name.");
 
   return await db.tx(async (tx) => {
-    const batch = await one<{ id: number }>(
+    // A lead approved before a rule was made or changed does not get through.
+    await applyFilters(tx);
+    const leads = await many<{ id: number; business_name: string | null; category: string | null; website: string | null; website_domain: string | null; filter_ok: boolean; google_category: string | null; google_website: string | null; google_title: string | null; source_name: string }>(
       tx,
-      `INSERT INTO export_batches (name, target, target_ref, status, created_by)
-       VALUES ($1, 'csv', $2, 'draft', $3) RETURNING id`,
-      [name, input.targetRef?.trim() || null, input.user.id],
-    );
-    const batchId = batch!.id;
-    const added = await many<{ lead_id: number }>(
-      tx,
-      `INSERT INTO export_batch_leads (batch_id, lead_id)
-       SELECT $1, l.id FROM leads l
-       WHERE l.status = 'approved'
-         AND ($2::int IS NULL OR l.run_id = $2::int)
-         AND ($3::int IS NULL OR EXISTS (SELECT 1 FROM enrich_run_leads x WHERE x.run_id = $3::int AND x.lead_id = l.id))
-         AND NOT EXISTS (
-           SELECT 1 FROM export_batch_leads b JOIN export_batches e ON e.id = b.batch_id
-           WHERE b.lead_id = l.id AND e.status <> 'failed')
-       RETURNING lead_id`,
-      [batchId, input.runId, input.enrichRunId ?? null],
-    );
-    if (added.length === 0) {
-      throw new ExportError("There are no approved leads waiting to be exported.");
-    }
-    await logAudit(tx, input.user, "export.batch_created", `export_batch:${batchId}`, { name, leads: added.length });
-
-    // The category check: leads that are not the kind of business their scrape was looking for
-    // go into a batch of their own, so the main file holds only what was asked for.
-    if (!(await loadSettings(tx)).categoryCheck) return { batchId, leadCount: added.length, offTopic: false, other: null };
-    const facts = await many<{ id: number; business_name: string | null; category: string | null; google_category: string | null; source_name: string }>(
-      tx,
-      `SELECT l.id, l.business_name, l.category, e.google_json->>'category' AS google_category, s.name AS source_name
-         FROM export_batch_leads b JOIN leads l ON l.id = b.lead_id
-         JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
+      `SELECT l.id, l.business_name, l.category, l.website, l.website_domain, l.filter_ok, s.name AS source_name,
+              e.google_json->>'category' AS google_category, e.google_json->>'website' AS google_website, e.google_json->>'title' AS google_title
+         FROM leads l JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
          LEFT JOIN lead_enrichment e ON e.lead_id = l.id
-        WHERE b.batch_id = $1`,
-      [batchId],
+       WHERE l.status = 'approved'
+         AND ($1::int IS NULL OR l.run_id = $1::int)
+         AND ($2::int IS NULL OR EXISTS (SELECT 1 FROM enrich_run_leads x WHERE x.run_id = $2::int AND x.lead_id = l.id))
+         AND NOT EXISTS (
+           SELECT 1 FROM export_batch_leads b JOIN export_batches o ON o.id = b.batch_id
+           WHERE b.lead_id = l.id AND o.status <> 'failed')
+       ORDER BY l.id`,
+      [input.runId, input.enrichRunId ?? null],
     );
-    let label = "";
-    let checked = 0;
-    let unknown = 0;
-    const off: number[] = [];
-    const offCategories = new Map<string, number>();
-    for (const lead of facts) {
-      const topic = topicFor(lead.source_name);
-      if (!topic) continue;
-      label = label && label !== topic.label ? "on topic" : topic.label;
-      const verdict = judgeTopic(topic, { categories: [lead.google_category, lead.category], name: lead.business_name });
-      if (verdict === "unknown") unknown += 1;
-      else checked += 1;
-      if (verdict === "off") {
-        off.push(lead.id);
+    if (leads.length === 0) throw new ExportError("There are no approved leads waiting to be exported.");
+
+    const split = (await loadSettings(tx)).categoryCheck;
+    const brands = split ? await loadBrands(tx) : [];
+    const groups = new Map<GroupKey | null, typeof leads>();
+    for (const lead of leads) {
+      const brand = split && !lead.filter_ok && brandOf(brands, { names: [lead.business_name, lead.google_title], categories: [], sites: [lead.website, lead.website_domain, lead.google_website] });
+      const key = !split ? null : brand ? "brand" : groupOf({ categories: [lead.google_category, lead.category], name: lead.business_name, source: lead.source_name });
+      groups.set(key, [...(groups.get(key) ?? []), lead]);
+    }
+
+    const batches: MadeBatch[] = [];
+    const order: { key: GroupKey | null; name: string }[] = split ? GROUPS : [{ key: null, name: "" }];
+    for (const group of order) {
+      const members = groups.get(group.key);
+      if (!members) continue;
+      const batch = await one<{ id: number }>(
+        tx,
+        `INSERT INTO export_batches (name, target, target_ref, status, created_by)
+         VALUES ($1, 'csv', $2, 'draft', $3) RETURNING id`,
+        [group.key ? `${name} · ${group.name}` : name, input.targetRef?.trim() || null, input.user.id],
+      );
+      await tx.query("INSERT INTO export_batch_leads (batch_id, lead_id) SELECT $1, x::int FROM jsonb_array_elements_text($2::jsonb) AS x", [batch!.id, JSON.stringify(members.map((lead) => lead.id))]);
+      batches.push({ batchId: batch!.id, group: group.key, groupName: group.name, leadCount: members.length, draft: group.key === "other" });
+      await logAudit(tx, input.user, "export.batch_created", `export_batch:${batch!.id}`, { name, leads: members.length, group: group.key });
+    }
+    for (const batch of batches) {
+      if (!batch.group) continue;
+      const members = groups.get(batch.group)!;
+      const categories = new Map<string, number>();
+      for (const lead of members) {
         const category = (lead.google_category || lead.category || "").trim();
-        offCategories.set(category, (offCategories.get(category) ?? 0) + 1);
+        categories.set(category, (categories.get(category) ?? 0) + 1);
       }
+      const note: BatchGroup = {
+        group: batch.group,
+        groupName: batch.groupName,
+        unknown: members.filter((lead) => !hasCategory([lead.google_category, lead.category])).length,
+        siblings: batches.filter((other) => other !== batch).map((other) => ({ batchId: other.batchId, groupName: other.groupName, leads: other.leadCount })),
+        categories: [...categories].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).map(([category, count]) => ({ category, leads: count })),
+      };
+      await tx.query("UPDATE export_batches SET topic_json = $2::jsonb WHERE id = $1", [batch.batchId, JSON.stringify(note)]);
     }
-    if (!label) return { batchId, leadCount: added.length, offTopic: false, other: null };
-    const categories = [...offCategories].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([category, leads]) => ({ category, leads }));
-    const note = (topic: BatchTopic) => JSON.stringify(topic);
-    if (off.length === 0) {
-      await tx.query("UPDATE export_batches SET topic_json = $2::jsonb WHERE id = $1", [batchId, note({ label, offTopic: false, checked, unknown, moved: 0, otherBatchId: null, categories: [] })]);
-      return { batchId, leadCount: added.length, offTopic: false, other: null };
-    }
-    const otherName = label === "on topic" ? `${name} (other categories)` : `${name} (not ${label} related)`;
-    if (off.length === added.length) {
-      // Nothing is left for a main batch: this batch is the "other" one.
-      await tx.query("UPDATE export_batches SET name = $2, topic_json = $3::jsonb WHERE id = $1", [
-        batchId,
-        otherName,
-        note({ label, offTopic: true, checked, unknown: 0, moved: off.length, otherBatchId: null, categories }),
-      ]);
-      await logAudit(tx, input.user, "export.category_check", `export_batch:${batchId}`, { label, checked, offTopic: off.length, allOffTopic: true });
-      return { batchId, leadCount: added.length, offTopic: true, other: null };
-    }
-    const other = await one<{ id: number }>(
-      tx,
-      `INSERT INTO export_batches (name, target, target_ref, status, created_by, topic_json)
-       VALUES ($1, 'csv', $2, 'draft', $3, $4::jsonb) RETURNING id`,
-      [otherName, input.targetRef?.trim() || null, input.user.id, note({ label, offTopic: true, checked: off.length, unknown: 0, moved: off.length, otherBatchId: batchId, categories })],
-    );
-    await tx.query("UPDATE export_batch_leads SET batch_id = $2 WHERE batch_id = $1 AND lead_id = ANY($3::int[])", [batchId, other!.id, off]);
-    await tx.query("UPDATE export_batches SET topic_json = $2::jsonb WHERE id = $1", [
-      batchId,
-      note({ label, offTopic: false, checked: checked - off.length, unknown, moved: off.length, otherBatchId: other!.id, categories }),
-    ]);
-    await logAudit(tx, input.user, "export.category_check", `export_batch:${batchId}`, { label, checked, offTopic: off.length, otherBatchId: other!.id, leads: off });
-    return { batchId, leadCount: added.length - off.length, offTopic: false, other: { batchId: other!.id, leadCount: off.length, label } };
+    return { batchId: batches[0]!.batchId, leadCount: batches[0]!.leadCount, batches };
   });
 }
 
@@ -252,7 +246,7 @@ export async function checkBatch(db: Db, batchId: number, options: { recheck?: b
       if (list) {
         ineligible.push({ leadId: lead.id, name: lead.business_name, reason: `Phone is on the DNC list "${list}"` });
       } else if (lead.status !== "approved" && !(batch.status === "done" && lead.status === "exported")) {
-        ineligible.push({ leadId: lead.id, name: lead.business_name, reason: `Lead is now "${lead.status}", not approved` });
+        ineligible.push({ leadId: lead.id, name: lead.business_name, reason: `Lead is now "${lead.status}", not approved${lead.status_reason ? `. ${lead.status_reason}` : ""}` });
       }
     }
   }

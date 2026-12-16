@@ -16,6 +16,7 @@ import { registerCheckRoutes } from "./routes/checks.js";
 import { registerDncRoutes } from "./routes/dnc.js";
 import { registerEnrichRoutes } from "./routes/enrich.js";
 import { registerExportRoutes } from "./routes/exports.js";
+import { registerFilterRoutes } from "./routes/filters.js";
 import { registerImportRoutes } from "./routes/imports.js";
 import { registerKnownRoutes } from "./routes/known.js";
 import { registerNotFitRoutes } from "./routes/notFit.js";
@@ -264,7 +265,7 @@ export function createApp(deps: Deps): Hono<Env> {
     const stages: { step: string; n: number; label: string; sub: string; href: string }[] = [
       { step: "Imported", n: total, label: "All leads", sub: `From ${count(files?.count ?? 0)} file(s)`, href: "/leads?tab=all" },
       { step: "Held back", n: held, label: "Not sent to review", sub: "Duplicates, already in VICIdial or Close, DNC, invalid", href: "/leads?tab=held" },
-      { step: "Waiting", n: by("in_review"), label: settings.autoApprove ? "Waiting for checks and enrichment" : "In review", sub: `${count(needsInfo)} need info · ${count(by("rejected"))} rejected so far`, href: "/leads" },
+      { step: "Waiting", n: by("in_review"), label: settings.autoApprove ? "Waiting for checks and enrichment" : "In review", sub: `${count(needsInfo)} need info · ${count(by("rejected"))} rejected or held so far`, href: "/leads" },
       { step: "Step 5", n: by("approved"), label: "Approved", sub: "Not exported yet", href: "/exports" },
       { step: "Done", n: by("exported"), label: "Exported", sub: "Downloaded as CSV", href: "/leads?status=exported" },
     ];
@@ -399,6 +400,7 @@ export function createApp(deps: Deps): Hono<Env> {
   registerEnrichRoutes(app, deps);
   registerExportRoutes(app, deps);
   registerNotFitRoutes(app, deps);
+  registerFilterRoutes(app, deps);
   registerApprovalRoutes(app, deps);
   registerAdminRoutes(app, deps);
   registerUserRoutes(app, deps);

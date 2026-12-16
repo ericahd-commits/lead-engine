@@ -4,6 +4,7 @@ import { many } from "../../db/db.js";
 import { getDncState } from "../../pipeline/dnc.js";
 import { getKnownState, KNOWN_KINDS, KNOWN_LABEL, type KnownKind } from "../../pipeline/known.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
+import { applyFilters } from "../../filters.js";
 import { countEligible, holdLowReviewLeads, reviewRuleState } from "../../enrich.js";
 import { loadSettings } from "../../settings.js";
 import { getViciState, startViciCheck, viciCounts } from "../../viciCheck.js";
@@ -107,6 +108,8 @@ export function registerCheckRoutes(app: App, { db, config, fetchImpl }: Deps): 
   app.post("/checks/run", async (c) => {
     const session = need(c, "reviewer");
     const told: string[] = [];
+    const filtered = await applyFilters(db, { by: session.user });
+    if (filtered.word + filtered.brand > 0) told.push(`${count(filtered.word + filtered.brand)} lead(s) were held by the lead filters.`);
     const held = await holdLowReviewLeads(db);
     told.push(held > 0 ? `${count(held)} lead(s) with too few Google reviews were rejected.` : "No waiting lead has too few Google reviews.");
     const before = config.viciApi ? await getViciState(db, config) : null;

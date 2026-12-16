@@ -52,9 +52,12 @@ const settingsSchema = z.object({
   // closed is rejected. Nothing is spent and nothing leaves the app, so this is separate from
   // hands-free. Review is then only for leads someone asked for more information on.
   autoApprove: z.boolean(),
-  // The category check (asked for by Ericah on 3 Dec 2026): when an export batch is made, leads
-  // that are not the kind of business their scrape was looking for go into a batch of their own.
+  // Sorting by industry (16 Dec 2026; before that, a check for leads that did not fit their
+  // scrape): an export is split into one batch per industry, the way the VICIdial lists are.
   categoryCheck: z.boolean(),
+  // Words that rule a lead out, found anywhere in its name, category or website (Alonso's review,
+  // 16 Dec 2026: "if a lead mentions holistic or Reiki, we can't work it"). See filters.ts.
+  blockedWords: z.array(z.string().min(4).max(60)).max(50),
   // VICIdial list ids the team keeps as do-not-call lists. A lead whose number the live lookup
   // finds in one of them is blocked as DNC, not just held back as already in VICIdial.
   viciDncListIds: z.array(z.string().regex(/^\d{1,14}$/)).max(200),
@@ -104,6 +107,7 @@ export const DEFAULT_SETTINGS: Settings = {
   handsFree: false,
   autoApprove: true,
   categoryCheck: true,
+  blockedWords: ["holistic", "reiki"],
   // The lists Ericah pointed out on 1 Dec 2026: Z-DNC, Z-DNC-MATCH, DNCC, DC DISCONNECTED, CORP,
   // DNC, DNCL, JAZZERCISE DNC, and the C007 copies of DC DISCONNECTED, CORP, DNC and DNCL (999920 to
   // 999923). Admins change the set in Settings.

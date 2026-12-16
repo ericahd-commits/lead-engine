@@ -1,6 +1,6 @@
 import { ApprovalError, requestApproval } from "../../approvals.js";
-import { many, one } from "../../db/db.js";
-import { checkBatch, createBatch, ExportError, downloadBatch, getBatch, getBatchLeads, removeLeadsFromBatch, waitingByScrape } from "../../exports.js";
+import { many, one, type Db } from "../../db/db.js";
+import { checkBatch, createBatch, type BatchTopic, ExportError, downloadBatch, type MadeBatch, getBatch, getBatchLeads, removeLeadsFromBatch, waitingByScrape } from "../../exports.js";
 import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { loadSettings } from "../../settings.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
@@ -20,6 +20,40 @@ const PICK_SCRIPT =
 
 // A batch that is being loaded is checked again every 5 seconds while the page is open.
 const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 5000);";
+
+/**
+ * Asks an admin to approve each batch that was just made, except the "Other" one, and says in
+ * words what was made and what still needs a person.
+ */
+export async function sendForApproval(db: Db, user: { id: number; email: string; role: string }, batches: MadeBatch[], note: string): Promise<{ sent: number; text: string }> {
+  const label = (batch: MadeBatch) => `#${batch.batchId}${batch.groupName ? ` ${batch.groupName}` : ""} (${count(batch.leadCount)})`;
+  const sent: MadeBatch[] = [];
+  const left: string[] = [];
+  for (const batch of batches) {
+    if (batch.draft) {
+      left.push(`${label(batch)} fits none of the industries. Look at it first, then ask for approval on its page`);
+      continue;
+    }
+    try {
+      await requestApproval(db, { user, subjectType: "export_batch", subjectId: batch.batchId, note });
+      sent.push(batch);
+    } catch (error) {
+      if (!(error instanceof ApprovalError) && !(error instanceof ExportError)) throw error;
+      left.push(`${label(batch)}: ${error.message.replace(/\.$/, "")}`);
+    }
+  }
+  const made =
+    batches.length === 1
+      ? `Batch created with ${count(batches[0]!.leadCount)} lead(s)${batches[0]!.groupName ? `, ${batches[0]!.groupName}` : ""}.`
+      : `${count(batches.length)} batches created, one per industry: ${batches.map(label).join(", ")}.`;
+  return {
+    sent: sent.length,
+    text:
+      made +
+      (sent.length > 0 ? ` Approval requested${left.length > 0 ? ` for ${sent.map((batch) => `#${batch.batchId}`).join(", ")}` : ""}. An admin has to approve before anything leaves the app.` : "") +
+      (left.length > 0 ? ` Approval was not requested: ${left.join("; ")}.` : ""),
+  };
+}
 
 export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps): void {
   const http: FetchLike = fetchImpl ?? ((url, init) => fetch(url, init));
@@ -52,6 +86,7 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const shown = rows.filter((row) => (listPick ? row.vici.listId === listPick : show === "in" ? row.vici.state !== "none" : show === "out" ? row.vici.state === "none" : true));
     const batches = shown.map((row) => row.batch);
     const waiting = await waitingByScrape(db);
+    const byIndustry = (await loadSettings(db)).categoryCheck;
     const waitingTotal = waiting.reduce((sum, scrape) => sum + scrape.leads, 0);
 
     const stepOf = (status: string) => (status === "done" ? 3 : status === "approved" || status === "running" ? 2 : 1);
@@ -75,15 +110,18 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                 <div style="display:grid;gap:2px">
                   <h2 style="margin:0">New batch</h2>
                   <span class="muted small">
-                    {count(waitingTotal)} approved lead(s) are not in a batch yet. Each scrape gets a batch of its own; scrapes are never combined.
+                    {count(waitingTotal)} approved lead(s) are not in a batch yet.{" "}
+                    {byIndustry
+                      ? "Each scrape is split into one batch per industry (Fitness, Wellness, Beauty, Plumbing HVAC and so on), so each can go into its own VICIdial list. Scrapes are never combined."
+                      : "Each scrape gets a batch of its own; scrapes are never combined."}
                   </span>
                 </div>
                 {waiting.length > 1 ? (
                   <form method="post" action="/exports">
                     <Csrf session={session} />
                     <input type="hidden" name="each" value="1" />
-                    <button class="sm" type="submit" title="Makes one batch per scrape below, each named after its scrape, and asks an admin to approve each.">
-                      Make all {count(waiting.length)} batches
+                    <button class="sm" type="submit" title="Makes the batches of every scrape below, each named after its scrape, and asks an admin to approve each.">
+                      Make batches for all {count(waiting.length)} scrapes
                     </button>
                   </form>
                 ) : null}
@@ -234,52 +272,30 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
   app.post("/exports", async (c) => {
     const session = need(c, "reviewer");
     const form = c.get("form");
-    // One batch for every scrape that has approved leads waiting, each named after its scrape.
+    // The batches of every scrape that has approved leads waiting, each named after its scrape.
     if (str(form, "each") === "1") {
-      const made: string[] = [];
-      const notAsked: string[] = [];
+      const told: string[] = [];
       for (const scrape of await waitingByScrape(db)) {
         try {
-          const batch = await createBatch(db, { user: session.user, name: scrape.name, targetRef: null, runId: scrape.runId });
-          made.push(`#${batch.batchId} ${scrape.name} (${count(batch.leadCount)})`);
-          if (batch.offTopic) notAsked.push(`#${batch.batchId} (none of its leads passed the category check)`);
-          else await requestApproval(db, { user: session.user, subjectType: "export_batch", subjectId: batch.batchId, note: "" });
-          if (batch.other) notAsked.push(`#${batch.other.batchId} (${count(batch.other.leadCount)} lead(s) that are not ${batch.other.label} related)`);
+          const made = await createBatch(db, { user: session.user, name: scrape.name, targetRef: null, runId: scrape.runId });
+          told.push(`${scrape.name}: ${(await sendForApproval(db, session.user, made.batches, "")).text}`);
         } catch (error) {
-          if (!(error instanceof ApprovalError) && !(error instanceof ExportError)) throw error;
-          notAsked.push(`${scrape.name}: ${error.message}`);
+          if (!(error instanceof ExportError)) throw error;
+          told.push(`${scrape.name}: ${error.message}`);
         }
       }
-      if (made.length === 0) return ok(c, "/exports", "There are no approved leads waiting to be exported.");
-      const rest = notAsked.length > 0 ? ` Left as a draft, not sent for approval: ${notAsked.join("; ")}.` : "";
-      return ok(c, "/exports", `${count(made.length)} batch(es) made, one per scrape: ${made.join(", ")}. An admin has to approve each before it leaves the app.${rest}`);
+      return ok(c, "/exports", told.length > 0 ? told.join(" ") : "There are no approved leads waiting to be exported.");
     }
-    const { batchId, leadCount, offTopic, other } = await createBatch(db, {
+    const made = await createBatch(db, {
       user: session.user,
       name: str(form, "name"),
       targetRef: str(form, "target_ref") || null,
       // From the table of waiting scrapes: only that scrape's leads.
       runId: Number(str(form, "import_id")) || null,
     });
-    // Leads that are not the kind of business their scrape looked for wait as a draft for a person.
-    if (offTopic) {
-      return c.redirect(
-        withMessage(`/exports/${batchId}`, "err", `None of the ${count(leadCount)} lead(s) passed the category check, so the batch was not sent for approval. Look at them here first.`),
-        303,
-      );
-    }
-    const split = other ? ` ${count(other.leadCount)} lead(s) that are not ${other.label} related were put into batch #${other.batchId}, which waits as a draft.` : "";
-    try {
-      await requestApproval(db, { user: session.user, subjectType: "export_batch", subjectId: batchId, note: "" });
-    } catch (error) {
-      if (!(error instanceof ApprovalError) && !(error instanceof ExportError)) throw error;
-      // The batch exists; say plainly that approval was not requested and why.
-      return c.redirect(
-        withMessage(`/exports/${batchId}`, "err", `Batch created with ${count(leadCount)} lead(s), but approval was not requested: ${error.message}${split}`),
-        303,
-      );
-    }
-    return ok(c, "/exports", `Batch created with ${count(leadCount)} lead(s) and approval requested. An admin has to approve before the file can be downloaded.${split}`);
+    const asked = await sendForApproval(db, session.user, made.batches, "");
+    // The batches exist either way; when none could be sent, the message says so and why.
+    return asked.sent > 0 ? ok(c, "/exports", asked.text) : c.redirect(withMessage(`/exports/${made.batchId}`, "err", asked.text), 303);
   });
 
   app.get("/exports/:id", async (c) => {
@@ -328,6 +344,9 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     // Loading into VICIdial. The list is read from VICIdial (nothing is changed) once an admin names it.
     const result = (batch.result_json ?? {}) as Record<string, unknown>;
     const toVici = result.target === "vicidial";
+    // How the leads were sorted when the batch was made. fit: batches from before 16 Dec 2026.
+    const sorted = batch.topic_json && "group" in batch.topic_json ? batch.topic_json : null;
+    const fit: BatchTopic | null = batch.topic_json && "label" in batch.topic_json ? batch.topic_json : null;
     // Loaded = the load into VICIdial finished. A batch can be loaded once, before or after its file is downloaded.
     const loaded = Boolean(result.loadedAt);
     const loadable = (batch.status === "approved" || (batch.status === "done" && !loaded)) && Boolean(config.viciApi) && can(session, "admin");
@@ -368,38 +387,71 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     return render(
       c,
       <Page c={c} title={`Batch #${batch.id}: ${batch.name}`} active="exports" step="Step 5" crumb={`Export / #${batch.id}`} sub={`${count(leads.length)} lead(s) · created ${when(batch.created_at)}`}>
-        {batch.topic_json ? (
-          <div class={batch.topic_json.offTopic ? "note warn" : "note ok"}>
+        {sorted ? (
+          <div class={sorted.group === "other" ? "note warn" : "note ok"} data-group={sorted.group}>
+            <b>{sorted.groupName}.</b>{" "}
+            {sorted.group === "other"
+              ? "The category of these leads belongs to none of the industries the team works. This batch is not sent for approval by itself: ask for approval here if you want it."
+              : sorted.group === "brand"
+                ? "Leads of franchise or corporate brands an admin approved on the Lead filters page."
+                : `The ${sorted.groupName} leads of this export, for the VICIdial list you keep for them.`}
+            {sorted.unknown > 0 ? ` ${count(sorted.unknown)} lead(s) have no category, so they were placed by their name or by what the scrape was looking for.` : ""}
+            {sorted.siblings.length > 0 ? (
+              <div class="small" style="margin-top:6px">
+                Made with it:{" "}
+                {sorted.siblings.map((other, index) => (
+                  <>
+                    {index > 0 ? ", " : ""}
+                    <a href={`/exports/${other.batchId}`}>
+                      #{other.batchId} {other.groupName}
+                    </a>{" "}
+                    ({count(other.leads)})
+                  </>
+                ))}
+              </div>
+            ) : null}
+            <div class="small" style="margin-top:6px">
+              Categories:{" "}
+              {sorted.categories
+                .slice(0, 12)
+                .map((item) => `${item.category || "no category"} (${count(item.leads)})`)
+                .join(", ")}
+              {sorted.categories.length > 12 ? `, and ${count(sorted.categories.length - 12)} more` : ""}
+            </div>
+          </div>
+        ) : null}
+        {fit ? (
+          <div class={fit.offTopic ? "note warn" : "note ok"}>
             <b>Category check.</b>{" "}
-            {batch.topic_json.offTopic ? (
+            {fit.offTopic ? (
               <>
-                These {count(batch.topic_json.moved)} lead(s) came from a {batch.topic_json.label} scrape, but their Google category is not{" "}
-                {batch.topic_json.label} related, so they were kept out of the main file
-                {batch.topic_json.otherBatchId ? (
+                These {count(fit.moved)} lead(s) came from a {fit.label} scrape, but their Google category is not{" "}
+                {fit.label} related, so they were kept out of the main file
+                {fit.otherBatchId ? (
                   <>
                     {" "}
-                    (<a href={`/exports/${batch.topic_json.otherBatchId}`}>batch #{batch.topic_json.otherBatchId}</a>)
+                    (<a href={`/exports/${fit.otherBatchId}`}>batch #{fit.otherBatchId}</a>)
                   </>
                 ) : null}
                 . This batch is not sent for approval by itself: ask for approval here if you want this file too.
               </>
-            ) : batch.topic_json.moved > 0 ? (
+            ) : fit.moved > 0 ? (
               <>
-                All {count(batch.topic_json.checked)} lead(s) checked here are {batch.topic_json.label} related. {count(batch.topic_json.moved)} that are not
-                were put into <a href={`/exports/${batch.topic_json.otherBatchId}`}>batch #{batch.topic_json.otherBatchId}</a>.
+                All {count(fit.checked)} lead(s) checked here are {fit.label} related. {count(fit.moved)} that are not
+                were put into <a href={`/exports/${fit.otherBatchId}`}>batch #{fit.otherBatchId}</a>.
               </>
             ) : (
-              <>All {count(batch.topic_json.checked)} lead(s) checked are {batch.topic_json.label} related.</>
+              <>All {count(fit.checked)} lead(s) checked are {fit.label} related.</>
             )}
-            {batch.topic_json.unknown > 0 ? ` ${count(batch.topic_json.unknown)} lead(s) have no category, so they could not be checked and were left in.` : ""}
-            {batch.topic_json.categories.length > 0 ? (
+            {fit.unknown > 0 ? ` ${count(fit.unknown)} lead(s) have no category, so they could not be checked and were left in.` : ""}
+            {fit.categories.length > 0 ? (
               <div class="small" style="margin-top:6px">
                 Categories kept out:{" "}
-                {batch.topic_json.categories
+                {fit.categories
                   .slice(0, 12)
                   .map((item) => `${item.category || "no category"} (${count(item.leads)})`)
                   .join(", ")}
-                {batch.topic_json.categories.length > 12 ? `, and ${count(batch.topic_json.categories.length - 12)} more` : ""}
+                {fit.categories.length > 12 ? `, and ${count(fit.categories.length - 12)} more` : ""}
               </div>
             ) : null}
           </div>

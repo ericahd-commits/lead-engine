@@ -10,7 +10,7 @@ import { createApp } from "../src/server/app.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
 import { many } from "../src/db/db.js";
 import { notEligible } from "../src/notFit.js";
-import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
+import { addUser, freshDb, importCsv, leadStatuses, oneBatch } from "./helpers.js";
 
 const ID = (letter: string) => `ChIJ${letter.repeat(23)}`;
 
@@ -177,6 +177,7 @@ describe("an enrichment run", () => {
     // The export carries what was found.
     const ids = (await db.query<{ id: number }>("SELECT id FROM leads WHERE status = 'in_review'")).rows.map((row) => row.id);
     await decideLeads(db, { user: reviewer, leadIds: ids, decision: "approve", reason: null });
+    await oneBatch(db);
     const { batchId } = await createBatch(db, { user: reviewer, name: "Enriched", targetRef: null, runId: null });
     const csv = batchCsv(await getBatchLeads(db, batchId));
     expect(csv.split("\n")[0]).toMatch(/^searchString,GOOGLE_TITLE,.*,PHONE_UNFORMATTED,EMAIL,OWNER_NAME,OWNER_TITLE,OWNER_EMAIL$/);
@@ -376,10 +377,12 @@ describe("enrichment through the pages", () => {
     expect((await post(app, vic, "/enrich/1/to-export")).status).toBe(403);
     const sent = await post(app, rita, "/enrich/1/to-export");
     expect(message(sent)).toContain("4 lead(s) approved");
-    expect(message(sent)).toContain("/exports/");
+    // Split by industry: the clinic with no category fits none, so its batch waits as a draft.
+    expect(message(sent)).toContain("2 batches created, one per industry: #1 Pet care (3), #2 Other (1).");
+    expect(message(sent)).toContain("Approval requested for #1.");
     expect((await leadStatuses(db, 1)).filter((lead) => lead.status === "approved")).toHaveLength(4);
     expect(await many(db, "SELECT decision, count(*)::int AS n FROM audit_decisions GROUP BY decision")).toEqual([{ decision: "approve", n: 4 }]);
-    expect(await many(db, "SELECT status FROM export_batches")).toEqual([{ status: "awaiting_approval" }]);
+    expect(await many(db, "SELECT status FROM export_batches ORDER BY id")).toEqual([{ status: "awaiting_approval" }, { status: "draft" }]);
     const later = await get(app, rita, "/enrich");
     expect(later).not.toContain('action="/enrich/1/to-export"');
     expect(later).toContain('href="/exports/1"');
@@ -419,11 +422,11 @@ describe("enrichment through the pages", () => {
     expect(page).toContain("Each scrape gets a batch of its own");
     expect(page).toContain("Wellness - CA");
     expect(page).toContain("Fitness - CA");
-    expect(page).toContain("Make all 2 batches");
+    expect(page).toContain("Make batches for all 2 scrapes");
     // One scrape by its own button: the other scrape's lead stays out of it.
     expect(message(await post(app, who, "/exports", { import_id: "2", name: "Fitness - CA" }))).toContain("Batch created with 1 lead(s)");
-    expect(await get(app, who, "/exports")).not.toContain("Make all");
-    expect(message(await post(app, who, "/exports", { each: "1" }))).toContain("1 batch(es) made, one per scrape: #2 Wellness - CA (2)");
+    expect(await get(app, who, "/exports")).not.toContain("Make batches for all");
+    expect(message(await post(app, who, "/exports", { each: "1" }))).toContain("Wellness - CA: Batch created with 2 lead(s). Approval requested.");
     expect(await many(db, "SELECT e.name, count(*)::int AS n FROM export_batches e JOIN export_batch_leads b ON b.batch_id = e.id GROUP BY e.id, e.name ORDER BY e.id")).toEqual([
       { name: "Fitness - CA", n: 1 },
       { name: "Wellness - CA", n: 2 },

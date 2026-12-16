@@ -1,5 +1,6 @@
 import { logAudit, type Actor } from "../audit.js";
 import { many, one, type Db } from "../db/db.js";
+import { applyFilters } from "../filters.js";
 import { loadSettings, type DedupeKey, type Settings } from "../settings.js";
 import { parseCsv } from "./csv.js";
 import { getKnownState, KNOWN_STATUS, knownReason, phonesKnown, type KnownHit } from "./known.js";
@@ -17,6 +18,9 @@ export type RunSummary = {
   // Missing on imports made before the VICIdial / Close files existed.
   in_vici?: number;
   in_close?: number;
+  // Held by the lead filters (filters.ts). Missing on imports made before 16 Dec 2026.
+  heldWord?: number;
+  heldBrand?: number;
   // False when no DNC list was loaded at import time: nothing was scrubbed, which is not "clear".
   dncChecked: boolean;
   // Whether a VICIdial / Close file was loaded at import time. Not loaded means not compared.
@@ -436,6 +440,11 @@ export async function processImport(
         requiredFields: settings.requiredFields,
       };
       for (const candidate of candidates) summary[candidate.status] = (summary[candidate.status] ?? 0) + 1;
+      // Holistic and Reiki businesses and franchise or corporate brands stop here (filters.ts).
+      const filtered = await applyFilters(tx, { runId: run.id, by: input.user });
+      summary.in_review -= filtered.word + filtered.brand;
+      summary.heldWord = filtered.word;
+      summary.heldBrand = filtered.brand;
 
       await tx.query(
         `UPDATE runs SET status = 'done', finished_at = now(), summary_json = $2::jsonb,
@@ -505,7 +514,7 @@ export async function rematchImport(db: Db, input: { runId: number; user: { id: 
     if (run.status !== "done") throw new ImportError("Only a finished import can have its columns matched again.");
     const used = await one<{ worked: number; batched: number; enriched: number; decided: number; dependents: number }>(
       tx,
-      `SELECT (SELECT count(*)::int FROM leads l WHERE l.run_id = $1 AND NOT (l.status = ANY($2::text[]))) AS worked,
+      `SELECT (SELECT count(*)::int FROM leads l WHERE l.run_id = $1 AND NOT (l.status = ANY($2::text[])) AND NOT (l.status = 'rejected' AND l.filter_hold IS NOT NULL)) AS worked,
               (SELECT count(*)::int FROM export_batch_leads b JOIN leads l ON l.id = b.lead_id WHERE l.run_id = $1) AS batched,
               (SELECT count(*)::int FROM leads l WHERE l.run_id = $1 AND (EXISTS (SELECT 1 FROM lead_enrichment e WHERE e.lead_id = l.id) OR EXISTS (SELECT 1 FROM enrich_run_leads e WHERE e.lead_id = l.id))) AS enriched,
               (SELECT count(*)::int FROM audit_decisions d JOIN leads l ON l.id = d.lead_id WHERE l.run_id = $1) AS decided,

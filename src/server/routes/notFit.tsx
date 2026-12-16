@@ -1,5 +1,6 @@
 import { notEligible, REASONS, shownCategory, type Reason } from "../../notFit.js";
 import { putBackNotPicked } from "../../enrich.js";
+import { loadBrands } from "../../filters.js";
 import { can, need, ok, str, type App, type Deps } from "../http.js";
 import { count, Csrf, Page, render } from "../views.js";
 
@@ -7,6 +8,8 @@ const PAGE_SIZE = 100;
 
 // What each group means, in a sentence, and whether its leads could be of use later.
 const ABOUT: Record<Reason, string> = {
+  brand: "The business is a location of a brand on the Lead filters page, so it was held before any money was spent on it. Approve the brand there and its leads go on as usual.",
+  word: "The business mentions holistic or Reiki (or another word on the Lead filters page) in its name, category or website. These are never enriched or exported.",
   vici: "The phone number is already in a VICIdial list, so the lead was not added again. Nothing to do: your dialer already has it.",
   dnc: "The number is on one of the lists kept as do-not-call lists. These can never be approved or exported.",
   duplicate: "The same business (same Google place or phone number) came in before, in this file or an earlier one.",
@@ -16,7 +19,7 @@ const ABOUT: Record<Reason, string> = {
   closed: "Google lists the business as permanently closed.",
   rejected: "A reviewer rejected the lead, with the reason shown.",
   unpicked: "Left unticked on the Enrich page when the rest of their scrape was enriched (beauty salons in a massage scrape). \"Put them back\" returns them to the Enrich page, where they wait for enrichment again.",
-  category: "The Google category is not what the scrape was looking for (a gym in a beauty scrape). These are still on their way: at export they go into a separate batch, and they could suit another campaign.",
+  category: "The category belongs to none of the industries the team works (a hotel, a store). These are still on their way: at export they go into a batch of their own named Other, which is not sent for approval by itself.",
 };
 
 // "Not eligible": every lead that was set aside, organized by the reason, in one place. Reading
@@ -41,7 +44,9 @@ export function registerNotFitRoutes(app: App, { db }: Deps): void {
     const run = Number(c.req.query("run")) || 0;
     const page = Math.max(1, Number(c.req.query("page")) || 1);
     const inScrape = found.leads.filter((lead) => !run || lead.run_id === run);
-    const shown = inScrape.filter((lead) => !why || lead.reason === why);
+    // The leads of one brand, from the Lead filters page.
+    const brand = why === "brand" ? (await loadBrands(db)).find((item) => item.id === Number(c.req.query("brand"))) ?? null : null;
+    const shown = inScrape.filter((lead) => (!why || lead.reason === why) && (!brand || lead.filter_brand === brand.id));
     const counts = new Map<Reason, number>(REASONS.map(([key]) => [key, 0]));
     for (const lead of inScrape) counts.set(lead.reason, (counts.get(lead.reason) ?? 0) + 1);
     const pages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
@@ -52,6 +57,7 @@ export function registerNotFitRoutes(app: App, { db }: Deps): void {
     const link = (change: Record<string, string | null>) => {
       const params = new URLSearchParams();
       const next: Record<string, string | null> = { why, run: run ? String(run) : null, ...change };
+      if (brand && next.why === "brand" && !("why" in change)) next.brand = String(brand.id);
       for (const [key, value] of Object.entries(next)) if (value) params.set(key, value);
       const text = params.toString();
       return text ? `/not-eligible?${text}` : "/not-eligible";
@@ -124,6 +130,16 @@ export function registerNotFitRoutes(app: App, { db }: Deps): void {
               {why ? (
                 <div class="pad small muted" style="padding-top:12px;padding-bottom:12px;border-bottom:1px solid var(--line)">
                   {ABOUT[why]}
+                  {why === "brand" || why === "word" ? (
+                    <div style="margin-top:6px">
+                      {brand ? (
+                        <>
+                          Showing <b>{brand.name}</b> only. <a href={link({ why: "brand", page: null })}>Show every brand</a> ·{" "}
+                        </>
+                      ) : null}
+                      <a href="/filters">Open Lead filters</a>
+                    </div>
+                  ) : null}
                   {why === "unpicked" && shown.length > 0 && can(session, "reviewer") ? (
                     <form method="post" action="/not-eligible/put-back" style="margin-top:10px">
                       <Csrf session={session} />
@@ -164,6 +180,14 @@ export function registerNotFitRoutes(app: App, { db }: Deps): void {
                           <td class="small" style="max-width:340px;white-space:normal">
                             <b>{label(lead.reason)}</b>
                             {lead.detail ? <div class="tiny muted">{lead.detail}</div> : null}
+                            {lead.reason === "brand" && can(session, "admin") ? (
+                              <form method="post" action={`/filters/leads/${lead.id}/not-this-brand`} class="inline">
+                                <Csrf session={session} />
+                                <button class="link" type="submit" title="For a local business that only shares the name. It goes on as a normal lead.">
+                                  Not this brand, let it through
+                                </button>
+                              </form>
+                            ) : null}
                           </td>
                         </tr>
                       ))}

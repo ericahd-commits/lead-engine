@@ -7,7 +7,7 @@ import { assertExternalWritesEnabled, GateError } from "../src/gate.js";
 import { uploadDncList } from "../src/pipeline/dnc.js";
 import { decideLeads, markNotDuplicate } from "../src/reviews.js";
 import type { User } from "../src/auth.js";
-import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
+import { addUser, freshDb, importCsv, leadStatuses, oneBatch } from "./helpers.js";
 
 const config = testConfig();
 const THREE = "Name,Phone\nAlpha Gym,937-555-0101\nBeta Spa,937-555-0102\nGamma Salon,937-555-0103\n";
@@ -17,6 +17,7 @@ async function approvedBatch(db: Db, reviewer: User): Promise<{ batchId: number;
   const leads = await db.query<{ id: number }>("SELECT id FROM leads WHERE run_id = $1 ORDER BY id", [runId]);
   const leadIds = leads.rows.map((row) => row.id);
   await decideLeads(db, { user: reviewer, leadIds, decision: "approve", reason: null });
+  await oneBatch(db);
   const { batchId } = await createBatch(db, { user: reviewer, name: "Week 48", targetRef: null, runId: null });
   return { batchId, runId, leadIds };
 }

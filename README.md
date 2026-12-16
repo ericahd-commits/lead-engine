@@ -142,23 +142,38 @@ found there, in any list, holds the lead back as "already in VICIdial", with the
   (federal or state) has to be uploaded as a file.
 - The API user needs "Modify Leads" set to 1 in VICIdial for `lead_search` to be allowed.
 
-## The category check (step 5)
+## The lead filters (right after an import)
 
-When an export batch is made, each lead is checked against the industry its scrape was looking
-for, by its Google category (the one enrichment read, and the one in the scraped file; the
-business name is a second chance). Leads that do not fit go into a second batch named after the
-industry, "... (not beauty related)" or "... (not pet care related)". That batch stays a draft: it is not sent for approval by itself, and
-a person asks for approval on it if they want that file too. The batch page says what the check
-found. A lead with no category cannot be checked and stays in the main batch.
+From Alonso's review of EricahTestList2 (16 Dec 2026), in `src/filters.ts`, changed by an admin on the
+Lead filters page (`/filters`). In this order:
 
-The industry is read from the scrape's name. Six are described: beauty (salon, hair, barber,
-nail, lash, brow, skin care, med spa, spa, massage, tanning), fitness (gym, personal training,
-yoga, pilates, barre, dance, martial arts, gymnastics), pet care (vet, pet, animal, dog),
-wellness (chiropractic, recovery, holistic, weight loss, acupuncture), home services (HVAC,
-plumbing, heating, air conditioning) and medical imaging. A scrape whose name says none of them
-(a mixed file) is not checked. The words, and the Google categories that count for each
-industry, are in `src/topics.ts`; the switch is "Check each lead's category against its scrape"
-in Settings.
+1. **Blocked words** (holistic, reiki): a lead with one anywhere in its name, category or website is never
+   enriched or exported, even when its brand is approved.
+2. **Franchise and corporate brands** (table `brands`, 83 from his list): a lead whose name holds a brand's name
+   as whole words, or whose website is the brand's own, is held until an admin approves the brand. A name line
+   starting with `=` has to be the whole name, for brands with ordinary names (My Gym, Life Time). Salon suites
+   are matched by name only, because the stylists renting there link to the suite's site.
+
+A held lead has the status `rejected` and `filter_hold` = `word` or `brand`; it is not looked up, enriched or
+exported, and is listed on Not eligible. The filters run inside the import, before an enrichment run is made, on
+every pass of the autopilot (which picks up Google's category and website after enrichment) and before a batch is
+made. A lead is judged once per version of the rules (`filter_key`); changing a rule re-sorts every lead, both
+ways. "Not this brand" on Not eligible lets one lead through. Two entries of the list, hospital-owned locations
+and dermatology private-equity groups, name no brand, so they catch nothing until names or websites are added.
+
+The app only reads Octoparse, so these leads are stopped at import, not kept out of the scrape itself.
+
+## Splitting an export by industry (step 5)
+
+When a scrape's approved leads are put into a batch, they are split into one batch per industry, the way the
+VICIdial lists are: Fitness, Wellness, Beauty, Plumbing HVAC, Pet care, Medical imaging, and Other for leads that
+fit none. Leads of an approved brand get a batch of their own. Each batch is approved and loaded by itself; the
+Other batch is not sent for approval until someone asks. The app does not pick the VICIdial list.
+
+A lead is placed by its Google category (the one enrichment read, then the one in the scraped file), then by its
+name. With no category at all, the name is tried, then what its scrape was looking for. Massage and spas are
+Wellness, medical spas and laser hair removal are Beauty. The words are in `src/topics.ts`; the switch is "Split
+each export by industry" in Settings.
 
 Before any of that, the Enrich page's "Waiting, by scrape" table counts every waiting lead by
 the category in its scraped file (Fits / Does not fit / No category) against the scrape's own

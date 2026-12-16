@@ -381,13 +381,14 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
                 [
                   ["in_review", "Sent to review", ""],
                   ["duplicate", "Duplicates", ""],
+                  ...(summary.heldBrand === undefined ? [] : ([["heldBrand", "Franchise or corporate", ""], ["heldWord", "Holistic or Reiki", ""]] as const)),
                   ["in_vici", "Already in VICIdial", viciCompared ? "" : "Not compared"],
                   ["in_close", "Already in Close", closeCompared ? "" : "Not compared"],
                   ["blocked_dnc", "Blocked by DNC", summary.dncChecked ? "" : "Not checked"],
                   ["invalid", "Invalid rows", ""],
                 ] as const
               ).map(([status, label, caveat]) => (
-                <a class="stat" href={`/leads?run=${run.id}&status=${status}`}>
+                <a class="stat" href={status === "heldBrand" || status === "heldWord" ? `/not-eligible?why=${status === "heldBrand" ? "brand" : "word"}&run=${run.id}` : `/leads?run=${run.id}&status=${status}`}>
                   <b>{count(viciLive && status === "in_vici" ? viciLive.held : viciLive && status === "blocked_dnc" ? viciLive.dnc : (summary[status] ?? 0))}</b>
                   <strong>{label}</strong>
                   <span>
@@ -533,6 +534,8 @@ function importedLine(summary: RunSummary): string {
   return `Imported ${count(summary.total)} rows: ${[
     `${count(summary.in_review)} to review`,
     `${count(summary.duplicate)} duplicate`,
+    ...(summary.heldBrand ? [`${count(summary.heldBrand)} held as a franchise or corporate brand`] : []),
+    ...(summary.heldWord ? [`${count(summary.heldWord)} held for mentioning holistic or Reiki`] : []),
     ...(summary.in_vici ? [`${count(summary.in_vici)} already in VICIdial`] : []),
     ...(summary.in_close ? [`${count(summary.in_close)} already in Close`] : []),
     `${count(summary.blocked_dnc)} blocked by DNC`,

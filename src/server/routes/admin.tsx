@@ -156,11 +156,11 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
               <input type="hidden" name="categoryCheckShown" value="1" />
               <input type="checkbox" name="categoryCheck" value="1" checked={settings.categoryCheck} style="margin-top:3px" />
               <span>
-                <b>Check each lead's category against its scrape.</b> When an export batch is made, leads whose Google
-                category is not what their scrape was looking for (a hotel in a beauty scrape, a pet store in a vet scrape)
-                are put into a separate batch, which is not sent for approval by itself. Covers beauty, fitness, pet care,
-                wellness, home services and medical imaging scrapes; a scrape whose name says none of them is not checked.
-                Switched off, every approved lead goes into the one batch.
+                <b>Split each export by industry.</b> A scrape's approved leads are put into one batch per industry, so each can
+                be loaded into its own VICIdial list: Fitness, Wellness, Beauty, Plumbing HVAC, Pet care, Medical imaging.
+                Leads that fit none go into a batch named Other, which is not sent for approval by itself, and leads of an
+                approved franchise or corporate brand get a batch of their own. Switched off, every approved lead of a
+                scrape goes into the one batch. Brands and blocked words are on the <a href="/filters">Lead filters page</a>.
               </span>
             </label>
             <label>
@@ -261,6 +261,8 @@ export function registerAdminRoutes(app: App, { db, config }: Deps): void {
       handsFree: "handsFreeShown" in form ? "handsFree" in form : current.handsFree,
       autoApprove: "autoApproveShown" in form ? "autoApprove" in form : current.autoApprove,
       categoryCheck: "categoryCheckShown" in form ? "categoryCheck" in form : current.categoryCheck,
+      // Changed on the Lead filters page.
+      blockedWords: current.blockedWords,
       viciDncListIds: "viciDncListIds" in form ? str(form, "viciDncListIds").split(/[\s,]+/) : current.viciDncListIds,
     } as unknown as Settings;
     let saved: Settings;

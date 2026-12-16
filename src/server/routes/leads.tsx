@@ -58,6 +58,7 @@ type LeadRow = {
   place_id: string | null;
   status: string;
   status_reason: string | null;
+  filter_hold?: string | null;
   dnc_checked_at: Date | null;
   vici_checked_at?: Date | null;
   created_at: Date;
@@ -183,7 +184,9 @@ const Panel: FC<{ detail: Detail; session: Session; dnc: DncState; known: KnownS
 }) => {
   const { lead, decisions, batches, enrichment } = detail;
   const reviewer = can(session, "reviewer");
-  const editable = PASSED.includes(lead.status);
+  // A lead a filter holds is let through on the Lead filters page, not by approving it here.
+  const heldByFilter = lead.status === "rejected" && Boolean(lead.filter_hold);
+  const editable = PASSED.includes(lead.status) && !heldByFilter;
   const shown = lead.status === "in_review" && lead.needs_info ? "needs_info" : lead.status;
   const fields: [string, string | null][] = [
     ["Owner", lead.owner_name],
@@ -319,6 +322,20 @@ const Panel: FC<{ detail: Detail; session: Session; dnc: DncState; known: KnownS
             </button>
           </div>
         </form>
+      ) : null}
+      {heldByFilter ? (
+        <div class="sec muted small" data-filter-held>
+          {lead.filter_hold === "brand" ? (
+            <>
+              To work this lead, an admin approves its brand on the <a href="/filters">Lead filters page</a>, or marks it "Not this brand" on{" "}
+              <a href="/not-eligible?why=brand">Not eligible</a>.
+            </>
+          ) : (
+            <>
+              Held by a blocked word on the <a href="/filters">Lead filters page</a>. These are never enriched or exported.
+            </>
+          )}
+        </div>
       ) : null}
       {!reviewer ? (
         <div class="sec muted small">You have view access. A reviewer or admin decides on leads.</div>
@@ -660,7 +677,7 @@ export function registerLeadRoutes(app: App, { db, config }: Deps): void {
     const leadIds = list(form, "lead").map(Number).filter((id) => Number.isInteger(id));
     const result = await decideLeads(db, { user: session.user, leadIds, decision, reason: str(form, "reason") || null });
     const verb = decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "marked as needing info";
-    const skipped = result.skipped > 0 ? ` ${count(result.skipped)} skipped because their current status does not allow it.` : "";
+    const skipped = result.skipped > 0 ? ` ${count(result.skipped)} skipped because their current status, or a lead filter, does not allow it.` : "";
     const back = str(form, "back");
     const target = back === "/leads" || back.startsWith("/leads?") ? back : refererPath(c, "/leads");
     return ok(c, target, `${count(result.changed)} lead(s) ${verb}.${skipped}`);

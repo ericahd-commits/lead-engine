@@ -8,7 +8,7 @@ import { decideLeads } from "../src/reviews.js";
 import { loadTargets, missingFields, planViciLoad, releaseInterruptedViciLoads, refillCounts, movedCounts, refillLists, startViciLoad, startViciMoveList, startViciRefill, startViciRefillList, viciLoadsIdle } from "../src/viciLoad.js";
 import { taskLoads } from "../src/scrapeDays.js";
 import type { User } from "../src/auth.js";
-import { addUser, freshDb, importCsv, leadStatuses } from "./helpers.js";
+import { addUser, freshDb, importCsv, leadStatuses, oneBatch } from "./helpers.js";
 
 const api = { url: "https://dialer.example.test/vicidial/non_agent_api.php", user: "leadengine", pass: "s3cret-pass" };
 const OFF = testConfig({ viciApi: api });
@@ -97,6 +97,7 @@ async function batch(db: Db, reviewer: User): Promise<{ batchId: number; runId: 
   const { runId } = await importCsv(db, reviewer, CSV);
   const leadIds = (await db.query<{ id: number }>("SELECT id FROM leads WHERE run_id = $1 ORDER BY id", [runId])).rows.map((row) => row.id);
   await decideLeads(db, { user: reviewer, leadIds, decision: "approve", reason: null });
+  await oneBatch(db);
   const { batchId } = await createBatch(db, { user: reviewer, name: "Week 49", targetRef: null, runId: null });
   return { batchId, runId };
 }

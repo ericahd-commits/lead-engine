@@ -3,7 +3,7 @@ import { testConfig } from "../src/config.js";
 import type { Db } from "../src/db/db.js";
 import { createApp } from "../src/server/app.js";
 import { viciChecksIdle } from "../src/viciCheck.js";
-import { addUser, freshDb, importCsv } from "./helpers.js";
+import { addUser, freshDb, importCsv, oneBatch } from "./helpers.js";
 
 const HOST = "leads.test";
 
@@ -151,12 +151,13 @@ describe("the whole path through the pages", () => {
 
     expect((await vic.post("/leads/decide", { lead: ["1", "2"], decision: "approve" })).status).toBe(403);
     const decided = await rita.post("/leads/decide", { lead: ["1", "2", "3"], decision: "approve" }, { referer: "/leads?status=in_review" });
-    expect(message(decided.location, "ok")).toBe("2 lead(s) approved. 1 skipped because their current status does not allow it.");
+    expect(message(decided.location, "ok")).toBe("2 lead(s) approved. 1 skipped because their current status, or a lead filter, does not allow it.");
 
+    await oneBatch(db);
     const created = await rita.post("/exports", { name: "Week 48", target_ref: "VICIdial list 1048" });
     // Creating a batch also asks for approval, and says so. It is still not downloadable.
     expect(message(created.location, "ok")).toBe(
-      "Batch created with 2 lead(s) and approval requested. An admin has to approve before the file can be downloaded.",
+      "Batch created with 2 lead(s). Approval requested. An admin has to approve before anything leaves the app.",
     );
     expect(created.location).toMatch(/^\/exports\?ok=/);
     const early = await rita.post("/exports/1/download", {}, { referer: "/exports/1" });
@@ -251,6 +252,7 @@ describe("the whole path through the pages", () => {
       enrichPeople: true,
       enrichMinReviews: 9,
       autoApprove: true,
+      blockedWords: ["holistic", "reiki"],
       categoryCheck: true,
       handsFree: false,
       requiredFields: ["business_name", "phone_e164", "city"],

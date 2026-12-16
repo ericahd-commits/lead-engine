@@ -6,6 +6,7 @@ import type { Config } from "./config.js";
 import { many, one, type Db } from "./db/db.js";
 import { APIFY_MIN_RUN_LIMIT_USD, collectEnrichRun, countEligible, createEnrichRun, EnrichError, holdLowReviewLeads, monthSpend, perLeadMaxUsd, startEnrichRun } from "./enrich.js";
 import { createBatch, ExportError, waitingByScrape } from "./exports.js";
+import { applyFilters } from "./filters.js";
 import { GateError } from "./gate.js";
 import { CLOSED_REASON } from "./reviews.js";
 import { loadSettings } from "./settings.js";
@@ -57,6 +58,8 @@ export async function pipelineTick(db: Db, config: Config, fetchImpl: FetchLike)
     }
 
     const settings = await loadSettings(db);
+    // Blocked words and held brands come first: such a lead is not looked up, enriched or approved.
+    await applyFilters(db);
     // The minimum-reviews rule keeps leads out of enrichment, whoever starts the run.
     await holdLowReviewLeads(db);
     // Review. It spends nothing and sends nothing out, so it has its own switch and runs whether
@@ -121,18 +124,20 @@ export async function pipelineTick(db: Db, config: Config, fetchImpl: FetchLike)
       }
     }
 
-    // 3. Export: the approved leads go into batches that wait for an admin, one batch per scrape
-    // so two scrapes never share a file.
+    // 3. Export: the approved leads go into batches that wait for an admin, one per scrape and
+    // industry, so two scrapes never share a file and each batch suits one VICIdial list.
     const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
     for (const scrape of await waitingByScrape(db)) {
       try {
-        const batch = await createBatch(db, { user: who, name: `${scrape.name} · automatic ${stamp}`, targetRef: null, runId: scrape.runId });
-        result.batchId = batch.batchId;
-        await logAudit(db, "system", "autopilot.batch_prepared", `export_batch:${batch.batchId}`, { leads: batch.leadCount, scrape: scrape.name });
-        // With two-person approval on, the request has to come from a person, so the batch is
-        // left as a draft for someone to send for approval.
-        if (!config.requireSecondApprover && !batch.offTopic) {
-          await requestApproval(db, { user: who, subjectType: "export_batch", subjectId: batch.batchId, note: "Prepared automatically (hands-free)." });
+        const made = await createBatch(db, { user: who, name: `${scrape.name} · automatic ${stamp}`, targetRef: null, runId: scrape.runId });
+        result.batchId = made.batchId;
+        for (const batch of made.batches) {
+          await logAudit(db, "system", "autopilot.batch_prepared", `export_batch:${batch.batchId}`, { leads: batch.leadCount, scrape: scrape.name, group: batch.group });
+          // With two-person approval on, the request has to come from a person, so the batch is
+          // left as a draft for someone to send for approval.
+          if (!config.requireSecondApprover && !batch.draft) {
+            await requestApproval(db, { user: who, subjectType: "export_batch", subjectId: batch.batchId, note: "Prepared automatically (hands-free)." });
+          }
         }
       } catch (error) {
         if (!(error instanceof ExportError) && !(error instanceof ApprovalError)) throw error;

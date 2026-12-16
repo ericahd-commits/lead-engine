@@ -336,6 +336,8 @@ export const Page: FC<{
     // page stays for looking a lead up and for the rejected ones.
     { href: "/leads", label: "Leads", key: "review", tag: "Le" },
     { href: "/not-eligible", label: "Not eligible", key: "noteligible", tag: "Ne" },
+    // Which brands and words keep a lead from being worked (16 Dec 2026).
+    { href: "/filters", label: "Lead filters", key: "filters", tag: "Fi" },
     { href: "/audit-log", label: "Audit log", key: "audit", tag: "Lg" },
     // Sending a list's details again, or loading a list into another one. Rarely needed.
     { href: "/vici-repair", label: "VICIdial repair", key: "vicirepair", tag: "Vr", admin: true },

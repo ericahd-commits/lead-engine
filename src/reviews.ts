@@ -1,5 +1,6 @@
 import { logAudit } from "./audit.js";
 import { many, one, type Db } from "./db/db.js";
+import { applyFilters } from "./filters.js";
 import { phonesOnDnc } from "./pipeline/dnc.js";
 
 export class ReviewError extends Error {}
@@ -32,6 +33,8 @@ export async function decideLeads(
       `SELECT id FROM leads
        WHERE id IN (SELECT (jsonb_array_elements_text($1::jsonb))::int)
          AND status IN (SELECT jsonb_array_elements_text($2::jsonb))
+         -- A lead a filter holds is let through by changing the rule (the Filters page), not here.
+         AND NOT (status = 'rejected' AND filter_hold IS NOT NULL)
        ORDER BY id FOR UPDATE`,
       [JSON.stringify(leadIds), JSON.stringify(rule.from)],
     );
@@ -149,6 +152,8 @@ export async function approveEnrichRun(
     const run = await one<{ status: string }>(tx, "SELECT status FROM enrich_runs WHERE id = $1", [input.runId]);
     if (!run) throw new ReviewError("That enrichment run does not exist.");
     if (run.status !== "done") throw new ReviewError("This run has not finished, so there is nothing to approve yet.");
+    // Google's own category or website can show what the scraped row did not.
+    await applyFilters(tx);
     const leads = await many<{ id: number; closed: boolean | null; outcome: string; reviews: number | null }>(
       tx,
       `SELECT l.id, e.permanently_closed AS closed, e.outcome, e.reviews_count AS reviews

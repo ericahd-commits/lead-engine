@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { createBatch, getBatch, getBatchLeads } from "../src/exports.js";
-import { notEligible, notFit } from "../src/notFit.js";
+import { notEligible } from "../src/notFit.js";
 import { decideLeads } from "../src/reviews.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
-import { industryOf, judgeTopic, topicFor } from "../src/topics.js";
+import { groupOf, industryOf, judgeTopic, topicFor } from "../src/topics.js";
 import { addUser, freshDb, importCsv } from "./helpers.js";
 
 const CSV =
@@ -16,7 +16,7 @@ const CSV =
 
 describe("the category check", () => {
   it("knows the industry of a scrape by its name, and leaves a mixed scrape alone", () => {
-    for (const name of ["Octoparse: Beauty Salon – CA", "Octoparse: Lash / Brow – CA", "Octoparse: Hair Salon / Barber – CA", "Octoparse: Med Spa – CA", "Octoparse: Spa / Massage – CA"]) {
+    for (const name of ["Octoparse: Beauty Salon – CA", "Octoparse: Lash / Brow – CA", "Octoparse: Hair Salon / Barber – CA", "Octoparse: Med Spa – CA"]) {
       expect(topicFor(name)?.key, name).toBe("beauty");
     }
     for (const [name, key] of [
@@ -29,6 +29,7 @@ describe("the category check", () => {
       ["Octoparse: Pilates / Barre – CA", "fitness"],
       ["Octoparse: Chiropractic – CA", "wellness"],
       ["Octoparse: Weight Loss – CA", "wellness"],
+      ["Octoparse: Spa / Massage – CA", "wellness"],
       ["Octoparse: Referrizer Imaging 2026-11-09 IMG-P1-T15 Denver", "imaging"],
     ] as const) {
       expect(topicFor(name)?.key, name).toBe(key);
@@ -55,16 +56,40 @@ describe("the category check", () => {
     expect(fits("Referrizer Imaging", "Medical clinic", "Denver Imaging Center")).toBe("on");
     expect(industryOf({ categories: ["Gym"], name: "Iron Gym" })?.key).toBe("fitness");
     expect(industryOf({ categories: ["Plumber"], name: "X" })?.key).toBe("home");
-    // Two industries share massage; sorted by industry it counts as beauty.
-    expect(industryOf({ categories: ["Massage therapist"], name: "X" })?.key).toBe("beauty");
+    // Massage and spas are wellness, medical spas are beauty (Alonso's lists).
+    expect(industryOf({ categories: ["Massage therapist"], name: "X" })?.key).toBe("wellness");
+    expect(industryOf({ categories: ["Medical spa"], name: "X" })?.key).toBe("beauty");
     expect(industryOf({ categories: ["Hotel"], name: "Grand Hotel" })).toBeNull();
     expect(industryOf({ categories: [null], name: "Glow Lash Studio" })).toBeNull();
+  });
+
+  it("groups leads the way the VICIdial lists are split", () => {
+    const group = (category: string | null, name = "Some Business", source = "Octoparse: Mixed cities") => groupOf({ categories: [category], name, source });
+    for (const [key, categories] of Object.entries({
+      fitness: ["Gym", "Fitness center", "Personal trainer", "Martial arts school", "Boxing gym", "Dance school", "Ballet school", "Yoga studio", "Pilates studio", "Gymnastics center", "Rock climbing gym", "Self defense school"],
+      wellness: ["Acupuncture clinic", "Massage spa", "Thai massage therapist", "Chiropractor", "Spa", "Day spa", "Health spa", "Naturopathic practitioner", "Wellness center", "Nutritionist", "Foot massage parlor"],
+      beauty: ["Barber shop", "Hair salon", "Beauty salon", "Medical spa", "Skin care clinic", "Laser hair removal service", "Eyebrow bar", "Eyelash salon"],
+      home: ["Plumber", "HVAC contractor", "Air conditioning repair service"],
+      pets: ["Veterinarian", "Pet groomer"],
+      imaging: ["Medical diagnostic imaging center"],
+      other: ["Amusement park", "Coaching center", "Amusement center", "Community center", "Store", "Cosmetic dentist", "Oral and maxillofacial surgeon", "Swimming pool repair service", "Guidance counselor"],
+    })) {
+      for (const category of categories) expect(group(category), category).toBe(key);
+    }
+    // Google's own category is read before the scraped one, and the name only after both.
+    expect(groupOf({ categories: ["Massage spa", "Medical spa"], name: "X", source: null })).toBe("wellness");
+    expect(group("Medical clinic", "Serenity Med Spa")).toBe("beauty");
+    expect(group("Medical clinic", "Brown Family Clinic")).toBe("other");
+    // No category at all: by the name, then by what the scrape was looking for.
+    expect(group(null, "Iron Gym")).toBe("fitness");
+    expect(group("null", "Mystery Place", "Octoparse: HVAC – CA")).toBe("home");
+    expect(group(null, "Mystery Place")).toBe("other");
   });
 
   it("judges a lead by its Google category, with the name as a second chance", () => {
     const beauty = topicFor("Beauty Salon – CA")!;
     const judge = (category: string | null, name = "Some Business") => judgeTopic(beauty, { categories: [category], name });
-    for (const category of ["Beauty salon", "Medical spa", "Barber shop", "Massage therapist", "Permanent make-up clinic", "Day spa", "Skin care clinic", "Eyebrow bar", "Waxing hair removal service", "Dermatologist"]) {
+    for (const category of ["Beauty salon", "Medical spa", "Barber shop", "Laser hair removal service", "Permanent make-up clinic", "Facial spa", "Skin care clinic", "Eyebrow bar", "Waxing hair removal service", "Dermatologist"]) {
       expect(judge(category), category).toBe("on");
     }
     for (const category of ["Gym", "Hotel", "Chiropractor", "Wellness center", "Dessert shop", "Tattoo shop", "IV therapy service"]) {
@@ -87,21 +112,12 @@ describe("the category check", () => {
     const ids = (await db.query<{ id: number }>("SELECT id FROM leads WHERE run_id = $1 ORDER BY id", [runId])).rows.map((row) => row.id);
     await decideLeads(db, { user: rita, leadIds: ids, decision: "approve", reason: null });
 
-    // The "Not a fit" page lists the same leads, before any batch exists.
-    const window = await notFit(db);
-    expect(window).toMatchObject({ checked: 4, unknown: 1, categories: [{ category: "Gym", leads: 1 }, { category: "Hotel", leads: 1 }] });
-    expect(window.leads.map((lead) => lead.business_name).sort()).toEqual(["Grand Hotel", "Iron Gym"]);
-    expect(window.scrapes).toEqual([{ name: "Octoparse: Beauty Salon – CA", runId, leads: 2 }]);
-    // A lead the checks held back goes nowhere, so it is left out unless asked for.
-    await db.query("UPDATE leads SET status = 'in_vici' WHERE business_name = 'Iron Gym'");
-    expect((await notFit(db)).leads.map((lead) => lead.business_name)).toEqual(["Grand Hotel"]);
-    expect((await notFit(db, { includeHeld: true })).leads).toHaveLength(2);
     // The "Not eligible" page sorts every lead that was set aside by the reason.
     await db.query("UPDATE leads SET status = 'in_vici', status_reason = 'Already in VICIdial list 500220' WHERE business_name = 'Iron Gym'");
     await db.query("UPDATE leads SET status = 'rejected', status_reason = 'Fewer than 9 Google reviews (it has 2).' WHERE business_name = 'Mystery Place'");
     const aside = await notEligible(db);
     expect(aside.leads.map((lead) => [lead.business_name, lead.reason, lead.detail]).sort()).toEqual([
-      ["Grand Hotel", "category", "Not beauty related"],
+      ["Grand Hotel", "category", "None of the industries the team works"],
       ["Iron Gym", "vici", "Already in VICIdial list 500220"],
       ["Mystery Place", "reviews", "Fewer than 9 Google reviews (it has 2)."],
     ]);
@@ -110,22 +126,35 @@ describe("the category check", () => {
     await db.query("UPDATE leads SET status = 'approved', status_reason = NULL WHERE business_name IN ('Mystery Place', 'Iron Gym')");
     await db.query("UPDATE leads SET status = 'approved' WHERE business_name = 'Iron Gym'");
 
+    // One batch per industry. The lead with no category goes with what its scrape was looking for.
     const made = await createBatch(db, { user: rita, name: "Week 49", targetRef: null, runId: null });
-    expect(made).toMatchObject({ leadCount: 3, offTopic: false, other: { leadCount: 2, label: "beauty" } });
-    expect((await getBatchLeads(db, made.batchId)).map((lead) => lead.business_name)).toEqual(["Glow Lash Studio", "Serenity Med Spa", "Mystery Place"]);
-    expect((await getBatchLeads(db, made.other!.batchId)).map((lead) => lead.business_name)).toEqual(["Iron Gym", "Grand Hotel"]);
-    const main = await getBatch(db, made.batchId);
-    expect(main.topic_json).toMatchObject({ label: "beauty", offTopic: false, checked: 2, unknown: 1, moved: 2, otherBatchId: made.other!.batchId });
-    const other = await getBatch(db, made.other!.batchId);
-    expect(other).toMatchObject({ name: "Week 49 (not beauty related)", status: "draft" });
-    expect(other.topic_json?.categories).toEqual([
-      { category: "Gym", leads: 1 },
-      { category: "Hotel", leads: 1 },
+    expect(made.batches.map((batch) => [batch.group, batch.leadCount, batch.draft])).toEqual([
+      ["fitness", 1, false],
+      ["beauty", 3, false],
+      ["other", 1, true],
     ]);
+    const [fitness, beauty, other] = made.batches;
+    expect(made).toMatchObject({ batchId: fitness!.batchId, leadCount: 1 });
+    const namesIn = async (batchId: number) => (await getBatchLeads(db, batchId)).map((lead) => lead.business_name);
+    expect(await namesIn(fitness!.batchId)).toEqual(["Iron Gym"]);
+    expect(await namesIn(beauty!.batchId)).toEqual(["Glow Lash Studio", "Serenity Med Spa", "Mystery Place"]);
+    expect(await namesIn(other!.batchId)).toEqual(["Grand Hotel"]);
+    expect(await getBatch(db, beauty!.batchId)).toMatchObject({
+      name: "Week 49 · Beauty",
+      status: "draft",
+      topic_json: {
+        group: "beauty",
+        unknown: 1,
+        siblings: [
+          { batchId: fitness!.batchId, groupName: "Fitness", leads: 1 },
+          { batchId: other!.batchId, groupName: "Other", leads: 1 },
+        ],
+      },
+    });
     await db.close();
   });
 
-  it("does nothing when it is switched off, or when the name of the scrape says no industry", async () => {
+  it("sorts a mixed scrape by category and name, and makes one batch when it is switched off", async () => {
     const db = await freshDb();
     const rita = await addUser(db, "Rita", "reviewer");
     const ann = await addUser(db, "Ann", "admin");
@@ -135,13 +164,14 @@ describe("the category check", () => {
       await decideLeads(db, { user: rita, leadIds: ids, decision: "approve", reason: null });
     };
     await approveAll("Octoparse: Booking CRM Leads Pilot");
-    const plumbing = await createBatch(db, { user: rita, name: "Plumbing", targetRef: null, runId: null });
-    expect(plumbing).toMatchObject({ leadCount: 5, other: null });
-    expect((await getBatch(db, plumbing.batchId)).topic_json).toBeNull();
+    const mixed = await createBatch(db, { user: rita, name: "Mixed", targetRef: null, runId: null });
+    expect(mixed.batches.map((batch) => [batch.group, batch.leadCount])).toEqual([["fitness", 1], ["beauty", 2], ["other", 2]]);
 
     await saveSettings(db, { ...DEFAULT_SETTINGS, categoryCheck: false }, ann.id);
     await approveAll("Octoparse: Beauty Salon – CA");
-    expect(await createBatch(db, { user: rita, name: "Beauty", targetRef: null, runId: null })).toMatchObject({ leadCount: 5, other: null });
+    const whole = await createBatch(db, { user: rita, name: "Beauty", targetRef: null, runId: null });
+    expect(whole).toMatchObject({ leadCount: 5, batches: [{ group: null, draft: false }] });
+    expect(await getBatch(db, whole.batchId)).toMatchObject({ name: "Beauty", topic_json: null });
     await db.close();
   });
 });

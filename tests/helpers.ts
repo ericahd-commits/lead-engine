@@ -35,3 +35,8 @@ export async function leadStatuses(db: Db, runId: number): Promise<{ name: strin
   );
   return result.rows;
 }
+
+/** Switches off splitting an export by industry, for tests that are about the batch itself. */
+export async function oneBatch(db: Db): Promise<void> {
+  await db.query("INSERT INTO settings (key, value) VALUES ('categoryCheck', 'false'::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value");
+}
