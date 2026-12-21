@@ -8,6 +8,8 @@ import {
   executeDncListDelete,
   executeKnownListDelete,
   executeRunDelete,
+  NOTHING_TO_DELETE,
+  nothingToDelete,
 } from "./deletes.js";
 import { describeEnrichRun, getEnrichRun } from "./enrich.js";
 import { batchSnapshot, checkBatch, getBatch } from "./exports.js";
@@ -79,9 +81,7 @@ export async function requestApproval(
     }
     if (input.subjectType === "run") {
       const info = await describeRunDelete(tx, input.subjectId);
-      if (info.inExportBatches > 0) {
-        throw new ApprovalError("This import has leads in an export batch, so it cannot be deleted.");
-      }
+      if (nothingToDelete(info)) throw new ApprovalError(NOTHING_TO_DELETE);
     }
 
     const { hash, estimate } = await describeSubject(tx, input.subjectType, input.subjectId);
@@ -236,7 +236,13 @@ export async function decideApproval(
     if (approval.subject_type === "run") {
       const info = await executeRunDelete(tx, approval.subject_id, input.user);
       await tx.query("UPDATE approvals SET status = 'used' WHERE id = $1", [approval.id]);
-      return { outcome: "approved" as const, message: `Import deleted: ${info.leads} lead(s) and ${info.rawRecords} raw row(s) removed.` };
+      return {
+        outcome: "approved" as const,
+        message:
+          info.inExportBatches > 0
+            ? `Import cleared: ${info.leads} lead(s) and ${info.rawRecords} raw row(s) removed. The ${info.inExportBatches} lead(s) in an export batch were kept.`
+            : `Import deleted: ${info.leads} lead(s) and ${info.rawRecords} raw row(s) removed.`,
+      };
     }
     if (approval.subject_type === "known_list") {
       const info = await executeKnownListDelete(tx, approval.subject_id, input.user);

@@ -520,7 +520,7 @@ const ESTIMATE_LABELS: Record<string, string> = {
   source: "Source",
   fileName: "File",
   rawRecords: "Raw rows",
-  inExportBatches: "Leads in export batches",
+  inExportBatches: "Leads in an export batch, which stay",
   duplicatesPointingHere: "Duplicates elsewhere that return to review",
   name: "List",
   numbers: "Numbers",

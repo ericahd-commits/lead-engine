@@ -185,6 +185,15 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     const deleteAsked = new Set(
       (await many<{ subject_id: number }>(db, "SELECT subject_id FROM approvals WHERE subject_type = 'run' AND status = 'pending'")).map((row) => row.subject_id),
     );
+    // How many leads of each scrape are in an export batch. A delete leaves those where they are.
+    const batchedOf = new Map(
+      (
+        await many<{ run_id: number; n: number }>(
+          db,
+          "SELECT l.run_id, count(*)::int AS n FROM leads l WHERE EXISTS (SELECT 1 FROM export_batch_leads b WHERE b.lead_id = l.id) GROUP BY l.run_id",
+        )
+      ).map((row) => [row.run_id, row.n]),
+    );
     const running = runs.some((run) => run.status === "running");
     const vici = await getViciState(db, config);
     // The pending approval for each run, so an admin can approve right here.
@@ -349,7 +358,11 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                     type="submit"
                     formaction={`/imports/${scrape.id}/request-delete`}
                     formnovalidate
-                    onclick="return confirm('Ask to delete this whole scrape and all of its leads? An admin has to approve it, and it cannot be undone.')"
+                    onclick={
+                      (batchedOf.get(scrape.id) ?? 0) > 0
+                        ? `return confirm('Ask to delete what is left of this scrape? Its ${count(batchedOf.get(scrape.id)!)} lead(s) already in an export batch stay; every other lead of it is deleted. An admin has to approve it, and it cannot be undone.')`
+                        : "return confirm('Ask to delete this whole scrape and all of its leads? An admin has to approve it, and it cannot be undone.')"
+                    }
                   >
                     Delete this scrape
                   </button>

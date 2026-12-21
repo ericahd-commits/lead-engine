@@ -2,7 +2,7 @@ import { HTTPException } from "hono/http-exception";
 import { requestApproval } from "../../approvals.js";
 import { many, one } from "../../db/db.js";
 import { startViciCheck } from "../../viciCheck.js";
-import { describeRunDelete } from "../../deletes.js";
+import { describeRunDelete, nothingToDelete } from "../../deletes.js";
 import { autoImport, createImport, getSuggestedMapping, ImportError, KEY_LABEL, processImport, rematchImport, type AutoNote, type RunSummary, type Searches } from "../../pipeline/importRun.js";
 import { setCategoryColumn } from "../../pipeline/categoryColumn.js";
 import { getKnownState } from "../../pipeline/known.js";
@@ -509,9 +509,9 @@ async function DeleteCard({ c, runId, db }: { c: Ctx; runId: number; db: Deps["d
   return (
     <div class="card">
       <h2>Delete this import</h2>
-      {info.inExportBatches > 0 ? (
+      {nothingToDelete(info) ? (
         <p class="muted small">
-          {count(info.inExportBatches)} lead(s) from this import are in an export batch, so it cannot be deleted.
+          The {count(info.inExportBatches)} lead(s) left in this import are in an export batch and stay, so there is nothing to delete.
         </p>
       ) : pending ? (
         <p class="muted small">
@@ -522,6 +522,9 @@ async function DeleteCard({ c, runId, db }: { c: Ctx; runId: number; db: Deps["d
           <Csrf session={session} />
           <p class="muted small">
             This would remove {count(info.leads)} lead(s) and {count(info.rawRecords)} raw row(s) for good. It cannot be undone.
+            {info.inExportBatches > 0
+              ? ` The ${count(info.inExportBatches)} lead(s) of this import that are in an export batch stay, so what was exported keeps its record.`
+              : ""}
             {info.duplicatesPointingHere > 0
               ? ` ${count(info.duplicatesPointingHere)} lead(s) from other imports that were marked as duplicates of these would go back to review.`
               : ""}{" "}

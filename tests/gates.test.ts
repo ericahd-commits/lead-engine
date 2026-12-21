@@ -228,11 +228,33 @@ describe("the delete gate", () => {
     await db.close();
   });
 
-  it("will not delete an import whose leads are in an export batch", async () => {
+  it("deletes what is left of a partly exported import and keeps the leads in an export batch", async () => {
     const db = await freshDb();
     const reviewer = await addUser(db, "Rita", "reviewer");
-    const { runId } = await approvedBatch(db, reviewer);
-    await expect(requestApproval(db, { user: reviewer, subjectType: "run", subjectId: runId })).rejects.toThrow(/export batch/);
+    const admin = await addUser(db, "Ann", "admin");
+    // Alpha and Beta go into a batch; Gamma and the in-file duplicate of Alpha are left over.
+    const { runId } = await importCsv(db, reviewer, `${THREE}Alpha Again,937-555-0101\n`);
+    const ids = (await db.query<{ id: number }>("SELECT id FROM leads WHERE run_id = $1 ORDER BY id", [runId])).rows.map((row) => row.id);
+    await decideLeads(db, { user: reviewer, leadIds: ids.slice(0, 2), decision: "approve", reason: null });
+    await oneBatch(db);
+    const { batchId } = await createBatch(db, { user: reviewer, name: "Week 48", targetRef: null, runId: null });
+    // A later file: one row repeats a lead that stays, one repeats a lead that goes.
+    const later = await importCsv(db, reviewer, "Name,Phone\nBeta Two,937-555-0102\nGamma Two,937-555-0103\n");
+    expect((await leadStatuses(db, later.runId)).map((lead) => lead.status)).toEqual(["duplicate", "duplicate"]);
+
+    const { approvalId } = await requestApproval(db, { user: reviewer, subjectType: "run", subjectId: runId });
+    const result = await decideApproval(db, config, { user: admin, approvalId, approve: true });
+    expect(result.message).toBe("Import cleared: 2 lead(s) and 2 raw row(s) removed. The 2 lead(s) in an export batch were kept.");
+
+    expect((await leadStatuses(db, runId)).map((lead) => lead.name)).toEqual(["Alpha Gym", "Beta Spa"]);
+    expect((await one<{ n: number }>(db, "SELECT count(*)::int AS n FROM raw_records WHERE run_id = $1", [runId]))!.n).toBe(2);
+    expect((await one<{ n: number }>(db, "SELECT count(*)::int AS n FROM leads WHERE run_id = $1 AND source_record_id IS NULL", [runId]))!.n).toBe(0);
+    expect((await checkBatch(db, batchId)).leadCount).toBe(2);
+    // The duplicate of the lead that stayed is still one; the duplicate of the removed lead is back in review.
+    expect((await leadStatuses(db, later.runId)).map((lead) => lead.status)).toEqual(["duplicate", "in_review"]);
+
+    // Nothing but batched leads is left, so a second delete has nothing to take.
+    await expect(requestApproval(db, { user: reviewer, subjectType: "run", subjectId: runId })).rejects.toThrow(/nothing to delete/);
     await db.close();
   });
 

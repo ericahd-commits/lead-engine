@@ -11,14 +11,25 @@ export type RunDeleteInfo = {
   runId: number;
   source: string;
   fileName: string | null;
+  // The leads and raw rows the delete removes. All of them, unless some leads are in an export batch.
   leads: number;
   rawRecords: number;
-  // Leads of this run that sit in an export batch. Any at all blocks the delete.
+  // Leads of this run that sit in an export batch. They stay, with their raw rows and the import
+  // itself, so what was exported keeps its record; everything else of the import is removed
+  // (asked on 22 Dec 2026: a partly exported scrape could not be deleted at all).
   inExportBatches: number;
-  // Leads from other imports marked as duplicates of leads in this run. They go back to review.
+  // Leads from other imports marked as duplicates of leads this removes. They go back to review.
   duplicatesPointingHere: number;
   canBeUndone: false;
 };
+
+// True for a lead (by its alias in the query) that is in any export batch.
+const batched = (lead: string) => `EXISTS (SELECT 1 FROM export_batch_leads b WHERE b.lead_id = ${lead}.id)`;
+
+// An import with nothing but batched leads left has nothing a delete could take away.
+export const nothingToDelete = (info: RunDeleteInfo) => info.inExportBatches > 0 && info.leads === 0 && info.rawRecords === 0;
+
+export const NOTHING_TO_DELETE = "Every lead left in this import is in an export batch, so there is nothing to delete.";
 
 export async function describeRunDelete(db: Db, runId: number): Promise<RunDeleteInfo> {
   const row = await one<{
@@ -31,12 +42,13 @@ export async function describeRunDelete(db: Db, runId: number): Promise<RunDelet
   }>(
     db,
     `SELECT s.name AS source, r.file_name,
-       (SELECT count(*)::int FROM leads l WHERE l.run_id = r.id) AS leads,
-       (SELECT count(*)::int FROM raw_records w WHERE w.run_id = r.id) AS raws,
-       (SELECT count(DISTINCT b.lead_id)::int FROM export_batch_leads b JOIN leads l ON l.id = b.lead_id WHERE l.run_id = r.id) AS in_batches,
+       (SELECT count(*)::int FROM leads l WHERE l.run_id = $1 AND NOT ${batched("l")}) AS leads,
+       (SELECT count(*)::int FROM raw_records w WHERE w.run_id = $1 AND w.id NOT IN (
+          SELECT l.source_record_id FROM leads l WHERE l.run_id = $1 AND l.source_record_id IS NOT NULL AND ${batched("l")})) AS raws,
+       (SELECT count(*)::int FROM leads l WHERE l.run_id = $1 AND ${batched("l")}) AS in_batches,
        (SELECT count(DISTINCT d.id)::int FROM dedupe_matches m
-          JOIN leads o ON o.id = m.matched_lead_id AND o.run_id = r.id
-          JOIN leads d ON d.id = m.lead_id AND d.run_id <> r.id AND d.status = 'duplicate') AS dependents
+          JOIN leads o ON o.id = m.matched_lead_id AND o.run_id = $1 AND NOT ${batched("o")}
+          JOIN leads d ON d.id = m.lead_id AND d.run_id <> $1 AND d.status = 'duplicate') AS dependents
      FROM runs r JOIN sources s ON s.id = r.source_id WHERE r.id = $1`,
     [runId],
   );
@@ -54,28 +66,37 @@ export async function describeRunDelete(db: Db, runId: number): Promise<RunDelet
   };
 }
 
-// Deletes an import with its raw rows and leads. Callers must have passed the delete gate.
+// Deletes an import with its raw rows and leads. Leads in an export batch are the exception:
+// they stay, with their raw rows and the import, and the rest goes. Callers must have passed
+// the delete gate.
 export async function executeRunDelete(db: Db, runId: number, user: User): Promise<RunDeleteInfo> {
   return await db.tx(async (tx) => {
     const info = await describeRunDelete(tx, runId);
-    if (info.inExportBatches > 0) {
-      throw new DeleteError(
-        `${info.inExportBatches} lead(s) from this import are in an export batch. An import with exported or batched leads cannot be deleted.`,
-      );
-    }
+    if (nothingToDelete(info)) throw new DeleteError(NOTHING_TO_DELETE);
 
-    // Leads elsewhere that were only duplicates because of this import must not be left pointing
-    // at nothing. Per original, the earliest of them returns to review and the rest point at it.
+    // Leads elsewhere that were only duplicates because of the leads removed here must not be
+    // left pointing at nothing. Per original, the earliest of them returns to review and the rest
+    // point at it. A duplicate of a lead that stays is left as it is.
     const dependents = await many<{ lead_id: number; matched_lead_id: number; rule_used: string }>(
       tx,
       `SELECT m.lead_id, m.matched_lead_id, m.rule_used FROM dedupe_matches m
-       JOIN leads o ON o.id = m.matched_lead_id AND o.run_id = $1
+       JOIN leads o ON o.id = m.matched_lead_id AND o.run_id = $1 AND NOT ${batched("o")}
        JOIN leads d ON d.id = m.lead_id AND d.run_id <> $1 AND d.status = 'duplicate'
        WHERE m.match_type = 'internal' ORDER BY m.lead_id`,
       [runId],
     );
 
-    await tx.query("DELETE FROM runs WHERE id = $1", [runId]);
+    if (info.inExportBatches === 0) {
+      await tx.query("DELETE FROM runs WHERE id = $1", [runId]);
+    } else {
+      await tx.query(`DELETE FROM leads l WHERE l.run_id = $1 AND NOT ${batched("l")}`, [runId]);
+      // Only batched leads are left now; their raw rows are the ones that stay.
+      await tx.query(
+        `DELETE FROM raw_records w WHERE w.run_id = $1 AND w.id NOT IN (
+           SELECT l.source_record_id FROM leads l WHERE l.run_id = $1 AND l.source_record_id IS NOT NULL)`,
+        [runId],
+      );
+    }
 
     const heirs = new Map<string, number>();
     for (const dependent of dependents) {
@@ -106,7 +127,10 @@ export async function executeRunDelete(db: Db, runId: number, user: User): Promi
       }
     }
 
-    await logAudit(tx, user, "delete.run_deleted", `run:${runId}`, { ...info, returnedToReview: heirs.size });
+    await logAudit(tx, user, info.inExportBatches > 0 ? "delete.run_leftovers_deleted" : "delete.run_deleted", `run:${runId}`, {
+      ...info,
+      returnedToReview: heirs.size,
+    });
     return info;
   });
 }
