@@ -4,7 +4,7 @@ import type { FetchLike } from "../adapters/octoparse.js";
 import { ApifyError } from "../adapters/apify.js";
 import { OctoparseError } from "../adapters/octoparse.js";
 import { EnrichError } from "../enrich.js";
-import { ApprovalError } from "../approvals.js";
+import { ApprovalError, type ApprovalListItem } from "../approvals.js";
 import { AuthError, type Role, type Session } from "../auth.js";
 import type { Config } from "../config.js";
 import type { Db } from "../db/db.js";
@@ -21,7 +21,17 @@ import { ReviewError } from "../reviews.js";
 export type FormData = Record<string, string | File | (string | File)[]>;
 // The counts the sidebar shows on every page.
 // inReview is the number of leads a person has to look at; autoReview says leads are approved by rule.
-export type NavState = { pending: number; unmapped: number; inReview: number; autoReview: boolean; externalWrites: boolean };
+// confirmHere: this person can approve what they ask for, so they are asked in a popup on the page
+// they are on instead of being sent to Approvals. confirm: the request that popup is showing now.
+export type NavState = {
+  pending: number;
+  unmapped: number;
+  inReview: number;
+  autoReview: boolean;
+  externalWrites: boolean;
+  confirmHere: boolean;
+  confirm: ApprovalListItem | null;
+};
 export type Env = { Variables: { session: Session; form: FormData; nav: NavState } };
 export type App = Hono<Env>;
 export type Ctx = Context<Env>;
@@ -92,6 +102,37 @@ export function withMessage(path: string, kind: "ok" | "err", message: string): 
 
 export function ok(c: Ctx, path: string, message: string): Response {
   return c.redirect(withMessage(path, "ok", message), 303);
+}
+
+// A path inside this app, as a form or a link may name it, without the message and popup of the
+// page it came from. "" for anything that could lead somewhere else.
+export function localPath(path: string): string {
+  if (!path.startsWith("/") || path.startsWith("//") || path.startsWith("/\\")) return "";
+  try {
+    const url = new URL(path, "http://local");
+    if (url.origin !== "http://local") return "";
+    for (const key of ["ok", "err", "confirm"]) url.searchParams.delete(key);
+    return `${url.pathname}${url.search}`;
+  } catch {
+    return "";
+  }
+}
+
+// The page with the confirm popup for one waiting request on it.
+export function confirmPath(path: string, approvalId: number): string {
+  const url = new URL(localPath(path) || "/", "http://local");
+  url.searchParams.set("confirm", String(approvalId));
+  return `${url.pathname}${url.search}`;
+}
+
+// After a request that needs an admin (asked on 22 Dec 2026: going to Approvals and back for every
+// step took too long). Someone who can approve it is asked to confirm in a popup on the page they
+// came from. Anyone else goes back to that page and is told it waits for an admin.
+export function confirmOrWait(c: Ctx, input: { approvalId: number; fallback: string; waiting: string; also?: string }): Response {
+  const back = localPath(refererPath(c, input.fallback)) || input.fallback;
+  if (!c.get("nav").confirmHere) return ok(c, back, `${input.waiting}${input.also ?? ""}`);
+  const here = confirmPath(back, input.approvalId);
+  return c.redirect(input.also?.trim() ? withMessage(here, "ok", input.also.trim()) : here, 303);
 }
 
 // Mistakes a person can fix (a bad file, a missing reason, an action that is not allowed yet).

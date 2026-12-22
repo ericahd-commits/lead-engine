@@ -1,7 +1,7 @@
 import { requestApproval } from "../../approvals.js";
 import { DncError, getDncState, recheckDnc, uploadDncList } from "../../pipeline/dnc.js";
 import { loadSettings } from "../../settings.js";
-import { file, idParam, need, ok, readUpload, str, type App, type Deps } from "../http.js";
+import { confirmOrWait, file, idParam, need, ok, readUpload, str, type App, type Deps } from "../http.js";
 import { count } from "../views.js";
 
 // The DNC lists are shown on the Checks screen; these are the actions behind it.
@@ -42,7 +42,7 @@ export function registerDncRoutes(app: App, { db, config }: Deps): void {
 
   app.post("/dnc/:id/request-delete", async (c) => {
     const session = need(c, "reviewer");
-    await requestApproval(db, { user: session.user, subjectType: "dnc_list", subjectId: idParam(c) });
-    return ok(c, "/approvals", "Delete requested. The list stays in force until an admin approves.");
+    const { approvalId } = await requestApproval(db, { user: session.user, subjectType: "dnc_list", subjectId: idParam(c) });
+    return confirmOrWait(c, { approvalId, fallback: "/checks", waiting: "Delete requested. The list stays in force until an admin approves." });
   });
 }

@@ -516,3 +516,76 @@ describe("matching the columns without a person", () => {
     await db.close();
   });
 });
+
+describe("confirming a request on the page it was made from", () => {
+  it("asks an admin in a popup there and comes back there, and leaves a reviewer's request waiting", async () => {
+    const { db, app } = await setup();
+    const reviewer = { id: 2, email: "rita@example.test", name: "Rita", role: "reviewer" as const, active: true };
+    const first = await importCsv(db, reviewer, "Name,Phone,Category\nAlpha Gym,937-555-0101,Gym\n", "Octoparse: Fitness – OH");
+    const second = await importCsv(db, reviewer, "Name,Phone,Category\nBeta Spa,937-555-0102,Massage spa\n", "Octoparse: Spa – OH");
+    const ann = new Browser(app);
+    await ann.login("ann");
+    const rita = new Browser(app);
+    await rita.login("rita");
+
+    // A reviewer cannot approve, so the request waits and they stay on the page they asked from.
+    const asked = await rita.post(`/imports/${first.runId}/request-delete`, {}, { referer: "/enrich?categories=all" });
+    expect(asked.location).toMatch(/^\/enrich\?categories=all&ok=Delete\+requested/);
+    expect((await rita.get("/enrich?confirm=1")).text).not.toContain('class="modal-back"');
+
+    // An admin is taken to the popup for it from the page, without a stop at Approvals.
+    const enrich = (await ann.get("/enrich")).text;
+    expect(enrich).toContain('href="/enrich?confirm=1"');
+    expect(enrich).not.toContain("return confirm('Ask to delete");
+    const popup = (await ann.get("/enrich?categories=all&confirm=1")).text.replace(/\s+/g, " ");
+    expect(popup).toContain('class="modal-back"');
+    expect(popup).toContain(`Delete an import and its leads #${first.runId}`);
+    expect(popup).toContain("Rita asked for this");
+    expect(popup).toContain("Approve and delete now");
+    expect(popup).toContain('name="back" value="/enrich?categories=all"');
+    const done = await ann.post("/approvals/1/decide", { decision: "approve", back: "/enrich?categories=all" });
+    expect(done.location).toMatch(/^\/enrich\?categories=all&ok=Import\+deleted/);
+    expect((await db.query("SELECT 1 FROM runs WHERE id = $1", [first.runId])).rows).toHaveLength(0);
+    // Once decided, the popup is gone even if the address still names it.
+    expect((await ann.get("/enrich?confirm=1")).text).not.toContain('class="modal-back"');
+
+    // The admin's own request: straight to the popup on the page it was asked from.
+    const own = await ann.post(`/imports/${second.runId}/request-delete`, { note: "wrong file" }, { referer: `/imports/${second.runId}` });
+    expect(own.location).toBe(`/imports/${second.runId}?confirm=2`);
+    const ownPopup = (await ann.get(own.location!)).text.replace(/\s+/g, " ");
+    expect(ownPopup).toContain("You asked for this");
+    expect(ownPopup).toContain("&quot;wrong file&quot;");
+    // Cancelling changes nothing and stays on the page.
+    const cancelled = await ann.post("/approvals/2/decide", { decision: "reject", back: `/imports/${second.runId}` });
+    expect(cancelled.location).toMatch(new RegExp(`^/imports/${second.runId}\\?ok=Request\\+rejected`));
+    expect((await db.query("SELECT 1 FROM runs WHERE id = $1", [second.runId])).rows).toHaveLength(1);
+    // Approving from the import's own page leaves that page, which no longer exists.
+    const again = await ann.post(`/imports/${second.runId}/request-delete`, {}, { referer: `/imports/${second.runId}` });
+    expect(again.location).toBe(`/imports/${second.runId}?confirm=3`);
+    const gone = await ann.post("/approvals/3/decide", { decision: "approve", back: `/imports/${second.runId}` });
+    expect(gone.location).toMatch(/^\/imports\?ok=Import\+deleted/);
+    // A return address outside the app is not followed.
+    const third = await importCsv(db, reviewer, "Name,Phone\nGamma Salon,937-555-0103\n", "Third file");
+    await ann.post(`/imports/${third.runId}/request-delete`, {}, { referer: "/imports" });
+    expect((await ann.post("/approvals/4/decide", { decision: "reject", back: "//evil.test/x" })).location).toMatch(/^\/approvals\?ok=/);
+    await db.close();
+  });
+
+  it("does not offer the popup to the person who asked when a second person has to approve", async () => {
+    const db = await freshDb();
+    const admin = await addUser(db, "Ann", "admin");
+    await addUser(db, "Bea", "admin");
+    const app = createApp({ db, config: testConfig({ requireSecondApprover: true }) });
+    const { runId } = await importCsv(db, admin, "Name,Phone\nAlpha Gym,937-555-0101\n");
+    const ann = new Browser(app);
+    await ann.login("ann");
+    const bea = new Browser(app);
+    await bea.login("bea");
+    const asked = await ann.post(`/imports/${runId}/request-delete`, {}, { referer: `/imports/${runId}` });
+    expect(asked.location).toMatch(new RegExp(`^/imports/${runId}\\?ok=Delete\\+requested`));
+    expect((await ann.get(`/imports/${runId}?confirm=1`)).text).not.toContain('class="modal-back"');
+    // The other admin can confirm it in the popup.
+    expect((await bea.get(`/imports/${runId}?confirm=1`)).text).toContain('class="modal-back"');
+    await db.close();
+  });
+});

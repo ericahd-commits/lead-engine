@@ -1,7 +1,7 @@
 import { ApprovalError, requestApproval } from "../../approvals.js";
 import { many, one, type Db } from "../../db/db.js";
 import { checkBatch, createBatch, type BatchTopic, ExportError, downloadBatch, type MadeBatch, getBatch, getBatchLeads, removeLeadsFromBatch, waitingByScrape } from "../../exports.js";
-import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
+import { can, confirmOrWait, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { loadSettings } from "../../settings.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
 import { loadCounts, loadTargets, planViciLoad, refillCounts, movedCounts, refillLists, startViciLoad, startViciMoveList, startViciRefill, startViciRefillList, viciListRefillRunning, viciRefillRunning, ViciLoadError, type LoadPlan } from "../../viciLoad.js";
@@ -861,8 +861,8 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
   app.post("/exports/:id/request-approval", async (c) => {
     const session = need(c, "reviewer");
     const batchId = idParam(c);
-    await requestApproval(db, { user: session.user, subjectType: "export_batch", subjectId: batchId, note: str(c.get("form"), "note") });
-    return ok(c, `/exports/${batchId}`, "Approval requested. An admin has to approve before the file can be downloaded.");
+    const { approvalId } = await requestApproval(db, { user: session.user, subjectType: "export_batch", subjectId: batchId, note: str(c.get("form"), "note") });
+    return confirmOrWait(c, { approvalId, fallback: `/exports/${batchId}`, waiting: "Approval requested. An admin has to approve before the file can be downloaded." });
   });
 
   app.post("/exports/:id/load-vici", async (c) => {

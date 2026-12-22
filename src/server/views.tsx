@@ -1,7 +1,8 @@
 import { html } from "hono/html";
 import type { Child, FC } from "hono/jsx";
+import type { ApprovalListItem } from "../approvals.js";
 import type { Session } from "../auth.js";
-import { can, type Ctx } from "./http.js";
+import { can, localPath, type Ctx } from "./http.js";
 
 // The Referrizer design system: colours, type and radii come from its tokens. Red Hat Text is the
 // product typeface and Overpass the display one.
@@ -87,6 +88,9 @@ button.fold-toggle{height:auto;padding:0;border:none;background:none;font:inheri
 .le-js .fold-toggle .chev-box{display:grid}
 .le-js .fold:not(.open)>.fold-body{display:none}
 .le-js .fold:not(.open)>.fold-h{padding-bottom:20px}
+.modal-back{position:fixed;inset:0;z-index:15;background:rgba(20,24,40,.5);display:flex;padding:24px;overflow:auto}
+.modal{width:100%;max-width:760px;margin:auto;box-shadow:var(--shadow-md);animation:rzFade 180ms ease}
+.modal .tiles{margin:0}
 table.tight td{padding-top:8px;padding-bottom:8px}
 table.tight th{white-space:normal}
 table.tight th,table.tight td{padding-left:8px;padding-right:8px}
@@ -342,7 +346,6 @@ export const Page: FC<{
   const nav = c.get("nav");
   const top: NavItem[] = [
     { href: "/", label: "Overview", key: "home", tag: "Ov" },
-    { href: "/approvals", label: "Approvals", key: "approvals", tag: "Ap", badge: nav.pending },
   ];
   const steps: NavItem[] = [
     { href: "/scrape", label: "Scrape", key: "scrape", tag: "1", hint: "Octoparse tasks" },
@@ -358,6 +361,10 @@ export const Page: FC<{
     { href: "/not-eligible", label: "Not eligible", key: "noteligible", tag: "Ne" },
     // Which brands and words keep a lead from being worked (16 Dec 2026).
     { href: "/filters", label: "Lead filters", key: "filters", tag: "Fi" },
+    // No longer a stop on the way (22 Dec 2026): a request is confirmed in a popup on the page it
+    // was made on. This lists what still waits (a request by someone who cannot approve it, or a
+    // batch the app prepared by itself) and what was decided.
+    { href: "/approvals", label: "Approvals", key: "approvals", tag: "Ap", badge: nav.pending },
     { href: "/audit-log", label: "Audit log", key: "audit", tag: "Lg" },
     // Sending a list's details again, or loading a list into another one. Rarely needed.
     { href: "/vici-repair", label: "VICIdial repair", key: "vicirepair", tag: "Vr", admin: true },
@@ -433,8 +440,74 @@ export const Page: FC<{
           </main>
         </div>
       </div>
+      {nav.confirm ? <ConfirmPopup c={c} item={nav.confirm} /> : null}
       <Flash c={c} />
     </Shell>
+  );
+};
+
+export const APPROVAL_WHAT: Record<string, string> = {
+  export_batch: "Export a batch of leads",
+  run: "Delete an import and its leads",
+  dnc_list: "Delete a do-not-call list",
+  known_list: "Delete a VICIdial / Close file",
+  enrich_run: "Enrich leads on Apify (costs money)",
+};
+
+export const APPROVAL_KIND: Record<string, string> = {
+  export_batch: "Export",
+  run: "Delete an import",
+  dnc_list: "Delete a DNC list",
+  known_list: "Delete a VICIdial / Close file",
+  enrich_run: "Spend",
+};
+
+export const approveLabel = (item: Pick<ApprovalListItem, "action_type">) =>
+  item.action_type === "delete" ? "Approve and delete now" : item.action_type === "spend" ? "Approve and start the run" : "Approve";
+
+// The confirm step of a request, on the page it was made from: what it covers, as the Approvals
+// page shows it, and the same two answers. Closing it leaves the request waiting.
+const ConfirmPopup: FC<{ c: Ctx; item: ApprovalListItem }> = ({ c, item }) => {
+  const session = c.get("session");
+  const url = new URL(c.req.url);
+  const back = localPath(`${url.pathname}${url.search}`) || "/";
+  return (
+    <div class="modal-back">
+      <form method="post" action={`/approvals/${item.id}/decide`} class="card flush modal" role="dialog" aria-modal="true" aria-labelledby="confirm-h">
+        <Csrf session={session} />
+        <input type="hidden" name="back" value={back} />
+        <div class="pad" style="display:grid;gap:14px">
+          <div style="display:grid;gap:2px">
+            <span class="eyebrow">Confirm: {APPROVAL_KIND[item.subject_type] ?? item.subject_type}</span>
+            <h2 id="confirm-h" style="margin:0;font-size:18px">
+              {APPROVAL_WHAT[item.subject_type] ?? item.subject_type} #{item.subject_id}
+            </h2>
+            <span class="muted small">
+              {item.requested_by === session.user.id ? "You asked for this" : `${item.requester_name} asked for this`}
+              {item.note ? ` · "${item.note}"` : ""}. Nothing has been done yet.
+            </span>
+          </div>
+          <Estimate data={item.estimate_json} />
+          {item.estimate_json.dncNeverLoaded === true ? (
+            <div class="note warn">
+              <b>No DNC list is loaded.</b> Approving this exports leads that have not been scrubbed against any do-not-call list.
+            </div>
+          ) : null}
+        </div>
+        <div class="card-f">
+          <a class="fill small" href={back} data-later title="Closes this and leaves the request waiting. It can be decided later, under Approvals.">
+            Decide later
+          </a>
+          <button class="danger" type="submit" name="decision" value="reject">
+            Cancel it
+          </button>
+          <button class="primary lift" type="submit" name="decision" value="approve">
+            {approveLabel(item)}
+          </button>
+        </div>
+      </form>
+      <script dangerouslySetInnerHTML={{ __html: "document.addEventListener('keydown',function(e){if(e.key==='Escape'){var a=document.querySelector('[data-later]');if(a)location.href=a.getAttribute('href')}});" }} />
+    </div>
   );
 };
 

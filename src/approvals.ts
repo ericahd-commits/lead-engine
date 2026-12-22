@@ -238,6 +238,8 @@ export async function decideApproval(
       await tx.query("UPDATE approvals SET status = 'used' WHERE id = $1", [approval.id]);
       return {
         outcome: "approved" as const,
+        subjectType: approval.subject_type,
+        subjectId: approval.subject_id,
         message:
           info.inExportBatches > 0
             ? `Import cleared: ${info.leads} lead(s) and ${info.rawRecords} raw row(s) removed. The ${info.inExportBatches} lead(s) in an export batch were kept.`
@@ -275,6 +277,18 @@ export type ApprovalListItem = {
   requester_name: string;
   decider_name: string | null;
 };
+
+// One request that still waits, for the popup that asks an admin to confirm it. Null once decided.
+export async function pendingApproval(db: Db, approvalId: number): Promise<ApprovalListItem | null> {
+  return await one<ApprovalListItem>(
+    db,
+    `SELECT a.id, a.action_type, a.subject_type, a.subject_id, a.status, a.estimate_json, a.note, a.decision_note,
+            a.requested_by, a.requested_at, a.decided_at, r.name AS requester_name, NULL::text AS decider_name
+     FROM approvals a JOIN users r ON r.id = a.requested_by
+     WHERE a.id = $1 AND a.status = 'pending'`,
+    [approvalId],
+  );
+}
 
 export async function listApprovals(db: Db, limit = 100): Promise<ApprovalListItem[]> {
   return await many<ApprovalListItem>(

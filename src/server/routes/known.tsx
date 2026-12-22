@@ -1,7 +1,7 @@
 import { requestApproval } from "../../approvals.js";
 import { getKnownState, KnownError, recheckKnown, uploadKnownList } from "../../pipeline/known.js";
 import { loadSettings } from "../../settings.js";
-import { file, idParam, need, ok, readUpload, str, type App, type Deps } from "../http.js";
+import { confirmOrWait, file, idParam, need, ok, readUpload, str, type App, type Deps } from "../http.js";
 import { count } from "../views.js";
 
 // The VICIdial and Close exports are shown on the Checks screen; these are the actions behind it.
@@ -41,7 +41,7 @@ export function registerKnownRoutes(app: App, { db, config }: Deps): void {
 
   app.post("/existing/:id/request-delete", async (c) => {
     const session = need(c, "reviewer");
-    await requestApproval(db, { user: session.user, subjectType: "known_list", subjectId: idParam(c) });
-    return ok(c, "/approvals", "Delete requested. The file stays in force until an admin approves.");
+    const { approvalId } = await requestApproval(db, { user: session.user, subjectType: "known_list", subjectId: idParam(c) });
+    return confirmOrWait(c, { approvalId, fallback: "/checks", waiting: "Delete requested. The file stays in force until an admin approves." });
   });
 }

@@ -8,7 +8,7 @@ import { setCategoryColumn } from "../../pipeline/categoryColumn.js";
 import { getKnownState } from "../../pipeline/known.js";
 import { FIELD_LABELS, HOW_LABEL, LEAD_FIELDS, type ColumnMapping } from "../../pipeline/mapping.js";
 import { loadSettings } from "../../settings.js";
-import { can, file, idParam, need, ok, readUpload, str, type App, type Ctx, type Deps } from "../http.js";
+import { can, confirmOrWait, confirmPath, file, idParam, need, ok, readUpload, str, type App, type Ctx, type Deps } from "../http.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
 type RunRow = {
@@ -463,8 +463,8 @@ export function registerImportRoutes(app: App, { db, config, fetchImpl }: Deps):
   app.post("/imports/:id/request-delete", async (c) => {
     const session = need(c, "reviewer");
     const runId = idParam(c);
-    await requestApproval(db, { user: session.user, subjectType: "run", subjectId: runId, note: str(c.get("form"), "note") });
-    return ok(c, "/approvals", "Delete requested. Nothing is deleted until an admin approves it.");
+    const { approvalId } = await requestApproval(db, { user: session.user, subjectType: "run", subjectId: runId, note: str(c.get("form"), "note") });
+    return confirmOrWait(c, { approvalId, fallback: `/imports/${runId}`, waiting: "Delete requested. Nothing is deleted until an admin approves it." });
   });
 }
 
@@ -505,7 +505,7 @@ async function DeleteCard({ c, runId, db }: { c: Ctx; runId: number; db: Deps["d
   const session = c.get("session");
   if (!can(session, "reviewer")) return null;
   const info = await describeRunDelete(db, runId);
-  const pending = await one(db, "SELECT 1 FROM approvals WHERE subject_type = 'run' AND subject_id = $1 AND status = 'pending'", [runId]);
+  const pending = await one<{ id: number }>(db, "SELECT id FROM approvals WHERE subject_type = 'run' AND subject_id = $1 AND status = 'pending'", [runId]);
   return (
     <div class="card">
       <h2>Delete this import</h2>
@@ -515,7 +515,8 @@ async function DeleteCard({ c, runId, db }: { c: Ctx; runId: number; db: Deps["d
         </p>
       ) : pending ? (
         <p class="muted small">
-          A delete request is waiting for an admin. <a href="/approvals">Open approvals</a>
+          A delete request is waiting for an admin.{" "}
+          {c.get("nav").confirmHere ? <a href={confirmPath(`/imports/${runId}`, pending.id)}>Decide it now</a> : <a href="/approvals">Open approvals</a>}
         </p>
       ) : (
         <form method="post" action={`/imports/${runId}/request-delete`} style="display:grid;gap:12px">

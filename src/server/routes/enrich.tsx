@@ -26,7 +26,7 @@ import { many } from "../../db/db.js";
 import { categoryState } from "../../pipeline/categoryColumn.js";
 import { loadSettings } from "../../settings.js";
 import { topicByKey, TOPICS } from "../../topics.js";
-import { can, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
+import { can, confirmOrWait, confirmPath, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { getViciState } from "../../viciCheck.js";
 import { Chip, count, Csrf, Page, render, when } from "../views.js";
 
@@ -218,9 +218,11 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
       (await many<{ run_id: number; n: number }>(db, "SELECT run_id, count(*)::int AS n FROM leads WHERE status = 'duplicate' GROUP BY run_id")).map((row) => [row.run_id, row.n]),
     );
     const setAside = await notPickedByScrape(db);
-    const deleteAsked = new Set(
-      (await many<{ subject_id: number }>(db, "SELECT subject_id FROM approvals WHERE subject_type = 'run' AND status = 'pending'")).map((row) => row.subject_id),
+    const deleteAsked = new Map(
+      (await many<{ subject_id: number; id: number }>(db, "SELECT subject_id, id FROM approvals WHERE subject_type = 'run' AND status = 'pending'")).map((row) => [row.subject_id, row.id]),
     );
+    // Someone who confirms a request in the popup is not also asked by the browser first.
+    const confirmHere = c.get("nav").confirmHere;
     // How many leads of each scrape are in an export batch. A delete leaves those where they are.
     const batchedOf = new Map(
       (
@@ -434,8 +436,8 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                   </button>
                 </h2>
                 {deleteAsked.has(scrape.id) ? (
-                  <a class="small" href="/approvals" style="font-weight:600">
-                    Delete requested
+                  <a class="small" href={confirmHere ? confirmPath("/enrich", deleteAsked.get(scrape.id)!) : "/approvals"} style="font-weight:600">
+                    {confirmHere ? "Delete requested: decide it now" : "Delete requested"}
                   </a>
                 ) : can(session, "reviewer") ? (
                   <button
@@ -444,7 +446,9 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                     formaction={`/imports/${scrape.id}/request-delete`}
                     formnovalidate
                     onclick={
-                      (batchedOf.get(scrape.id) ?? 0) > 0
+                      confirmHere
+                        ? undefined
+                        : (batchedOf.get(scrape.id) ?? 0) > 0
                         ? `return confirm('Ask to delete what is left of this scrape? Its ${count(batchedOf.get(scrape.id)!)} lead(s) already in an export batch stay; every other lead of it is deleted. An admin has to approve it, and it cannot be undone.')`
                         : "return confirm('Ask to delete this whole scrape and all of its leads? An admin has to approve it, and it cannot be undone.')"
                     }
@@ -884,10 +888,15 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
     }
     const made = await db.tx(async (tx) => {
       const run = await createEnrichRun(tx, { user: session.user, importId, limit, kind, categories, setAsideOthers });
-      await requestApproval(tx, { user: session.user, subjectType: "enrich_run", subjectId: run.runId });
-      return run;
+      const { approvalId } = await requestApproval(tx, { user: session.user, subjectType: "enrich_run", subjectId: run.runId });
+      return { ...run, approvalId };
     });
-    return ok(c, "/enrich", `Asked for approval to enrich ${count(made.leads)} lead(s), up to ${usd(made.maxCostUsd)}. Nothing is spent until an admin approves it.${aside(made.setAside)}`);
+    return confirmOrWait(c, {
+      approvalId: made.approvalId,
+      fallback: "/enrich",
+      waiting: `Asked for approval to enrich ${count(made.leads)} lead(s), up to ${usd(made.maxCostUsd)}. Nothing is spent until an admin approves it.`,
+      also: aside(made.setAside),
+    });
   });
 
   app.post("/enrich/set-aside-rest", async (c) => {

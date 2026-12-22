@@ -4,7 +4,7 @@ import { bodyLimit } from "hono/body-limit";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 import { secureHeaders } from "hono/secure-headers";
-import { listApprovals } from "../approvals.js";
+import { listApprovals, pendingApproval } from "../approvals.js";
 import { getSession, login, logout, SESSION_COOKIE, touchActive } from "../auth.js";
 import { many, one } from "../db/db.js";
 import { getDncState } from "../pipeline/dnc.js";
@@ -143,7 +143,14 @@ export function createApp(deps: Deps): Hono<Env> {
                   (SELECT count(*)::int FROM leads l WHERE l.status = 'in_review'${autoReview ? ` AND ${NEEDS_INFO}` : ""}) AS in_review`,
         )
       : null;
+    // Whoever can approve their own request confirms it in a popup. With the two-person rule on,
+    // nobody can, and a request of one's own is never offered for confirming.
+    const confirmHere = session.user.role === "admin" && !config.requireSecondApprover;
+    const asked = reading ? Number(c.req.query("confirm")) : 0;
+    const waiting = session.user.role === "admin" && Number.isInteger(asked) && asked > 0 ? await pendingApproval(db, asked) : null;
     c.set("nav", {
+      confirmHere,
+      confirm: waiting && !(config.requireSecondApprover && waiting.requested_by === session.user.id) ? waiting : null,
       pending: nav?.pending ?? 0,
       unmapped: nav?.unmapped ?? 0,
       inReview: nav?.in_review ?? 0,
