@@ -64,6 +64,27 @@ form.addEventListener('change',show);show();
 });
 })();`;
 
+// Each scrape's category table is folded to its heading, and the arrow in the heading opens it
+// (asked for by Ericah on 22 Dec 2026: the tables took up the whole page). Which ones are open is
+// kept for the browser tab, so the page's own reloads and a form sent from it do not fold them
+// again. A link to #categories-<import> opens that one. With scripts off every table stays open:
+// the folding style applies only once the first script has marked the page.
+const FOLD_READY_SCRIPT = `document.documentElement.classList.add('le-js');`;
+const FOLD_SCRIPT = `(function(){
+var KEY='le.enrich.open',saved={};
+try{saved=JSON.parse(sessionStorage.getItem(KEY)||'{}')||{}}catch(e){saved={}}
+function keep(){try{sessionStorage.setItem(KEY,JSON.stringify(saved))}catch(e){}}
+[].forEach.call(document.querySelectorAll('form[data-fold-of]'),function(form){
+var id=form.getAttribute('data-fold-of'),btn=form.querySelector('[data-fold]');if(!btn)return;
+function set(open){form.classList.toggle('open',open);btn.setAttribute('aria-expanded',open?'true':'false')}
+var open=form.classList.contains('open');
+if(location.hash==='#categories-'+id){open=true;saved[id]=1;keep()}
+else if(Object.prototype.hasOwnProperty.call(saved,id))open=!!saved[id];
+set(open);
+btn.addEventListener('click',function(){var now=!form.classList.contains('open');set(now);saved[id]=now?1:0;keep()});
+});
+})();`;
+
 type Discarded = { lead_id: number; business_name: string | null; outcome: string; outcome_reason: string | null; returned_name: string | null; returned_address: string | null };
 
 // Enrichment: a paid lookup on Apify of leads that passed the duplicate check. Asking is free;
@@ -340,14 +361,39 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
           </div>
         ) : null}
 
-        {categoryTables.map(({ scrape, rows: shownCategories, folded: foldedCategories, small: smallCategories }) => (
-          <form id={`categories-${scrape.id}`} method="post" action="/enrich" class="card flush" data-categories-of={String(scrape.id)} data-per-lead={String(perLead)}>
+        {categoryTables.length > 0 ? <script dangerouslySetInnerHTML={{ __html: FOLD_READY_SCRIPT }} /> : null}
+        {categoryTables.map(({ scrape, rows: shownCategories, folded: foldedCategories, small: smallCategories }) => {
+          // Folded to its heading unless it is the only table, or the one "Show them all" asked for.
+          const open = categoryTables.length === 1 || openCategories === "all" || openCategories === String(scrape.id);
+          return (
+          <form
+            id={`categories-${scrape.id}`}
+            method="post"
+            action="/enrich"
+            class={`card flush fold${open ? " open" : ""}`}
+            data-categories-of={String(scrape.id)}
+            data-fold-of={String(scrape.id)}
+            data-per-lead={String(perLead)}
+          >
             <Csrf session={session} />
             <input type="hidden" name="from" value="categories" />
             <input type="hidden" name="import_id" value={String(scrape.id)} />
-            <div class="card-h">
-              <div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap">
-                <h2 style="margin:0">Categories in {scrapeName(scrape.name)}</h2>
+            <div class="card-h fold-h">
+                <h2 style="margin:0">
+                  <button
+                    class="fold-toggle"
+                    type="button"
+                    data-fold
+                    aria-expanded={open ? "true" : "false"}
+                    aria-controls={`categories-body-${scrape.id}`}
+                    title="Show or hide the categories of this scrape"
+                  >
+                    <span class="chev-box" aria-hidden="true">
+                      <span class="chev"></span>
+                    </span>
+                    Categories in {scrapeName(scrape.name)}
+                  </button>
+                </h2>
                 {deleteAsked.has(scrape.id) ? (
                   <a class="small" href="/approvals" style="font-weight:600">
                     Delete requested
@@ -367,7 +413,12 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                     Delete this scrape
                   </button>
                 ) : null}
-              </div>
+                <span class="muted small fold-sum">
+                  {count(scrape.n)} waiting · at most {usd(scrape.n * perLead)}
+                </span>
+            </div>
+            <div class="fold-body" id={`categories-body-${scrape.id}`}>
+            <div class="card-h" style="padding-top:0">
               <span class="muted small">
                 The {count(scrape.n)} waiting lead(s) of this scrape only (import #{scrape.id}), by the category in its file. Tick the
                 categories to enrich; the run is made of this scrape's leads and no other's.{" "}
@@ -467,8 +518,10 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                 </button>
               </div>
             ) : null}
+            </div>
           </form>
-        ))}
+          );
+        })}
 
         {can(session, "reviewer") && eligible > 0 ? (
           <form id="new-run" method="post" action="/enrich" class="card flush">
@@ -529,6 +582,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
           </div>
           {running ? <script dangerouslySetInnerHTML={{ __html: REFRESH_SCRIPT }} /> : null}
           {categoryTables.length > 0 && can(session, "reviewer") ? <script dangerouslySetInnerHTML={{ __html: TICK_ALL_SCRIPT }} /> : null}
+          {categoryTables.length > 0 ? <script dangerouslySetInnerHTML={{ __html: FOLD_SCRIPT }} /> : null}
           {runs.length === 0 ? (
             <div class="empty">No enrichment runs yet.</div>
           ) : (

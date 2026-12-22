@@ -578,6 +578,19 @@ describe("enrichment through the pages", () => {
       // Each table says what the import's duplicate check found, and can ask to delete its scrape.
       expect(twoTables).toContain("rows was a duplicate of an earlier file when it was imported.");
       expect(twoTables).toContain(`formaction="/imports/${vet.runId}/request-delete"`);
+      // With more than one table each is folded to its heading, with an arrow that opens it and a
+      // line saying what is inside. "Show them all" for one scrape brings that one open.
+      const tableOf = (page: string, runId: number) => page.match(new RegExp(`<form id="categories-${runId}"[^>]*>`))![0];
+      expect(tableOf(twoTables, spa.runId)).toContain('class="card flush fold"');
+      expect(tableOf(twoTables, vet.runId)).toContain('class="card flush fold"');
+      expect(twoTables).toContain(`aria-expanded="false" aria-controls="categories-body-${spa.runId}"`);
+      expect(twoTables).toContain("4 waiting · at most $");
+      const oneOpen = (await get(app, rita, `/enrich?categories=${spa.runId}`)).replace(/\s+/g, " ");
+      expect(tableOf(oneOpen, spa.runId)).toContain('class="card flush fold open"');
+      expect(tableOf(oneOpen, vet.runId)).toContain('class="card flush fold"');
+      const foldScripts = [...twoTables.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((found) => found[1]!).filter((code) => code.includes("le-js") || code.includes("data-fold-of"));
+      expect(foldScripts).toHaveLength(2);
+      for (const code of foldScripts) expect(() => new Function(code)).not.toThrow();
       expect(message(await post(app, rita, "/enrich", { from: "categories", import_id: String(vet.runId), category: ["massage spa"] }))).toContain(
         "No waiting lead is filed under the ticked categories any more.",
       );

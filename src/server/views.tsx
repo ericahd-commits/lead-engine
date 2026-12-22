@@ -72,11 +72,21 @@ p{margin:0 0 12px}p:last-child{margin-bottom:0}
 
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow-sm);padding:24px}
 .card.flush{padding:0;overflow:hidden}
-.card.flush>.pad{padding:20px 24px}
+.card.flush>.pad,.card.flush>.fold-body>.pad{padding:20px 24px}
 .card-h{padding:20px 24px 12px;display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}
 .card-h h2{margin:0}
 .card-f{padding:14px 24px;border-top:1px solid var(--line);background:var(--soft);display:flex;gap:12px;align-items:center;justify-content:flex-end;flex-wrap:wrap}
 .card-f .fill{flex:1;min-width:180px}
+.fold-h{align-items:center;justify-content:flex-start}
+.fold-h .fold-sum{margin-left:auto}
+button.fold-toggle{height:auto;padding:0;border:none;background:none;font:inherit;color:inherit;gap:10px;white-space:normal;text-align:left}
+.fold-toggle .chev-box{display:none;width:28px;height:28px;flex:0 0 28px;border:1px solid var(--line);border-radius:8px;place-items:center;transition:all 160ms ease}
+.fold-toggle:hover .chev-box{border-color:var(--primary)}
+.fold-toggle .chev{width:7px;height:7px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:translate(-1px,0) rotate(-45deg);transition:transform 160ms ease}
+.fold.open .fold-toggle .chev{transform:translate(0,-1px) rotate(45deg)}
+.le-js .fold-toggle .chev-box{display:grid}
+.le-js .fold:not(.open)>.fold-body{display:none}
+.le-js .fold:not(.open)>.fold-h{padding-bottom:20px}
 .empty{padding:32px 24px;color:var(--muted);text-align:center}
 .grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
 a.stat,.stat{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;display:grid;gap:2px;color:var(--ink);transition:border-color 160ms ease;align-content:start}
