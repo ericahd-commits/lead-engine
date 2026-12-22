@@ -258,6 +258,22 @@ describe("the delete gate", () => {
     await db.close();
   });
 
+  it("can find the rows that point at a deleted lead or raw row without reading the whole table", async () => {
+    // Deleting a row makes Postgres look up every row that points at it, once per deleted row.
+    // With no index on the pointing column that is a read of the whole table each time: a delete
+    // of 792 raw rows took minutes because leads.source_record_id had none.
+    const db = await freshDb();
+    const unindexed = await db.query<{ col: string }>(
+      `SELECT c.conrelid::regclass::text || '.' || a.attname AS col
+       FROM pg_constraint c
+       JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+       WHERE c.contype = 'f' AND c.confrelid IN ('leads'::regclass, 'raw_records'::regclass)
+         AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.conrelid AND i.indkey[0] = c.conkey[1])`,
+    );
+    expect(unindexed.rows.map((row) => row.col)).toEqual([]);
+    await db.close();
+  });
+
   it("cancels a delete request when the import changed before it was approved", async () => {
     const db = await freshDb();
     const reviewer = await addUser(db, "Rita", "reviewer");
