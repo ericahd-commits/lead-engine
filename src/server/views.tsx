@@ -87,6 +87,16 @@ button.fold-toggle{height:auto;padding:0;border:none;background:none;font:inheri
 .le-js .fold-toggle .chev-box{display:grid}
 .le-js .fold:not(.open)>.fold-body{display:none}
 .le-js .fold:not(.open)>.fold-h{padding-bottom:20px}
+table.tight td{padding-top:8px;padding-bottom:8px}
+table.tight th{white-space:normal}
+table.tight th,table.tight td{padding-left:8px;padding-right:8px}
+table.tight td:first-child{min-width:200px}
+table.tight .acts{display:flex;gap:2px 10px;justify-content:flex-end;font-size:13px}
+table.tight .acts.many{flex-wrap:wrap;max-width:230px;margin-left:auto}
+table.tight .acts>*{white-space:nowrap}
+.cap-foot{display:none;border-top:1px solid var(--hair)}
+.le-js .cap-foot{display:flex}
+.le-js table.capped:not(.all) tr.more{display:none}
 .empty{padding:32px 24px;color:var(--muted);text-align:center}
 .grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
 a.stat,.stat{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;display:grid;gap:2px;color:var(--ink);transition:border-color 160ms ease;align-content:start}

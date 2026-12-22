@@ -85,6 +85,21 @@ btn.addEventListener('click',function(){var now=!form.classList.contains('open')
 });
 })();`;
 
+// "Waiting, by scrape" shows its newest scrapes and keeps the rest behind a button (22 Dec 2026:
+// with dozens of scrapes waiting the table ran down the whole page). The choice is kept for the
+// browser tab, like the folded tables. With scripts off every row shows.
+const SCRAPES_SHOWN = 10;
+const CAP_SCRIPT = `(function(){
+var t=document.querySelector('table[data-cap]'),b=document.querySelector('[data-cap-toggle]'),s=document.querySelector('[data-cap-says]');if(!t||!b)return;
+var KEY='le.enrich.scrapes',n=t.getAttribute('data-cap'),total=t.getAttribute('data-total');
+function set(all){t.classList.toggle('all',all);b.setAttribute('aria-expanded',all?'true':'false');
+b.textContent=all?'Show only the newest '+n:'Show all '+total+' scrapes';
+if(s)s.textContent=all?'All '+total+' scrapes with waiting leads':'The '+n+' newest of '+total+' scrapes with waiting leads'}
+var all=t.classList.contains('all');try{if(sessionStorage.getItem(KEY)==='1')all=true}catch(e){}
+set(all);
+b.addEventListener('click',function(){var now=!t.classList.contains('all');set(now);try{sessionStorage.setItem(KEY,now?'1':'0')}catch(e){}});
+})();`;
+
 type Discarded = { lead_id: number; business_name: string | null; outcome: string; outcome_reason: string | null; returned_name: string | null; returned_address: string | null };
 
 // Enrichment: a paid lookup on Apify of leads that passed the duplicate check. Asking is free;
@@ -293,6 +308,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
           </div>
         </div>
 
+        {imports.length > 0 ? <script dangerouslySetInnerHTML={{ __html: FOLD_READY_SCRIPT }} /> : null}
         {imports.length > 0 ? (
           <div class="card flush">
             <div class="card-h">
@@ -303,7 +319,11 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
               </span>
             </div>
             <div class="scroll">
-              <table>
+              <table
+                class={`tight capped${imports.findIndex((item) => item.id === chosenImport) >= SCRAPES_SHOWN ? " all" : ""}`}
+                data-cap={String(SCRAPES_SHOWN)}
+                data-total={String(imports.length)}
+              >
                 <thead>
                   <tr>
                     <th>Scrape</th>
@@ -317,37 +337,46 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                   </tr>
                 </thead>
                 <tbody>
-                  {imports.map((item) => (
-                    <tr style={item.id === chosenImport ? "background:var(--primary-100)" : ""}>
+                  {imports.map((item, at) => (
+                    <tr class={at >= SCRAPES_SHOWN ? "more" : ""} style={item.id === chosenImport ? "background:var(--primary-100)" : ""}>
                       <td>
-                        <strong>{scrapeName(item.name)}</strong>
-                        <div class="tiny muted">
-                          <a href={`/imports/${item.id}`}>Import #{item.id}</a>
-                        </div>
+                        <strong>{scrapeName(item.name)}</strong>{" "}
+                        <a class="tiny" href={`/imports/${item.id}`} title={`Open import #${item.id}`} style="white-space:nowrap">
+                          #{item.id}
+                        </a>
                       </td>
                       <td>
                         {item.topic ? <span class="chip ok">{item.topic.name}</span> : <span class="chip">Mixed</span>}
-                        {!item.topic && item.mix.length > 0 ? <div class="tiny muted">{item.mix.map((part) => `${count(part.n)} ${part.label}`).join(", ")}</div> : null}
+                        {/* A mixed file's industries. A reviewer reads them from the "Only:" links of the row instead. */}
+                        {!item.topic && item.mix.length > 0 && !(can(session, "reviewer") && item.mix.some((part) => part.n < item.n)) ? (
+                          <div class="tiny muted">{item.mix.map((part) => `${count(part.n)} ${part.label}`).join(", ")}</div>
+                        ) : null}
                       </td>
                       <td>{count(item.n)}</td>
                       <td data-kind="on">{count(item.kinds.on)}</td>
                       <td data-kind="off">{item.kinds.off > 0 ? <strong>{count(item.kinds.off)}</strong> : "0"}</td>
                       <td data-kind="unknown">{count(item.kinds.unknown)}</td>
-                      <td>
+                      <td style="white-space:nowrap">
                         {usd(item.n * perLead)}
-                        {item.kinds.on > 0 && item.kinds.on < item.n ? <div class="tiny muted">{usd(item.kinds.on * perLead)} for the ones that fit</div> : null}
+                        {item.kinds.on > 0 && item.kinds.on < item.n ? (
+                          <span class="tiny muted" title="What enriching only the leads that fit would cost at most">
+                            {" "}
+                            · {usd(item.kinds.on * perLead)} that fit
+                          </span>
+                        ) : null}
                       </td>
                       <td class="num">
                         {can(session, "reviewer") ? (
-                          <div style="display:grid;gap:4px;justify-items:end">
-                            <a class="small" href={`/enrich?import=${item.id}#new-run`}>
-                              {item.id === chosenImport && !chosenKind ? "Chosen below" : "Enrich this scrape"}
+                          <div class={`acts${item.mix.filter((part) => part.n < item.n).length > 1 ? " many" : ""}`}>
+                            <a href={`/enrich?import=${item.id}#new-run`} title="Enrich every waiting lead of this scrape">
+                              {item.id === chosenImport && !chosenKind ? "Chosen below" : "Enrich all"}
                             </a>
+                            {item.mix.some((part) => part.n < item.n) ? <span class="muted">Only:</span> : null}
                             {item.mix
                               .filter((part) => part.n < item.n)
                               .map((part) => (
-                                <a class="small" href={`/enrich?import=${item.id}&kind=${part.key}#new-run`}>
-                                  {item.id === chosenImport && chosenKind === part.key ? "Chosen below" : `Only its ${count(part.n)} ${part.label} leads`}
+                                <a href={`/enrich?import=${item.id}&kind=${part.key}#new-run`} title={`Enrich only this scrape's ${count(part.n)} ${part.label} leads`}>
+                                  {item.id === chosenImport && chosenKind === part.key ? "Chosen below" : `${count(part.n)} ${part.label}`}
                                 </a>
                               ))}
                           </div>
@@ -358,10 +387,20 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                 </tbody>
               </table>
             </div>
+            {imports.length > SCRAPES_SHOWN ? (
+              <div class="pager cap-foot">
+                <span data-cap-says>
+                  The {SCRAPES_SHOWN} newest of {count(imports.length)} scrapes with waiting leads
+                </span>
+                <button class="sm" type="button" data-cap-toggle aria-expanded="false">
+                  Show all {count(imports.length)} scrapes
+                </button>
+              </div>
+            ) : null}
+            {imports.length > SCRAPES_SHOWN ? <script dangerouslySetInnerHTML={{ __html: CAP_SCRIPT }} /> : null}
           </div>
         ) : null}
 
-        {categoryTables.length > 0 ? <script dangerouslySetInnerHTML={{ __html: FOLD_READY_SCRIPT }} /> : null}
         {categoryTables.map(({ scrape, rows: shownCategories, folded: foldedCategories, small: smallCategories }) => {
           // Folded to its heading unless it is the only table, or the one "Show them all" asked for.
           const open = categoryTables.length === 1 || openCategories === "all" || openCategories === String(scrape.id);

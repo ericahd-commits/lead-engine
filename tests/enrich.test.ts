@@ -509,13 +509,14 @@ describe("enrichment through the pages", () => {
       // studio and the med spa (by name) are beauty, the gym is fitness, the hotel is none of the
       // industries, and the one with no category cannot be told.
       expect(page).toContain('<span class="chip">Mixed</span>');
-      expect(page).toContain('<div class="tiny muted">2 beauty, 1 fitness</div>');
+      // A reviewer reads the industries from the row's "Only:" links, so they are not said twice.
+      expect(page).not.toContain('<div class="tiny muted">2 beauty, 1 fitness</div>');
       expect(page).toContain('<td data-kind="on">3</td>');
       expect(page).toContain('<td data-kind="off"><strong>1</strong></td>');
       expect(page).toContain('<td data-kind="unknown">1</td>');
-      expect(page).toContain("Only its 2 beauty leads");
+      expect(page).toMatch(/title="Enrich only this scrape&#39;s 2 beauty leads">\s*2 beauty\s*<\/a>/);
       expect(page).toContain(`/enrich?import=${runId}&amp;kind=beauty#new-run`);
-      expect(page).toContain("Only its 1 fitness leads");
+      expect(page).toMatch(/title="Enrich only this scrape&#39;s 1 fitness leads">\s*1 fitness\s*<\/a>/);
       expect(page).toContain(`/enrich?import=${runId}&amp;kind=fitness#new-run`);
       expect(page).toContain("2 beauty, 1 fitness by category)");
       expect(page).toContain("Only the pet care leads, by the category in the scraped file");
