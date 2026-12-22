@@ -193,15 +193,19 @@ const NOT_PICKED_LABEL_SQL = "coalesce(nullif(btrim(l.category), ''), 'no catego
 // Sends every lead of a scrape that is still waiting to Not eligible, with the same reason as an
 // unticked category (asked for on 7 Dec 2026: a leftover lead or two kept the scrape's table on
 // the Enrich page after its chosen categories were enriched). "Put them back" undoes it.
-export async function setAsideRest(db: Db, input: { user: User; runId: number }): Promise<number> {
+// keep: category keys whose leads stay waiting (asked for on 22 Dec 2026: sending a scrape's
+// unwanted categories away took enriching something first). Nothing is enriched here.
+export async function setAsideRest(db: Db, input: { user: User; runId: number; keep?: string[] | null }): Promise<number> {
+  const keep = input.keep && input.keep.length > 0 ? [...new Set(input.keep.map(categoryKey))] : null;
   return await db.tx(async (tx) => {
     const aside = await many<{ id: number }>(
       tx,
       `UPDATE leads l SET status = 'rejected', status_reason = '${NOT_PICKED}' || ${NOT_PICKED_LABEL_SQL}, updated_at = now()
-        WHERE l.status = 'in_review' AND ${ELIGIBLE} AND l.run_id = $1 RETURNING l.id`,
-      [input.runId],
+        WHERE l.status = 'in_review' AND ${ELIGIBLE} AND l.run_id = $1
+          AND ($2::text[] IS NULL OR NOT (${CATEGORY_KEY_SQL} = ANY($2::text[]))) RETURNING l.id`,
+      [input.runId, keep],
     );
-    if (aside.length > 0) await logAudit(tx, input.user, "enrich.rest_set_aside", `run:${input.runId}`, { count: aside.length, leads: aside.map((row) => row.id) });
+    if (aside.length > 0) await logAudit(tx, input.user, "enrich.rest_set_aside", `run:${input.runId}`, { count: aside.length, kept: keep, leads: aside.map((row) => row.id) });
     return aside.length;
   });
 }

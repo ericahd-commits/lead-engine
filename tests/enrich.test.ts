@@ -685,4 +685,47 @@ describe("enrichment through the pages", () => {
       await db.close();
     });
 
+    it("sends a scrape's unticked categories to Not eligible without enriching anything", async () => {
+      const db = await freshDb();
+      const rita = await addUser(db, "Rita", "reviewer");
+      await addUser(db, "Ann", "admin");
+      await saveSettings(db, MANUAL, 2);
+      const app = createApp({ db, config: testConfig(), fetchImpl: fakeApify([]).fetchImpl });
+      const who = await signIn(app, "rita");
+      const gyms = await importCsv(
+        db,
+        rita,
+        "Name,Phone,Address,City,State,Zip,Category\n" +
+          "Iron Gym,480-555-0101,1 A St,Mesa,AZ,85201,Gym\n" +
+          "Fun Park,480-555-0102,2 B St,Mesa,AZ,85202,Amusement park\n" +
+          "Play Place,480-555-0103,3 C St,Mesa,AZ,85203,Indoor playground\n" +
+          "No Label,480-555-0104,4 D St,Mesa,AZ,85204,\n",
+        "Octoparse: Fitness / Gym – AZ",
+      );
+      const spa = await importCsv(db, rita, "Name,Phone,Address,City,State,Zip,Category\nCalm Hands,480-555-0105,5 E St,Mesa,AZ,85205,Massage spa\n", "Octoparse: Spa – AZ");
+      const page = (await get(app, who, "/enrich")).replace(/\s+/g, " ");
+      expect(page).toMatch(new RegExp(`data-categories-of="${gyms.runId}"[^>]*data-waiting="4".*?formaction="/enrich/set-aside-unticked"`));
+
+      // Gym is ticked, so it stays waiting; the other three go. No run is made and nothing is asked of an admin.
+      expect(message(await post(app, who, "/enrich/set-aside-unticked", { import_id: String(gyms.runId), category: ["gym"] }))).toContain(
+        "3 lead(s) in the unticked categories of that scrape went to Not eligible. Nothing was enriched; the ticked categories still wait.",
+      );
+      expect((await leadStatuses(db, gyms.runId)).map((lead) => [lead.name, lead.status, lead.reason])).toEqual([
+        ["Iron Gym", "in_review", null],
+        ["Fun Park", "rejected", "Category not picked for this scrape: Amusement park"],
+        ["Play Place", "rejected", "Category not picked for this scrape: Indoor playground"],
+        ["No Label", "rejected", "Category not picked for this scrape: no category in the file"],
+      ]);
+      expect(message(await post(app, who, "/enrich/set-aside-unticked", { import_id: String(gyms.runId), category: ["gym"] }))).toContain("is in a ticked category, so nothing changed");
+      // With nothing ticked every lead still waiting in the scrape goes, and its table leaves the page.
+      expect(message(await post(app, who, "/enrich/set-aside-unticked", { import_id: String(gyms.runId) }))).toContain("All 1 waiting lead(s) of that scrape went to Not eligible. Nothing was enriched.");
+      expect(await get(app, who, "/enrich")).not.toContain(`data-categories-of="${gyms.runId}"`);
+      expect(await many(db, "SELECT id FROM enrich_runs")).toEqual([]);
+      expect(await many(db, "SELECT id FROM approvals")).toEqual([]);
+      // The other scrape is not touched, and Put them back undoes all of it.
+      expect(await countEligible(db, spa.runId)).toBe(1);
+      expect(message(await post(app, who, "/not-eligible/put-back", { import_id: String(gyms.runId) }))).toContain("4 lead(s) were put back and wait for enrichment again.");
+      await db.close();
+    });
+
 });

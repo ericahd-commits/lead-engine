@@ -48,6 +48,7 @@ const TICK_ALL_SCRIPT = `(function(){
 [].forEach.call(document.querySelectorAll('form[data-categories-of]'),function(form){
 var all=form.querySelector('[data-all]');if(!all)return;
 var small=form.querySelector('[data-small]'),out=form.querySelector('[data-ticked]'),per=Number(form.getAttribute('data-per-lead'))||0;
+var away=form.querySelector('[data-aside-only]'),waiting=Number(form.getAttribute('data-waiting'))||0;
 function list(q){return [].slice.call(form.querySelectorAll(q))}
 function rows(){return list('input[name="category"]:not([data-small-item])')}
 function smalls(){return list('input[data-small-item]')}
@@ -57,6 +58,7 @@ var leads=picked.reduce(function(s,b){return s+Number(b.getAttribute('data-n')||
 var total=rows().length+(small?1:0),on=rows().filter(function(b){return b.checked}).length+(small&&small.checked?1:0);
 all.checked=total>0&&on===total;all.indeterminate=on>0&&on<total;
 if(out)out.textContent=picked.length?'Ticked: '+picked.length+(picked.length===1?' category, ':' categories, ')+leads+' lead(s), at most $'+(leads*per).toFixed(2)+'.'+(window.leRefreshing?' A run is going: this page does not refresh itself while boxes are ticked, so the run\\'s progress above stands still until you press Enrich or untick them.':''):'Nothing is ticked yet.';
+if(away){away.textContent=picked.length?'Send the '+(waiting-leads)+' unticked to Not eligible, enrich nothing':'Send all '+waiting+' to Not eligible, enrich nothing';away.disabled=waiting-leads<1}
 }
 all.addEventListener('change',function(){rows().forEach(function(b){b.checked=all.checked});if(small){small.checked=all.checked;smalls().forEach(function(b){b.checked=all.checked})}show()});
 if(small)small.addEventListener('change',function(){smalls().forEach(function(b){b.checked=small.checked});show()});
@@ -415,6 +417,7 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
             data-categories-of={String(scrape.id)}
             data-fold-of={String(scrape.id)}
             data-per-lead={String(perLead)}
+            data-waiting={String(scrape.n)}
           >
             <Csrf session={session} />
             <input type="hidden" name="from" value="categories" />
@@ -556,6 +559,15 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
                   <input type="checkbox" name="aside" value="1" checked />
                   <span>Send the unticked categories of this scrape to Not eligible</span>
                 </label>
+                <button
+                  type="submit"
+                  formaction="/enrich/set-aside-unticked"
+                  formnovalidate
+                  data-aside-only
+                  title="Sends this scrape's waiting leads in the unticked categories to Not eligible and enriches nothing, so nothing is spent. The ticked categories stay waiting. With nothing ticked, every waiting lead of this scrape goes. Put them back undoes it."
+                >
+                  Send the unticked to Not eligible, enrich nothing
+                </button>
                 <button class="primary lift" type="submit">
                   Enrich the ticked categories
                 </button>
@@ -897,6 +909,28 @@ export function registerEnrichRoutes(app: App, { db, config, fetchImpl }: Deps):
       waiting: `Asked for approval to enrich ${count(made.leads)} lead(s), up to ${usd(made.maxCostUsd)}. Nothing is spent until an admin approves it.`,
       also: aside(made.setAside),
     });
+  });
+
+  // The other button under a scrape's category table: the unticked categories go to Not eligible
+  // and nothing is enriched. With nothing ticked that is every waiting lead of the scrape.
+  app.post("/enrich/set-aside-unticked", async (c) => {
+    const session = need(c, "reviewer");
+    const form = c.get("form");
+    const runId = Number(str(form, "import_id")) || 0;
+    const keep = list(form, "category").map((key) => (key === NO_CATEGORY ? "" : key));
+    const n = runId ? await setAsideRest(db, { user: session.user, runId, keep }) : 0;
+    const undo = `"Put them back" on the Not eligible page undoes it.`;
+    return ok(
+      c,
+      "/enrich",
+      n === 0
+        ? keep.length > 0
+          ? "Every lead still waiting in that scrape is in a ticked category, so nothing changed."
+          : "No lead of that scrape was still waiting, so nothing changed."
+        : keep.length > 0
+          ? `${count(n)} lead(s) in the unticked categories of that scrape went to Not eligible. Nothing was enriched; the ticked categories still wait. ${undo}`
+          : `All ${count(n)} waiting lead(s) of that scrape went to Not eligible. Nothing was enriched. ${undo}`,
+    );
   });
 
   app.post("/enrich/set-aside-rest", async (c) => {
