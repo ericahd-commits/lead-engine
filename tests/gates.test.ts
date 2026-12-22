@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { decideApproval, requestApproval } from "../src/approvals.js";
 import { testConfig } from "../src/config.js";
 import { one, type Db } from "../src/db/db.js";
+import { describeRunDelete } from "../src/deletes.js";
+import { countEligible, createEnrichRun } from "../src/enrich.js";
 import { batchCsv, checkBatch, createBatch, downloadBatch, removeLeadsFromBatch, type BatchLead } from "../src/exports.js";
 import { assertExternalWritesEnabled, GateError } from "../src/gate.js";
 import { uploadDncList } from "../src/pipeline/dnc.js";
@@ -255,6 +257,39 @@ describe("the delete gate", () => {
 
     // Nothing but batched leads is left, so a second delete has nothing to take.
     await expect(requestApproval(db, { user: reviewer, subjectType: "run", subjectId: runId })).rejects.toThrow(/nothing to delete/);
+    await db.close();
+  });
+
+  it("does not put a duplicate back in the queue when the deleted lead it copies was already enriched or rejected", async () => {
+    const db = await freshDb();
+    const reviewer = await addUser(db, "Rita", "reviewer");
+    const admin = await addUser(db, "Ann", "admin");
+    // Alpha was enriched, Beta was rejected, Gamma was never worked.
+    const first = await importCsv(db, reviewer, THREE);
+    const [alpha, beta] = (await db.query<{ id: number }>("SELECT id FROM leads WHERE run_id = $1 ORDER BY id", [first.runId])).rows.map((row) => row.id);
+    const enrich = await createEnrichRun(db, { user: reviewer, importId: first.runId, limit: 1 });
+    await db.query("INSERT INTO lead_enrichment (lead_id, run_id, outcome) VALUES ($1, $2, 'matched')", [alpha, enrich.runId]);
+    await db.query("UPDATE enrich_runs SET status = 'done' WHERE id = $1", [enrich.runId]);
+    await decideLeads(db, { user: reviewer, leadIds: [beta!], decision: "reject", reason: "Closed down." });
+    // A later scrape found the same three businesses, one of them twice.
+    const later = await importCsv(db, reviewer, "Name,Phone\nAlpha Two,937-555-0101\nBeta Two,937-555-0102\nBeta Three,937-555-0102\nGamma Two,937-555-0103\n");
+    expect(await countEligible(db, later.runId)).toBe(0);
+    expect(await describeRunDelete(db, first.runId)).toMatchObject({ duplicatesPointingHere: 1, duplicatesStayingOut: 3 });
+
+    const { approvalId } = await requestApproval(db, { user: reviewer, subjectType: "run", subjectId: first.runId });
+    await decideApproval(db, config, { user: admin, approvalId, approve: true });
+
+    // Only the copy of the lead nobody had worked takes its place. The others had their turn.
+    expect((await leadStatuses(db, later.runId)).map((lead) => [lead.name, lead.status, lead.reason])).toEqual([
+      ["Alpha Two", "duplicate", "Duplicate of a lead that was already enriched and was later deleted with its import."],
+      ["Beta Two", "duplicate", "Duplicate of a lead that was rejected (Closed down) and was later deleted with its import."],
+      ["Beta Three", "duplicate", "Duplicate of a lead that was rejected (Closed down) and was later deleted with its import."],
+      ["Gamma Two", "in_review", null],
+    ]);
+    expect(await countEligible(db, later.runId)).toBe(1);
+    // A reviewer can still bring one back by hand.
+    const alphaTwo = (await one<{ id: number }>(db, "SELECT id FROM leads WHERE run_id = $1 AND business_name = 'Alpha Two'", [later.runId]))!.id;
+    expect(await markNotDuplicate(db, { user: reviewer, leadId: alphaTwo, reason: "Wanted after all" })).toBe("in_review");
     await db.close();
   });
 

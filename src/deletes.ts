@@ -18,13 +18,45 @@ export type RunDeleteInfo = {
   // itself, so what was exported keeps its record; everything else of the import is removed
   // (asked on 22 Dec 2026: a partly exported scrape could not be deleted at all).
   inExportBatches: number;
-  // Leads from other imports marked as duplicates of leads this removes. They go back to review.
+  // Leads from other imports marked as duplicates of leads this removes, where the removed lead
+  // had not been worked yet. They go back to review, so the business is not lost with the import.
   duplicatesPointingHere: number;
+  // The same, where the removed lead had already been enriched, rejected or held back. They stay
+  // duplicates: the business has had its turn (see SETTLED).
+  duplicatesStayingOut: number;
   canBeUndone: false;
 };
 
 // True for a lead (by its alias in the query) that is in any export batch.
 const batched = (lead: string) => `EXISTS (SELECT 1 FROM export_batch_leads b WHERE b.lead_id = ${lead}.id)`;
+
+// True for a lead (by its alias) that has had its turn: it was enriched, or it is anything but
+// waiting or approved (rejected, Not eligible, blocked, already in VICIdial or Close). A copy of
+// such a lead in another import does not take its place when it is deleted. Until 22 Dec 2026
+// every copy did: clearing a partly exported scrape removed its rejected leftovers, their copies
+// in other scrapes went back to review, and those scrapes showed one or two leads waiting for
+// enrichment again, to be paid for a second time.
+const SETTLED = (lead: string) =>
+  `(${lead}.status NOT IN ('in_review', 'approved') OR EXISTS (SELECT 1 FROM lead_enrichment e WHERE e.lead_id = ${lead}.id))`;
+
+const WAS: Record<string, string> = {
+  blocked_dnc: "blocked by a DNC list",
+  in_vici: "already in VICIdial",
+  in_close: "already in Close",
+  exported: "already exported",
+};
+
+// The reason left on a copy that stays a duplicate after its original was deleted.
+export function copyOfDeletedReason(original: { status: string; reason: string | null }): string {
+  const reason = original.reason?.replace(/[.\s]+$/, "");
+  const what =
+    original.status === "rejected"
+      ? `rejected${reason ? ` (${reason})` : ""}`
+      : original.status === "in_review" || original.status === "approved"
+        ? "already enriched"
+        : (WAS[original.status] ?? "held back");
+  return `Duplicate of a lead that was ${what} and was later deleted with its import.`;
+}
 
 // An import with nothing but batched leads left has nothing a delete could take away.
 export const nothingToDelete = (info: RunDeleteInfo) => info.inExportBatches > 0 && info.leads === 0 && info.rawRecords === 0;
@@ -39,6 +71,7 @@ export async function describeRunDelete(db: Db, runId: number): Promise<RunDelet
     raws: number;
     in_batches: number;
     dependents: number;
+    settled_dependents: number;
   }>(
     db,
     `SELECT s.name AS source, r.file_name,
@@ -46,10 +79,14 @@ export async function describeRunDelete(db: Db, runId: number): Promise<RunDelet
        (SELECT count(*)::int FROM raw_records w WHERE w.run_id = $1 AND w.id NOT IN (
           SELECT l.source_record_id FROM leads l WHERE l.run_id = $1 AND l.source_record_id IS NOT NULL AND ${batched("l")})) AS raws,
        (SELECT count(*)::int FROM leads l WHERE l.run_id = $1 AND ${batched("l")}) AS in_batches,
-       (SELECT count(DISTINCT d.id)::int FROM dedupe_matches m
-          JOIN leads o ON o.id = m.matched_lead_id AND o.run_id = $1 AND NOT ${batched("o")}
-          JOIN leads d ON d.id = m.lead_id AND d.run_id <> $1 AND d.status = 'duplicate') AS dependents
-     FROM runs r JOIN sources s ON s.id = r.source_id WHERE r.id = $1`,
+       dep.dependents, dep.settled_dependents
+     FROM runs r JOIN sources s ON s.id = r.source_id,
+          LATERAL (SELECT (count(*) FILTER (WHERE NOT x.settled))::int AS dependents, (count(*) FILTER (WHERE x.settled))::int AS settled_dependents
+                     FROM (SELECT d.id, bool_or(${SETTLED("o")}) AS settled FROM dedupe_matches m
+                             JOIN leads o ON o.id = m.matched_lead_id AND o.run_id = $1 AND NOT ${batched("o")}
+                             JOIN leads d ON d.id = m.lead_id AND d.run_id <> $1 AND d.status = 'duplicate'
+                            GROUP BY d.id) x) dep
+     WHERE r.id = $1`,
     [runId],
   );
   if (!row) throw new DeleteError("That import does not exist.");
@@ -62,6 +99,7 @@ export async function describeRunDelete(db: Db, runId: number): Promise<RunDelet
     rawRecords: row.raws,
     inExportBatches: row.in_batches,
     duplicatesPointingHere: row.dependents,
+    duplicatesStayingOut: row.settled_dependents,
     canBeUndone: false,
   };
 }
@@ -75,11 +113,13 @@ export async function executeRunDelete(db: Db, runId: number, user: User): Promi
     if (nothingToDelete(info)) throw new DeleteError(NOTHING_TO_DELETE);
 
     // Leads elsewhere that were only duplicates because of the leads removed here must not be
-    // left pointing at nothing. Per original, the earliest of them returns to review and the rest
-    // point at it. A duplicate of a lead that stays is left as it is.
-    const dependents = await many<{ lead_id: number; matched_lead_id: number; rule_used: string }>(
+    // left pointing at nothing. Per original that had not been worked yet, the earliest of them
+    // returns to review and the rest point at it. The copies of an original that had its turn
+    // (SETTLED) stay duplicates and say why. A duplicate of a lead that stays is left as it is.
+    const dependents = await many<{ lead_id: number; matched_lead_id: number; rule_used: string; settled: boolean; was_status: string; was_reason: string | null }>(
       tx,
-      `SELECT m.lead_id, m.matched_lead_id, m.rule_used FROM dedupe_matches m
+      `SELECT m.lead_id, m.matched_lead_id, m.rule_used, ${SETTLED("o")} AS settled, o.status AS was_status, o.status_reason AS was_reason
+         FROM dedupe_matches m
        JOIN leads o ON o.id = m.matched_lead_id AND o.run_id = $1 AND NOT ${batched("o")}
        JOIN leads d ON d.id = m.lead_id AND d.run_id <> $1 AND d.status = 'duplicate'
        WHERE m.match_type = 'internal' ORDER BY m.lead_id`,
@@ -98,8 +138,25 @@ export async function executeRunDelete(db: Db, runId: number, user: User): Promi
       );
     }
 
+    const staying = new Map<number, string>();
+    for (const dependent of dependents) {
+      if (dependent.settled && !staying.has(dependent.lead_id)) {
+        staying.set(dependent.lead_id, copyOfDeletedReason({ status: dependent.was_status, reason: dependent.was_reason }));
+      }
+    }
+    // The match rows to the removed leads went with them, so one that is left names another lead.
+    const stayed = await many<{ id: number }>(
+      tx,
+      `UPDATE leads l SET status_reason = x.why, updated_at = now()
+         FROM jsonb_to_recordset($1::jsonb) AS x(id int, why text)
+        WHERE l.id = x.id AND NOT EXISTS (SELECT 1 FROM dedupe_matches m WHERE m.lead_id = l.id AND m.match_type = 'internal')
+        RETURNING l.id`,
+      [JSON.stringify([...staying].map(([id, why]) => ({ id, why })))],
+    );
+
     const heirs = new Map<string, number>();
     for (const dependent of dependents) {
+      if (staying.has(dependent.lead_id)) continue;
       const group = `${dependent.matched_lead_id}:${dependent.rule_used}`;
       const heir = heirs.get(group);
       const other = await one<{ id: number }>(
@@ -130,6 +187,7 @@ export async function executeRunDelete(db: Db, runId: number, user: User): Promi
     await logAudit(tx, user, info.inExportBatches > 0 ? "delete.run_leftovers_deleted" : "delete.run_deleted", `run:${runId}`, {
       ...info,
       returnedToReview: heirs.size,
+      keptAsDuplicates: stayed.length,
     });
     return info;
   });

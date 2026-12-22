@@ -615,6 +615,7 @@ const ESTIMATE_LABELS: Record<string, string> = {
   rawRecords: "Raw rows",
   inExportBatches: "Leads in an export batch, which stay",
   duplicatesPointingHere: "Duplicates elsewhere that return to review",
+  duplicatesStayingOut: "Duplicates elsewhere that stay out (their original was already enriched or turned down)",
   name: "List",
   numbers: "Numbers",
   leadsUnblocked: "Leads that stop being blocked",

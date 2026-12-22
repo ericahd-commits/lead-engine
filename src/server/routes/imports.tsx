@@ -528,6 +528,9 @@ async function DeleteCard({ c, runId, db }: { c: Ctx; runId: number; db: Deps["d
               : ""}
             {info.duplicatesPointingHere > 0
               ? ` ${count(info.duplicatesPointingHere)} lead(s) from other imports that were marked as duplicates of these would go back to review.`
+              : ""}
+            {info.duplicatesStayingOut > 0
+              ? ` ${count(info.duplicatesStayingOut)} other duplicate(s) of these stay duplicates, because the lead they copy was already enriched, rejected or held back.`
               : ""}{" "}
             Nothing is deleted until an admin approves the request.
           </p>
