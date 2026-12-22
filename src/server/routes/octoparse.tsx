@@ -2,22 +2,30 @@ import { getTaskInputs, listTasks, OctoparseError, type FetchLike, type Octopars
 import { latestPulls, startPull, type PullJob } from "../../pulls.js";
 import { forgetScrapeDays, markTaskDone, refreshScrapeDays, scrapeDays, taskLoads } from "../../scrapeDays.js";
 import { can, need, ok, str, type App, type Deps } from "../http.js";
-import { count, Csrf, day, Page, render } from "../views.js";
+import { count, Csrf, day, Page, Pager, render } from "../views.js";
+
+// The task list is shown 25 to a page (asked for by Ericah on 22 Dec 2026).
+const PAGE_SIZE = 25;
 
 // While a pull is running the page looks again every 6 seconds, so the progress moves by itself.
-const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 6000);";
+// Not in the middle of someone typing a search: it waits until what was typed has been sent.
+const REFRESH_SCRIPT =
+  "(function(){function go(){var q=document.getElementById('tq');" +
+  "if(q&&q.value!==q.defaultValue){setTimeout(go,2000);return}location.reload()}" +
+  "setTimeout(go,6000)})();";
 
-// The search box hides the task rows that do not hold every word typed (task name, group, dates).
-// What was typed is kept in the browser tab, so it survives the page looking again by itself.
+// The search is done by the app, over every task and not only the 25 on the page, so the box
+// sends itself half a second after the typing stops and takes the cursor back when the page
+// returns. Enter sends it at once.
 const SEARCH_SCRIPT =
-  "(function(){var q=document.getElementById('tq'),n=document.getElementById('tqn');if(!q)return;" +
-  "var rows=[].slice.call(document.querySelectorAll('#tasks tbody tr'));" +
-  "function f(){var words=q.value.toLowerCase().split(/\\s+/).filter(Boolean),shown=0;" +
-  "rows.forEach(function(r){var t=r.textContent.toLowerCase(),ok=words.every(function(w){return t.indexOf(w)>=0});r.style.display=ok?'':'none';if(ok)shown++});" +
-  "n.textContent=words.length?(shown?shown+' of '+rows.length+' shown':'No task matches'):'';" +
-  "try{sessionStorage.setItem('tq',q.value)}catch(e){}}" +
-  "try{q.value=sessionStorage.getItem('tq')||''}catch(e){}" +
-  "q.addEventListener('input',f);f()})();";
+  "(function(){var q=document.getElementById('tq');if(!q)return;var t,was=q.value;" +
+  "q.addEventListener('input',function(){clearTimeout(t);t=setTimeout(function(){if(q.value===was)return;" +
+  "try{sessionStorage.setItem('tqf','1')}catch(e){}q.form.submit()},500)});" +
+  "try{if(sessionStorage.getItem('tqf')){sessionStorage.removeItem('tqf');q.focus();q.setSelectionRange(was.length,was.length)}}catch(e){}" +
+  "})();";
+
+// Where a form on the task list returns to: the same page, filter, search and order it was sent from.
+const backTo = (back: string) => (back === "/scrape" || back.startsWith("/scrape?") ? back : "/scrape");
 
 const progress = (job: PullJob) =>
   job.rows_total ? `${count(job.rows_fetched)} of ${count(job.rows_total)} rows` : job.rows_fetched ? `${count(job.rows_fetched)} rows so far` : "starting";
@@ -71,6 +79,34 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
       })
       .map((item) => item.task);
 
+    // What is shown of them: the tasks holding every word searched for (name, group, scrape day),
+    // then only the pulled or the not yet pulled ones if asked, 25 to a page.
+    const query = (c.req.query("q") ?? "").trim();
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const found = words.length
+      ? tasks.filter((task) => {
+          const on = days.get(task.taskId)?.scrapedOn;
+          const text = `${task.taskName} ${task.group} ${on ? day(`${on}T00:00:00Z`) : ""}`.toLowerCase();
+          return words.every((word) => text.includes(word));
+        })
+      : tasks;
+    const pulledOnly = c.req.query("pulled") === "yes" ? "yes" : c.req.query("pulled") === "no" ? "no" : "";
+    const foundPulled = found.filter((task) => pullOf(task.taskId)).length;
+    const matching = pulledOnly ? found.filter((task) => Boolean(pullOf(task.taskId)) === (pulledOnly === "yes")) : found;
+    const pages = Math.max(1, Math.ceil(matching.length / PAGE_SIZE));
+    const current = Math.min(pages, Math.max(1, Math.floor(Number(c.req.query("page"))) || 1));
+    const shown = matching.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
+    const href = (to: { page?: number; pulled?: string; sort?: boolean; q?: string }) => {
+      const params = new URLSearchParams();
+      if (to.sort ?? oldestFirst) params.set("sort", "oldest");
+      if (to.pulled ?? pulledOnly) params.set("pulled", (to.pulled ?? pulledOnly)!);
+      if (to.q ?? query) params.set("q", (to.q ?? query)!);
+      if ((to.page ?? 1) > 1) params.set("page", String(to.page));
+      const search = params.toString();
+      return search ? `/scrape?${search}` : "/scrape";
+    };
+    const here = href({ page: current });
+
     return render(
       c,
       <Page
@@ -120,6 +156,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                 </span>
                 <form method="post" action="/scrape/refresh" class="inline">
                   <Csrf session={session} />
+                  <input type="hidden" name="back" value={here} />
                   <button class="sm" type="submit" disabled={busy || checking} title="Reads the task list and every task's scrape date from Octoparse again.">
                     {checking ? "Refreshing…" : "Refresh"}
                   </button>
@@ -130,10 +167,32 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
               <div class="empty">The connected Octoparse account has no tasks.</div>
             ) : (
               <div class="scroll">
-                <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 24px;border-bottom:1px solid var(--line)">
-                  <input id="tq" type="search" placeholder="Search tasks by name, e.g. vet or Dallas" aria-label="Search tasks" autocomplete="off" style="flex:1;min-width:220px;max-width:420px" />
-                  <span id="tqn" class="muted small" aria-live="polite"></span>
+                <div class="tabs" style="padding:0 12px">
+                  <a class={pulledOnly === "" ? "on" : ""} href={href({ pulled: "" })}>
+                    All <span>{count(found.length)}</span>
+                  </a>
+                  <a class={pulledOnly === "no" ? "on" : ""} href={href({ pulled: "no" })}>
+                    Not pulled <span>{count(found.length - foundPulled)}</span>
+                  </a>
+                  <a class={pulledOnly === "yes" ? "on" : ""} href={href({ pulled: "yes" })}>
+                    Pulled <span>{count(foundPulled)}</span>
+                  </a>
                 </div>
+                <form method="get" action="/scrape" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 24px;border-bottom:1px solid var(--line)">
+                  {oldestFirst ? <input type="hidden" name="sort" value="oldest" /> : null}
+                  {pulledOnly ? <input type="hidden" name="pulled" value={pulledOnly} /> : null}
+                  <input id="tq" type="search" name="q" value={query} placeholder="Search tasks by name, e.g. vet or Dallas" aria-label="Search tasks" autocomplete="off" style="flex:1;min-width:220px;max-width:420px" />
+                  {query ? (
+                    <span class="muted small" aria-live="polite">
+                      {found.length ? `${count(found.length)} of ${count(tasks.length)} tasks match` : "No task matches"} · <a href={href({ q: "" })}>Clear</a>
+                    </span>
+                  ) : null}
+                </form>
+                {shown.length === 0 ? (
+                  <div class="empty">
+                    {found.length === 0 ? "No task matches the search." : pulledOnly === "no" ? "Every one of these tasks has been pulled." : "None of these tasks has been pulled yet."}
+                  </div>
+                ) : (
                 <table id="tasks">
                   <thead>
                     <tr>
@@ -141,7 +200,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                       <th>Task</th>
                       <th>Group</th>
                       <th title="The day Octoparse collected the rows, read from the rows themselves. A task that ran over several days shows the day it started.">
-                        <a href={oldestFirst ? "/scrape" : "/scrape?sort=oldest"} style="color:inherit;white-space:nowrap" title={oldestFirst ? "Oldest first. Click for newest first." : "Newest first. Click for oldest first."}>
+                        <a href={href({ sort: !oldestFirst })} style="color:inherit;white-space:nowrap" title={oldestFirst ? "Oldest first. Click for newest first." : "Newest first. Click for oldest first."}>
                           Scraped {oldestFirst ? "↑" : "↓"}
                         </a>
                       </th>
@@ -150,7 +209,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                     </tr>
                   </thead>
                   <tbody>
-                    {tasks.map((task) => (
+                    {shown.map((task) => (
                       <tr style={days.get(task.taskId)?.doneAt || loads.get(task.taskId)?.done ? "background:var(--soft)" : ""}>
                         <td>
                           {loads.get(task.taskId)?.done && !days.get(task.taskId)?.doneAt ? (
@@ -160,7 +219,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                               <Csrf session={session} />
                               <input type="hidden" name="task_id" value={task.taskId} />
                               <input type="hidden" name="task_name" value={task.taskName} />
-                              <input type="hidden" name="sort" value={oldestFirst ? "oldest" : ""} />
+                              <input type="hidden" name="back" value={here} />
                               <input
                                 type="checkbox"
                                 name="done"
@@ -245,6 +304,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                               <Csrf session={session} />
                               <input type="hidden" name="task_id" value={task.taskId} />
                               <input type="hidden" name="task_name" value={task.taskName} />
+                              <input type="hidden" name="back" value={here} />
                               <button type="submit" disabled={busy}>
                                 {jobs.get(task.taskId)?.status === "running" ? "Pulling\u2026" : pullOf(task.taskId) ? "Pull again" : "Pull rows into Import"}
                               </button>
@@ -255,6 +315,8 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
                     ))}
                   </tbody>
                 </table>
+                )}
+                <Pager page={current} pages={pages} total={matching.length} shown={shown.length} href={(page) => href({ page })} noun="tasks" size={PAGE_SIZE} />
                 <script dangerouslySetInnerHTML={{ __html: SEARCH_SCRIPT }} />
               </div>
             )}
@@ -317,7 +379,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
   app.post("/scrape/refresh", async (c) => {
     need(c, "viewer");
     await forgetScrapeDays(db);
-    return ok(c, "/scrape", "Reading the tasks and their scrape dates from Octoparse again. It takes about half a minute; the page updates by itself.");
+    return ok(c, backTo(str(c.get("form"), "back")), "Reading the tasks and their scrape dates from Octoparse again. It takes about half a minute; the page updates by itself.");
   });
 
   // The Done tick: a note for the people using the app. An unticked box sends no "done" field.
@@ -329,7 +391,7 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
     const taskName = str(form, "task_name") || taskId;
     const done = str(form, "done") === "1";
     await markTaskDone(db, { user: session.user, taskId, taskName, done });
-    return ok(c, str(form, "sort") === "oldest" ? "/scrape?sort=oldest" : "/scrape", done ? `"${taskName}" is marked as completed.` : `"${taskName}" is no longer marked as completed.`);
+    return ok(c, backTo(str(form, "back")), done ? `"${taskName}" is marked as completed.` : `"${taskName}" is no longer marked as completed.`);
   });
 
   app.post("/scrape", async (c) => {
@@ -342,6 +404,6 @@ export function registerOctoparseRoutes(app: App, { db, config, fetchImpl }: Dep
 
     // The pull itself runs in the background; this only starts it.
     await startPull(db, config, http, { user: session.user, taskId, taskName });
-    return ok(c, "/scrape", `Pull started for "${taskName}". It runs in the background; this page shows how far it is, and the rows appear on Import when it is done.`);
+    return ok(c, backTo(str(form, "back")), `Pull started for "${taskName}". It runs in the background; this page shows how far it is, and the rows appear on Import when it is done.`);
   });
 }

@@ -10,7 +10,7 @@ import { addUser, freshDb } from "./helpers.js";
 type Call = { url: string; method: string; key: string | undefined };
 
 // A stand-in for Octoparse. No test reaches the real service.
-function fakeOctoparse(rows: Record<string, unknown>[], options: { status?: number } = {}): { fetchImpl: FetchLike; calls: Call[] } {
+function fakeOctoparse(rows: Record<string, unknown>[], options: { status?: number; tasks?: { taskId: string; taskName: string }[] } = {}): { fetchImpl: FetchLike; calls: Call[] } {
   const calls: Call[] = [];
   const fetchImpl: FetchLike = async (url, init) => {
     calls.push({ url, method: init?.method ?? "GET", key: init?.headers?.["x-api-key"] });
@@ -18,7 +18,7 @@ function fakeOctoparse(rows: Record<string, unknown>[], options: { status?: numb
     if (options.status) return { ok: false, status: options.status, text: async () => "denied" };
     const path = new URL(url);
     if (path.pathname === "/taskGroup") return answer([{ taskGroupId: "g1", taskGroupName: "Gyms" }]);
-    if (path.pathname === "/task/search") return answer([{ taskId: "t1", taskName: "Google Maps gyms Dayton" }]);
+    if (path.pathname === "/task/search") return answer(options.tasks ?? [{ taskId: "t1", taskName: "Google Maps gyms Dayton" }]);
     if (path.pathname === "/task/getActions") return answer([{ taskId: "t1", actions: [{ actionType: "LoopAction", loopItems: ["gyms in Dayton OH"] }] }]);
     if (path.pathname === "/data/all") {
       const offset = Number(path.searchParams.get("offset"));
@@ -184,6 +184,69 @@ describe("pulling from Octoparse through the pages", () => {
     expect(after).toContain('href="/imports/1"');
     expect(after).toContain("Pull again");
     expect(after).toContain("1 already pulled");
+    await db.close();
+  });
+
+  it("shows the tasks 25 to a page, and can show only the pulled or the not yet pulled ones", async () => {
+    const db = await freshDb();
+    const rita = await addUser(db, "Rita", "reviewer");
+    const tasks = Array.from({ length: 30 }, (_, index) => ({ taskId: `t${index + 1}`, taskName: `Fitness ${String(index + 1).padStart(2, "0")}` }));
+    const { fetchImpl } = fakeOctoparse(ROWS, { tasks });
+    const config = testConfig({ octoparseApiKey: "op_sk_test" });
+    const app = createApp({ db, config, fetchImpl });
+    const who = await signIn(app, "rita");
+    await startPull(db, config, fetchImpl, { user: rita, taskId: "t28", taskName: "Fitness 28" });
+    await pullsIdle();
+    const get = async (path: string) => (await (await app.request(`http://${HOST}${path}`, { headers: { host: HOST, cookie: who.cookie } })).text()).replace(/\s+/g, " ");
+    const listed = (page: string) => [...page.matchAll(/<td style="font-weight:600">\s*(Fitness \d+)/g)].map((found) => found[1]!);
+    await get("/scrape");
+    await scrapeDaysIdle();
+
+    const first = await get("/scrape");
+    expect(listed(first)).toHaveLength(25);
+    expect(first).toContain("Showing 25 of 30 tasks · page 1 of 2");
+    expect(first).toContain("25 per page");
+    expect(first).toContain('href="/scrape?page=2"');
+    expect(first).toContain("30 in the connected Octoparse account, 1 already pulled");
+    expect(first).toMatch(/All <span>30<\/span>/);
+    expect(first).toMatch(/Not pulled <span>29<\/span>/);
+    expect(first).toMatch(/Pulled <span>1<\/span>/);
+    const second = await get("/scrape?page=2");
+    expect(listed(second)).toEqual(["Fitness 26", "Fitness 27", "Fitness 28", "Fitness 29", "Fitness 30"]);
+    expect(second).toContain("Showing 5 of 30 tasks · page 2 of 2");
+    // A page past the end shows the last one.
+    expect(listed(await get("/scrape?page=9"))).toHaveLength(5);
+
+    // The filter: only the pulled task, or only the 29 not pulled yet, still 25 to a page.
+    const pulled = await get("/scrape?pulled=yes");
+    expect(listed(pulled)).toEqual(["Fitness 28"]);
+    expect(pulled).toContain("Showing 1 of 1 tasks");
+    const notPulled = await get("/scrape?pulled=no");
+    expect(listed(notPulled)).toHaveLength(25);
+    expect(listed(notPulled)).not.toContain("Fitness 28");
+    expect(notPulled).toContain("Showing 25 of 29 tasks · page 1 of 2");
+    expect(notPulled).toContain('href="/scrape?pulled=no&amp;page=2"');
+    expect(listed(await get("/scrape?pulled=no&page=2"))).toEqual(["Fitness 26", "Fitness 27", "Fitness 29", "Fitness 30"]);
+
+    // The search looks through every task, not only the page shown, and works with the filter.
+    const search = await get("/scrape?q=fitness+28");
+    expect(listed(search)).toEqual(["Fitness 28"]);
+    expect(search).toContain("1 of 30 tasks match");
+    expect(await get("/scrape?q=fitness+28&pulled=no")).toContain("Every one of these tasks has been pulled.");
+    expect(await get("/scrape?q=nothing")).toContain("No task matches the search.");
+
+    // A tick sent from page 2 comes back to page 2; a return address that is not this page is not followed.
+    const tick = (back: string) => {
+      const body = new FormData();
+      body.set("_csrf", who.csrf);
+      body.set("task_id", "t30");
+      body.set("task_name", "Fitness 30");
+      body.set("done", "1");
+      body.set("back", back);
+      return app.request(`http://${HOST}/scrape/done`, { method: "POST", body, headers: { host: HOST, cookie: who.cookie, origin: `https://${HOST}`, referer: `https://${HOST}/scrape` } });
+    };
+    expect((await tick("/scrape?pulled=no&page=2")).headers.get("location")).toMatch(/^\/scrape\?pulled=no&page=2&ok=/);
+    expect((await tick("//evil.test/scrape")).headers.get("location")).toMatch(/^\/scrape\?ok=/);
     await db.close();
   });
 
