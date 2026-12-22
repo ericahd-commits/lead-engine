@@ -115,9 +115,9 @@ export async function getBatchLeads(db: Db, batchId: number): Promise<BatchLead[
 
 export type WaitingScrape = { runId: number; name: string; leads: number };
 
-// Approved leads that are in no batch yet, by the scrape (import) they came from. Batches are
-// made one scrape at a time, so a wellness scrape and a fitness scrape never share a file
-// (asked for on 8 Dec 2026).
+// Approved leads that are in no batch yet, by the scrape (import) they came from. A batch made
+// from one scrape never shares a file with another (asked for on 8 Dec 2026, so that a wellness
+// scrape and a fitness scrape stay apart). waitingByIndustry is the other way to make batches.
 export async function waitingByScrape(db: Db): Promise<WaitingScrape[]> {
   return await many<WaitingScrape>(
     db,
@@ -131,14 +131,77 @@ export async function waitingByScrape(db: Db): Promise<WaitingScrape[]> {
 
 export type MadeBatch = { batchId: number; group: GroupKey | null; groupName: string; leadCount: number; draft: boolean };
 
+type WaitingLead = {
+  id: number;
+  run_id: number;
+  business_name: string | null;
+  category: string | null;
+  website: string | null;
+  website_domain: string | null;
+  filter_ok: boolean;
+  google_category: string | null;
+  google_website: string | null;
+  google_title: string | null;
+  source_name: string;
+};
+
+// Approved leads in no batch yet (a failed batch does not count), sorted into the industry each
+// would be exported in. With the industry split switched off in Settings there is one group, null.
+async function waitingGroups(db: Db, only: { runId?: number | null; enrichRunId?: number | null } = {}): Promise<{ split: boolean; groups: Map<GroupKey | null, WaitingLead[]> }> {
+  const leads = await many<WaitingLead>(
+    db,
+    `SELECT l.id, l.run_id, l.business_name, l.category, l.website, l.website_domain, l.filter_ok, s.name AS source_name,
+            e.google_json->>'category' AS google_category, e.google_json->>'website' AS google_website, e.google_json->>'title' AS google_title
+       FROM leads l JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
+       LEFT JOIN lead_enrichment e ON e.lead_id = l.id
+     WHERE l.status = 'approved'
+       AND ($1::int IS NULL OR l.run_id = $1::int)
+       AND ($2::int IS NULL OR EXISTS (SELECT 1 FROM enrich_run_leads x WHERE x.run_id = $2::int AND x.lead_id = l.id))
+       AND NOT EXISTS (
+         SELECT 1 FROM export_batch_leads b JOIN export_batches o ON o.id = b.batch_id
+         WHERE b.lead_id = l.id AND o.status <> 'failed')
+     ORDER BY l.id`,
+    [only.runId ?? null, only.enrichRunId ?? null],
+  );
+  const split = (await loadSettings(db)).categoryCheck;
+  const brands = split ? await loadBrands(db) : [];
+  const groups = new Map<GroupKey | null, WaitingLead[]>();
+  for (const lead of leads) {
+    const brand = split && !lead.filter_ok && brandOf(brands, { names: [lead.business_name, lead.google_title], categories: [], sites: [lead.website, lead.website_domain, lead.google_website] });
+    const key = !split ? null : brand ? "brand" : groupOf({ categories: [lead.google_category, lead.category], name: lead.business_name, source: lead.source_name });
+    groups.set(key, [...(groups.get(key) ?? []), lead]);
+  }
+  return { split, groups };
+}
+
+export type WaitingIndustry = { group: GroupKey; name: string; leads: number; scrapes: string[] };
+
+// The same waiting leads by industry, whatever scrape they came from, and the scrapes each
+// industry's leads are from (newest first). One batch can then take a whole industry (asked on
+// 22 Dec 2026: seven scrapes of gyms were seven batches, approvals and VICIdial loads). Industries
+// still never share a file. Empty when the industry split is switched off.
+export async function waitingByIndustry(db: Db): Promise<WaitingIndustry[]> {
+  const { split, groups } = await waitingGroups(db);
+  if (!split) return [];
+  return GROUPS.flatMap((group) => {
+    const members = groups.get(group.key);
+    if (!members) return [];
+    const scrapes = new Map<number, string>();
+    for (const lead of members) scrapes.set(lead.run_id, lead.source_name.replace(/^Octoparse: /, ""));
+    return [{ group: group.key, name: group.name, leads: members.length, scrapes: [...scrapes].sort((a, b) => b[0] - a[0]).map(([, name]) => name) }];
+  });
+}
+
 // Puts every approved lead that is not already in another batch into new draft batches, one for
 // each industry found (Alonso's VICIdial lists, 16 Dec 2026), so each can be loaded into its own
 // list. With runId, only the leads of that scrape; with enrichRunId, only the leads of that
 // enrichment run. Switched off in Settings (categoryCheck), everything goes into one batch.
+// With group, one batch of that industry alone, named exactly as given: with no runId that is
+// the industry's leads of every scrape together.
 // draft: leads that fit no industry. Their batch is not sent for approval by itself.
 export async function createBatch(
   db: Db,
-  input: { user: User; name: string; targetRef: string | null; runId: number | null; enrichRunId?: number | null },
+  input: { user: User; name: string; targetRef: string | null; runId: number | null; enrichRunId?: number | null; group?: GroupKey | null },
 ): Promise<{ batchId: number; leadCount: number; batches: MadeBatch[] }> {
   const name = input.name.replace(/\s+/g, " ").trim();
   if (!name) throw new ExportError("Give the batch a name.");
@@ -146,34 +209,14 @@ export async function createBatch(
   return await db.tx(async (tx) => {
     // A lead approved before a rule was made or changed does not get through.
     await applyFilters(tx);
-    const leads = await many<{ id: number; business_name: string | null; category: string | null; website: string | null; website_domain: string | null; filter_ok: boolean; google_category: string | null; google_website: string | null; google_title: string | null; source_name: string }>(
-      tx,
-      `SELECT l.id, l.business_name, l.category, l.website, l.website_domain, l.filter_ok, s.name AS source_name,
-              e.google_json->>'category' AS google_category, e.google_json->>'website' AS google_website, e.google_json->>'title' AS google_title
-         FROM leads l JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
-         LEFT JOIN lead_enrichment e ON e.lead_id = l.id
-       WHERE l.status = 'approved'
-         AND ($1::int IS NULL OR l.run_id = $1::int)
-         AND ($2::int IS NULL OR EXISTS (SELECT 1 FROM enrich_run_leads x WHERE x.run_id = $2::int AND x.lead_id = l.id))
-         AND NOT EXISTS (
-           SELECT 1 FROM export_batch_leads b JOIN export_batches o ON o.id = b.batch_id
-           WHERE b.lead_id = l.id AND o.status <> 'failed')
-       ORDER BY l.id`,
-      [input.runId, input.enrichRunId ?? null],
-    );
-    if (leads.length === 0) throw new ExportError("There are no approved leads waiting to be exported.");
-
-    const split = (await loadSettings(tx)).categoryCheck;
-    const brands = split ? await loadBrands(tx) : [];
-    const groups = new Map<GroupKey | null, typeof leads>();
-    for (const lead of leads) {
-      const brand = split && !lead.filter_ok && brandOf(brands, { names: [lead.business_name, lead.google_title], categories: [], sites: [lead.website, lead.website_domain, lead.google_website] });
-      const key = !split ? null : brand ? "brand" : groupOf({ categories: [lead.google_category, lead.category], name: lead.business_name, source: lead.source_name });
-      groups.set(key, [...(groups.get(key) ?? []), lead]);
-    }
+    const { split, groups } = await waitingGroups(tx, { runId: input.runId, enrichRunId: input.enrichRunId });
+    if (groups.size === 0) throw new ExportError("There are no approved leads waiting to be exported.");
+    if (input.group && !split) throw new ExportError("Batches are not split by industry (see Settings), so there is no batch of one industry to make.");
+    if (input.group && !groups.has(input.group)) throw new ExportError("No approved leads of that industry are waiting to be exported.");
 
     const batches: MadeBatch[] = [];
-    const order: { key: GroupKey | null; name: string }[] = split ? GROUPS : [{ key: null, name: "" }];
+    const every: { key: GroupKey | null; name: string }[] = split ? GROUPS : [{ key: null, name: "" }];
+    const order = input.group ? every.filter((group) => group.key === input.group) : every;
     for (const group of order) {
       const members = groups.get(group.key);
       if (!members) continue;
@@ -181,7 +224,7 @@ export async function createBatch(
         tx,
         `INSERT INTO export_batches (name, target, target_ref, status, created_by)
          VALUES ($1, 'csv', $2, 'draft', $3) RETURNING id`,
-        [group.key ? `${name} · ${group.name}` : name, input.targetRef?.trim() || null, input.user.id],
+        [group.key && !input.group ? `${name} · ${group.name}` : name, input.targetRef?.trim() || null, input.user.id],
       );
       await tx.query("INSERT INTO export_batch_leads (batch_id, lead_id) SELECT $1, x::int FROM jsonb_array_elements_text($2::jsonb) AS x", [batch!.id, JSON.stringify(members.map((lead) => lead.id))]);
       batches.push({ batchId: batch!.id, group: group.key, groupName: group.name, leadCount: members.length, draft: group.key === "other" });

@@ -1,6 +1,7 @@
 import { ApprovalError, requestApproval } from "../../approvals.js";
 import { many, one, type Db } from "../../db/db.js";
-import { checkBatch, createBatch, type BatchTopic, ExportError, downloadBatch, type MadeBatch, getBatch, getBatchLeads, removeLeadsFromBatch, waitingByScrape } from "../../exports.js";
+import { checkBatch, createBatch, type BatchTopic, ExportError, downloadBatch, type MadeBatch, getBatch, getBatchLeads, removeLeadsFromBatch, waitingByIndustry, waitingByScrape } from "../../exports.js";
+import { GROUPS } from "../../topics.js";
 import { can, confirmOrWait, idParam, list, need, ok, str, withMessage, type App, type Deps } from "../http.js";
 import { loadSettings } from "../../settings.js";
 import type { FetchLike } from "../../adapters/octoparse.js";
@@ -25,9 +26,10 @@ const REFRESH_SCRIPT = "setTimeout(function () { location.reload(); }, 5000);";
  * Asks an admin to approve each batch that was just made, except the "Other" one, and says in
  * words what was made and what still needs a person.
  */
-export async function sendForApproval(db: Db, user: { id: number; email: string; role: string }, batches: MadeBatch[], note: string): Promise<{ sent: number; text: string }> {
+export async function sendForApproval(db: Db, user: { id: number; email: string; role: string }, batches: MadeBatch[], note: string): Promise<{ sent: number; text: string; approvalIds: number[] }> {
   const label = (batch: MadeBatch) => `#${batch.batchId}${batch.groupName ? ` ${batch.groupName}` : ""} (${count(batch.leadCount)})`;
   const sent: MadeBatch[] = [];
+  const approvalIds: number[] = [];
   const left: string[] = [];
   for (const batch of batches) {
     if (batch.draft) {
@@ -35,7 +37,7 @@ export async function sendForApproval(db: Db, user: { id: number; email: string;
       continue;
     }
     try {
-      await requestApproval(db, { user, subjectType: "export_batch", subjectId: batch.batchId, note });
+      approvalIds.push((await requestApproval(db, { user, subjectType: "export_batch", subjectId: batch.batchId, note })).approvalId);
       sent.push(batch);
     } catch (error) {
       if (!(error instanceof ApprovalError) && !(error instanceof ExportError)) throw error;
@@ -48,6 +50,7 @@ export async function sendForApproval(db: Db, user: { id: number; email: string;
       : `${count(batches.length)} batches created, one per industry: ${batches.map(label).join(", ")}.`;
   return {
     sent: sent.length,
+    approvalIds,
     text:
       made +
       (sent.length > 0 ? ` Approval requested${left.length > 0 ? ` for ${sent.map((batch) => `#${batch.batchId}`).join(", ")}` : ""}. An admin has to approve before anything leaves the app.` : "") +
@@ -88,6 +91,12 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const waiting = await waitingByScrape(db);
     const byIndustry = (await loadSettings(db)).categoryCheck;
     const waitingTotal = waiting.reduce((sum, scrape) => sum + scrape.leads, 0);
+    // With more than one scrape waiting, a whole industry can go into one batch (22 Dec 2026).
+    // That is what the card opens on; one scrape at a time is the other tab.
+    const industries = byIndustry && waiting.length > 1 ? await waitingByIndustry(db) : [];
+    const combine = industries.length > 0 && c.req.query("by") !== "scrape";
+    const today = new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+    const fromScrapes = (names: string[]) => (names.length <= 3 ? names.join(", ") : `${names.slice(0, 3).join(", ")} and ${count(names.length - 3)} more`);
 
     const stepOf = (status: string) => (status === "done" ? 3 : status === "approved" || status === "running" ? 2 : 1);
     const stepClass = (at: number, n: number) => (n <= at ? "done" : n === at + 1 ? "now" : "");
@@ -111,12 +120,24 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                   <h2 style="margin:0">New batch</h2>
                   <span class="muted small">
                     {count(waitingTotal)} approved lead(s) are not in a batch yet.{" "}
-                    {byIndustry
-                      ? "Each scrape is split into one batch per industry (Fitness, Wellness, Beauty, Plumbing HVAC and so on), so each can go into its own VICIdial list. Scrapes are never combined."
-                      : "Each scrape gets a batch of its own; scrapes are never combined."}
+                    {combine
+                      ? "One batch takes an industry's leads from every scrape, so one approval and one VICIdial load cover them all. Industries are never mixed."
+                      : byIndustry
+                        ? `Each scrape is split into one batch per industry (Fitness, Wellness, Beauty, Plumbing HVAC and so on), so each can go into its own VICIdial list. ${industries.length > 0 ? "Here scrapes are not combined." : "Scrapes are never combined."}`
+                        : "Each scrape gets a batch of its own; scrapes are never combined."}
                   </span>
                 </div>
-                {waiting.length > 1 ? (
+                {combine ? (
+                  industries.length > 1 ? (
+                    <form method="post" action="/exports">
+                      <Csrf session={session} />
+                      <input type="hidden" name="industry" value="all" />
+                      <button class="sm" type="submit" title="Makes one batch for each industry below, each with that industry's leads from every scrape, and asks an admin to approve each.">
+                        Make a batch for each of the {count(industries.length)} industries
+                      </button>
+                    </form>
+                  ) : null
+                ) : waiting.length > 1 ? (
                   <form method="post" action="/exports">
                     <Csrf session={session} />
                     <input type="hidden" name="each" value="1" />
@@ -126,18 +147,59 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                   </form>
                 ) : null}
               </div>
+              {industries.length > 0 ? (
+                <div class="tabs" style="padding:0 12px">
+                  <a class={combine ? "on" : ""} href="/exports">
+                    By industry, scrapes combined <span>{count(industries.length)}</span>
+                  </a>
+                  <a class={combine ? "" : "on"} href="/exports?by=scrape">
+                    One scrape at a time <span>{count(waiting.length)}</span>
+                  </a>
+                </div>
+              ) : null}
               <div class="scroll">
                 <table>
                   <thead>
                     <tr>
-                      <th>Scrape</th>
+                      <th>{combine ? "Industry" : "Scrape"}</th>
                       <th>Approved, waiting</th>
                       <th>Batch name</th>
                       <th></th>
                     </tr>
                   </thead>
                   <tbody>
-                    {waiting.map((scrape) => (
+                    {combine
+                      ? industries.map((industry) => (
+                          <tr data-industry={industry.group}>
+                            <td>
+                              <strong>{industry.name}</strong>
+                              <div class="tiny muted" title={industry.scrapes.join(", ")}>
+                                from {count(industry.scrapes.length)} scrape(s): {fromScrapes(industry.scrapes)}
+                              </div>
+                            </td>
+                            <td>{count(industry.leads)}</td>
+                            <td>
+                              <input form={`batch-${industry.group}`} type="text" name="name" required value={`${industry.name} – ${today}`} aria-label={`Batch name for ${industry.name}`} style="min-width:240px" />
+                            </td>
+                            <td class="num">
+                              <form id={`batch-${industry.group}`} method="post" action="/exports" style="display:inline">
+                                <Csrf session={session} />
+                                <input type="hidden" name="industry" value={industry.group} />
+                                {industry.group === "other" ? (
+                                  <button class="sm" type="submit" title="These leads fit none of the industries. The batch is made for you to look at; approval is asked for on its page.">
+                                    Create, to look at first
+                                  </button>
+                                ) : (
+                                  <button class="primary sm" type="submit">
+                                    Create and request approval
+                                  </button>
+                                )}
+                              </form>
+                            </td>
+                          </tr>
+                        ))
+                      : null}
+                    {(combine ? [] : waiting).map((scrape) => (
                       <tr>
                         <td>
                           <strong>{scrape.name}</strong>
@@ -285,6 +347,31 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
         }
       }
       return ok(c, "/exports", told.length > 0 ? told.join(" ") : "There are no approved leads waiting to be exported.");
+    }
+    // One industry's leads of every scrape, as one batch. "all": such a batch for each industry.
+    const industry = str(form, "industry");
+    if (industry === "all") {
+      const today = new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+      const told: string[] = [];
+      for (const waiting of await waitingByIndustry(db)) {
+        try {
+          const made = await createBatch(db, { user: session.user, name: `${waiting.name} – ${today}`, targetRef: null, runId: null, group: waiting.group });
+          told.push((await sendForApproval(db, session.user, made.batches, "")).text);
+        } catch (error) {
+          if (!(error instanceof ExportError)) throw error;
+          told.push(`${waiting.name}: ${error.message}`);
+        }
+      }
+      return ok(c, "/exports", told.length > 0 ? told.join(" ") : "There are no approved leads waiting to be exported.");
+    }
+    if (industry) {
+      const group = GROUPS.find((item) => item.key === industry);
+      if (!group) throw new ExportError("That industry does not exist.");
+      const made = await createBatch(db, { user: session.user, name: str(form, "name"), targetRef: null, runId: null, group: group.key });
+      const asked = await sendForApproval(db, session.user, made.batches, "");
+      if (asked.sent === 0) return c.redirect(withMessage(`/exports/${made.batchId}`, "err", asked.text), 303);
+      // Whoever can approve it is asked to, there and then; anyone else is told it waits.
+      return confirmOrWait(c, { approvalId: asked.approvalIds[0]!, fallback: "/exports", waiting: asked.text });
     }
     const made = await createBatch(db, {
       user: session.user,

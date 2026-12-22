@@ -435,6 +435,54 @@ describe("enrichment through the pages", () => {
     await db.close();
   });
 
+  it("puts one industry's leads from every scrape into a single batch with a single approval", async () => {
+    const db = await freshDb();
+    const rita = await addUser(db, "Rita", "reviewer");
+    await addUser(db, "Ann", "admin");
+    await saveSettings(db, MANUAL, 2);
+    await importCsv(db, rita, "Name,Phone,City,State\nIron Gym,937-555-0311,Austin,TX\nSteel Gym,937-555-0312,Austin,TX\n", "Octoparse: Fitness / Gym - TX");
+    await importCsv(db, rita, "Name,Phone,City,State\nCoast Gym,937-555-0313,Fresno,CA\n", "Octoparse: Fitness / Gym - CA");
+    await importCsv(db, rita, "Name,Phone,City,State\nCalm Spa,937-555-0301,Fresno,CA\nStill Spa,937-555-0302,Fresno,CA\n", "Octoparse: Wellness - CA");
+    await db.query("UPDATE leads SET status = 'approved' WHERE status = 'in_review'");
+    const app = createApp({ db, config: testConfig(), fetchImpl: fakeApify([]).fetchImpl });
+    const who = await signIn(app, "rita");
+
+    // The card opens on the industries: one row each, with the scrapes its leads are from.
+    const page = (await get(app, who, "/exports")).replace(/<!-- -->/g, "");
+    expect(page).toContain("By industry, scrapes combined");
+    expect(page).toMatch(/<tr data-industry="fitness">.*?from 2 scrape\(s\): Fitness \/ Gym - CA, Fitness \/ Gym - TX.*?<td>3<\/td>/s);
+    expect(page).toMatch(/<tr data-industry="wellness">.*?from 1 scrape\(s\): Wellness - CA.*?<td>2<\/td>/s);
+    expect(page).toContain("Make a batch for each of the 2 industries");
+    expect(page).not.toContain('name="import_id"');
+    // One scrape at a time is still there, on the other tab.
+    const perScrape = await get(app, who, "/exports?by=scrape");
+    expect(perScrape).toContain('name="import_id"');
+    expect(perScrape).toContain("Make batches for all 3 scrapes");
+    expect(perScrape).not.toContain("data-industry=");
+
+    // Both gym scrapes in one batch, named as typed, with one approval asked for. The spas stay out.
+    const asked = message(await post(app, who, "/exports", { industry: "fitness", name: "Gyms, every state" }));
+    expect(asked).toContain("Batch created with 3 lead(s), Fitness. Approval requested.");
+    expect(await many(db, "SELECT e.name, e.status, count(*)::int AS n, count(DISTINCT l.run_id)::int AS scrapes FROM export_batches e JOIN export_batch_leads b ON b.batch_id = e.id JOIN leads l ON l.id = b.lead_id GROUP BY e.id ORDER BY e.id")).toEqual([
+      { name: "Gyms, every state", status: "awaiting_approval", n: 3, scrapes: 2 },
+    ]);
+    expect(await many(db, "SELECT subject_type, status FROM approvals")).toEqual([{ subject_type: "export_batch", status: "pending" }]);
+    expect(message(await post(app, who, "/exports", { industry: "fitness", name: "Again" }))).toContain("No approved leads of that industry are waiting");
+    expect(message(await post(app, who, "/exports", { industry: "nothing", name: "x" }))).toContain("That industry does not exist.");
+
+    // Every industry at once: here only the spas are left.
+    expect(message(await post(app, who, "/exports", { industry: "all" }))).toContain("Batch created with 2 lead(s), Wellness. Approval requested.");
+    expect(await get(app, who, "/exports")).toContain("No approved leads are waiting to be exported.");
+
+    // An admin who makes such a batch is asked to approve it there and then.
+    await importCsv(db, rita, "Name,Phone,City,State\nPeak Gym,937-555-0314,Reno,NV\n", "Octoparse: Fitness / Gym - NV");
+    await db.query("UPDATE leads SET status = 'approved' WHERE status = 'in_review'");
+    const ann = await signIn(app, "ann");
+    const made = await post(app, ann, "/exports", { industry: "fitness", name: "Gyms, Nevada" });
+    expect(made.headers.get("location")).toMatch(/\?confirm=3$/);
+    await db.close();
+  });
+
   it("says Apify is not connected when there is no token, and an approved run then does not start", async () => {
     const { db } = await setup();
     const { fetchImpl, calls } = fakeApify(ITEMS);
