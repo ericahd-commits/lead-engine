@@ -46,6 +46,7 @@ const ITEMS = [
     address: "12 Main St, Dayton, OH 45402",
     placeId: ID("A"),
     website: "https://alphavet.com/",
+    categoryName: "Veterinarian",
     totalScore: 4.7,
     reviewsCount: 212,
     permanentlyClosed: false,
@@ -60,6 +61,7 @@ const ITEMS = [
     address: "40 Oak Ave, Dayton, OH 45402",
     placeId: ID("B"),
     website: "http://www.betavet.com",
+    categoryName: "Animal hospital",
     emails: [],
     leadsEnrichment: [{ fullName: "Dana Reyes", jobTitle: "Owner", email: "dana@betavet.com", linkedinProfile: "http://linkedin.com/in/dana", companyWebsite: "betavet.com" }],
   },
@@ -377,8 +379,14 @@ describe("enrichment through the pages", () => {
     expect((await post(app, vic, "/enrich/1/to-export")).status).toBe(403);
     const sent = await post(app, rita, "/enrich/1/to-export");
     expect(message(sent)).toContain("4 lead(s) approved");
-    // Split by industry: the clinic with no category fits none, so its batch waits as a draft.
-    expect(message(sent)).toContain("2 batches created, one per industry: #1 Pet care (3), #2 Other (1).");
+    // Split by industry. Google gave a category for two of them. The lead Google did not find and
+    // the one it returned another business for have no Google category, so they fit none (even
+    // "Delta Pets" in a pet scrape), and their batch waits as a draft.
+    expect(message(sent)).toContain("2 batches created, one per industry: #1 Pet care (2), #2 Other (2).");
+    expect((await notEligible(db)).leads.filter((lead) => lead.reason === "category").map((lead) => [lead.business_name, lead.detail]).sort()).toEqual([
+      ["Delta Pets", "Google did not find this business, so it has no Google category"],
+      ["Echo Clinic", "Google returned a different business, so it has no Google category"],
+    ]);
     expect(message(sent)).toContain("Approval requested for #1.");
     expect((await leadStatuses(db, 1)).filter((lead) => lead.status === "approved")).toHaveLength(4);
     expect(await many(db, "SELECT decision, count(*)::int AS n FROM audit_decisions GROUP BY decision")).toEqual([{ decision: "approve", n: 4 }]);
@@ -740,35 +748,41 @@ describe("enrichment through the pages", () => {
         { title: "Mesa Fitness Center", placeId: ID("B"), categoryName: "Recreation center" },
         { title: "Peak Fitness Therapy", placeId: ID("C"), categoryName: "Physical therapist" },
         { title: "Tucson JCC Fitness", placeId: ID("D"), categoryName: "Gym" },
+        // Google's listing has no category at all.
+        { title: "Summit Gym", placeId: ID("E") },
       ]);
       const gyms = await importCsv(
         db,
         rita,
         "Name,Phone,City,State,Place_id,Category\n" +
           `Iron Gym,480-555-0201,Mesa,AZ,${ID("A")},Gym\nMesa Fitness Center,480-555-0202,Mesa,AZ,${ID("B")},Gym\n` +
-          `Peak Fitness Therapy,480-555-0203,Mesa,AZ,${ID("C")},Gym\nTucson JCC Fitness,480-555-0204,Tucson,AZ,${ID("D")},Gym\n`,
+          `Peak Fitness Therapy,480-555-0203,Mesa,AZ,${ID("C")},Gym\nTucson JCC Fitness,480-555-0204,Tucson,AZ,${ID("D")},Gym\n` +
+          `Summit Gym,480-555-0205,Mesa,AZ,${ID("E")},Gym\n`,
         "Octoparse: Fitness / Gym – AZ",
       );
       const run = await createEnrichRun(db, { user: rita, importId: gyms.runId, limit: null });
       await approve(db, rita, ann, run.runId);
       await startEnrichRun(db, config, apify.fetchImpl, { user: ann, runId: run.runId });
       await collectEnrichRun(db, config, apify.fetchImpl, run.runId);
-      expect(await approveEnrichRun(db, { user: rita, runId: run.runId, minReviews: 0, needVici: false })).toMatchObject({ approved: 4 });
+      expect(await approveEnrichRun(db, { user: rita, runId: run.runId, minReviews: 0, needVici: false })).toMatchObject({ approved: 5 });
 
-      // Only the gym is fitness now. The therapist is wellness; the recreation centre and the JCC fit nothing.
+      // Only the gym is fitness now. The therapist is wellness; the recreation centre and the JCC fit
+      // nothing, and neither does the gym Google gave no category for, whatever its scraped row says.
       expect((await waitingByIndustry(db)).map((industry) => [industry.group, industry.leads, industry.categories])).toEqual([
         ["fitness", 1, [{ category: "Gym", leads: 1 }]],
         ["wellness", 1, [{ category: "Physical therapist", leads: 1 }]],
-        ["other", 2, [{ category: "Gym", leads: 1 }, { category: "Recreation center", leads: 1 }]],
+        ["other", 3, [{ category: "Gym", leads: 1 }, { category: "No Google category after enrichment", leads: 1 }, { category: "Recreation center", leads: 1 }]],
       ]);
       expect((await notEligible(db)).leads.map((lead) => [lead.business_name, lead.reason, lead.detail]).sort()).toEqual([
         ["Mesa Fitness Center", "category", "Not a kind of place the lists take: Recreation center"],
+        ["Summit Gym", "category", "Google lists it with no category"],
         ["Tucson JCC Fitness", "category", 'Its name says it is not a business for the lists ("JCC")'],
       ]);
       // The Export page lists what each industry holds before a batch is made, also for one scrape.
       const app = createApp({ db, config, fetchImpl: apify.fetchImpl });
       const page = (await get(app, await signIn(app, "rita"), "/exports")).replace(/<!-- -->/g, "").replace(/\s+/g, " ");
-      expect(page).toContain("Check the categories first: 2 lead(s) in 2 industries, and 2 that fit none and are kept out of them");
+      expect(page).toContain("Check the categories first: 2 lead(s) in 2 industries, and 3 that fit none and are kept out of them");
+      expect(page).toContain("<td>No Google category after enrichment</td>");
       expect(page).toMatch(/data-category-table.*?<strong>Fitness<\/strong><\/td> ?<td>Gym<\/td> ?<td>1<\/td>.*?<strong>Other<\/strong><\/td> ?<td>Gym<\/td> ?<td>1<\/td>.*?<td>Recreation center<\/td> ?<td>1<\/td>/);
       // The fitness batch takes the one gym.
       const made = await createBatch(db, { user: rita, name: "Gyms", targetRef: null, runId: null, group: "fitness" });

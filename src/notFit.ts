@@ -1,6 +1,6 @@
 import { many, type Db } from "./db/db.js";
 import { NOT_PICKED } from "./enrich.js";
-import { groupOf, notAFit } from "./topics.js";
+import { groupOf, noGoogleCategory, notAFit } from "./topics.js";
 
 export type ListedLead = {
   id: number;
@@ -60,10 +60,11 @@ function reasonOf(status: string, why: string | null, hold: "brand" | "word" | n
 }
 
 export async function notEligible(db: Db): Promise<NotEligible> {
-  const rows = await many<Omit<SetAsideLead, "reason" | "detail"> & { status_reason: string | null; filter_hold: "brand" | "word" | null }>(
+  const rows = await many<Omit<SetAsideLead, "reason" | "detail"> & { status_reason: string | null; filter_hold: "brand" | "word" | null; enriched: boolean; outcome: string | null }>(
     db,
     `SELECT l.id, l.business_name, l.category, e.google_json->>'category' AS google_category, l.city, l.region, l.status,
-            l.status_reason, l.filter_hold, l.filter_brand, l.phone_e164 AS phone, s.name AS source_name, l.run_id
+            l.status_reason, l.filter_hold, l.filter_brand, l.phone_e164 AS phone, s.name AS source_name, l.run_id,
+            (e.lead_id IS NOT NULL) AS enriched, e.outcome
        FROM leads l JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
        LEFT JOIN lead_enrichment e ON e.lead_id = l.id
       WHERE l.status IN ('in_vici', 'blocked_dnc', 'duplicate', 'in_close', 'invalid', 'rejected', 'in_review', 'approved')
@@ -76,10 +77,17 @@ export async function notEligible(db: Db): Promise<NotEligible> {
     let detail = row.status_reason;
     // A lead still on its way that fits none of the industries: it is exported in the "Other" batch.
     if (!reason) {
-      const lead = { categories: [row.google_category, row.category], name: row.business_name };
+      const lead = { categories: [row.google_category, row.category], name: row.business_name, enriched: row.enriched };
       if (groupOf({ ...lead, source: row.source_name }) !== "other") continue;
       reason = "category";
-      detail = notAFit(lead) ?? "None of the industries the team works";
+      // An enriched lead with no Google category is not a fit (24 Dec 2026): say why it has none.
+      detail = noGoogleCategory(lead)
+        ? row.outcome === "not_found"
+          ? "Google did not find this business, so it has no Google category"
+          : row.outcome === "mismatch"
+            ? "Google returned a different business, so it has no Google category"
+            : "Google lists it with no category"
+        : (notAFit(lead) ?? "None of the industries the team works");
     }
     result.leads.push({ ...row, reason, detail });
     result.counts[reason] += 1;

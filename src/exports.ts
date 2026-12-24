@@ -8,7 +8,7 @@ import type { GoogleFacts } from "./enrich.js";
 import { splitPhone } from "./pipeline/normalize.js";
 import { loadSettings } from "./settings.js";
 import { applyFilters, brandOf, loadBrands } from "./filters.js";
-import { groupOf, GROUPS, hasCategory, type GroupKey } from "./topics.js";
+import { groupOf, GROUPS, hasCategory, noGoogleCategory, type GroupKey } from "./topics.js";
 
 export class ExportError extends Error {}
 
@@ -143,6 +143,8 @@ type WaitingLead = {
   google_website: string | null;
   google_title: string | null;
   source_name: string;
+  // An enrichment run looked the lead up (whatever it found).
+  enriched: boolean;
 };
 
 // Approved leads in no batch yet (a failed batch does not count), sorted into the industry each
@@ -151,7 +153,8 @@ async function waitingGroups(db: Db, only: { runId?: number | null; enrichRunId?
   const leads = await many<WaitingLead>(
     db,
     `SELECT l.id, l.run_id, l.business_name, l.category, l.website, l.website_domain, l.filter_ok, s.name AS source_name,
-            e.google_json->>'category' AS google_category, e.google_json->>'website' AS google_website, e.google_json->>'title' AS google_title
+            e.google_json->>'category' AS google_category, e.google_json->>'website' AS google_website, e.google_json->>'title' AS google_title,
+            (e.lead_id IS NOT NULL) AS enriched
        FROM leads l JOIN runs r ON r.id = l.run_id JOIN sources s ON s.id = r.source_id
        LEFT JOIN lead_enrichment e ON e.lead_id = l.id
      WHERE l.status = 'approved'
@@ -168,7 +171,7 @@ async function waitingGroups(db: Db, only: { runId?: number | null; enrichRunId?
   const groups = new Map<GroupKey | null, WaitingLead[]>();
   for (const lead of leads) {
     const brand = split && !lead.filter_ok && brandOf(brands, { names: [lead.business_name, lead.google_title], categories: [], sites: [lead.website, lead.website_domain, lead.google_website] });
-    const key = !split ? null : brand ? "brand" : groupOf({ categories: [lead.google_category, lead.category], name: lead.business_name, source: lead.source_name });
+    const key = !split ? null : brand ? "brand" : groupOf({ categories: [lead.google_category, lead.category], name: lead.business_name, source: lead.source_name, enriched: lead.enriched });
     groups.set(key, [...(groups.get(key) ?? []), lead]);
   }
   return { split, groups };
@@ -184,11 +187,16 @@ export type WaitingIndustry = {
   categories: { category: string; leads: number }[];
 };
 
-// The categories of some leads, most frequent first. "" is a lead with no category anywhere.
-function categoryCounts(leads: { google_category: string | null; category: string | null }[]): { category: string; leads: number }[] {
+// What the category list says for an enriched lead Google gave no category for.
+export const NO_GOOGLE_CATEGORY_ROW = "No Google category after enrichment";
+
+// The categories of some leads, most frequent first. "" is a lead that was never enriched and has
+// no category anywhere. An enriched lead is listed by Google's category alone.
+function categoryCounts(leads: { google_category: string | null; category: string | null; enriched: boolean }[]): { category: string; leads: number }[] {
   const counts = new Map<string, number>();
   for (const lead of leads) {
-    const category = (lead.google_category || lead.category || "").trim();
+    const sorted = { categories: [lead.google_category, lead.category], name: null, enriched: lead.enriched };
+    const category = noGoogleCategory(sorted) ? NO_GOOGLE_CATEGORY_ROW : (lead.google_category || lead.category || "").trim();
     counts.set(category, (counts.get(category) ?? 0) + 1);
   }
   return [...counts].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).map(([category, count]) => ({ category, leads: count }));
@@ -254,7 +262,7 @@ export async function createBatch(
       const note: BatchGroup = {
         group: batch.group,
         groupName: batch.groupName,
-        unknown: members.filter((lead) => !hasCategory([lead.google_category, lead.category])).length,
+        unknown: members.filter((lead) => !lead.enriched && !hasCategory([lead.google_category, lead.category])).length,
         siblings: batches.filter((other) => other !== batch).map((other) => ({ batchId: other.batchId, groupName: other.groupName, leads: other.leadCount })),
         categories: categoryCounts(members),
       };

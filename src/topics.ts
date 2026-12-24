@@ -47,6 +47,9 @@
 // such leads in and were changed with it: the scraped category was still read when Google's own
 // said something else, and a name with "fitness" or "gym" in it rescued a recreation centre or a
 // YMCA. Swimming and "Sports club" counted as fitness until then.
+// The same day Ericah added: an enriched lead Google gave no category for is not a fit. That is a
+// lead Google did not find, one it returned a different business for, and a listing with no
+// category. Its scraped category and its name no longer place it (the "enriched" flag below).
 
 export type Topic = {
   key: string;
@@ -141,10 +144,22 @@ const NOT_A_FIT_NAME =
   /\by[mw]ca\b|\bjcc\b|jewish community|boys (and|&|n) girls club|parks? (and|&) rec|\brec(reation)? (cent(er|re)|department|district|complex)|community (cent(er|re)|college)|senior (cent(er|re)|citizens)|aquatics? cent(er|re)|swim (school|club|team|academy)|swimming (school|pool|lessons)|trampoline park|shooting range|\bgun (range|club|shop|store)|firearms|university of|state university|campus rec|(high|middle|elementary) school|school district|(air force|army|naval|military|joint) base/i;
 
 /**
+ * A lead as it is sorted. categories: Google's own first, then the scraped one. enriched: an
+ * enrichment run looked the lead up, so only Google's category (the first) counts for it.
+ */
+export type SortedLead = { categories: (string | null | undefined)[]; name: string | null | undefined; enriched?: boolean | null };
+
+export const NO_GOOGLE_CATEGORY = "It was enriched and Google gave no category for it";
+
+/** Whether a lead was enriched and Google gave no category for it: such a lead fits no industry. */
+export const noGoogleCategory = (lead: SortedLead) => Boolean(lead.enriched) && known(lead.categories[0]) === "";
+
+/**
  * Why a lead is a kind of place no list takes, in words for the Not eligible page. Null: it is
  * not one. Judged by its first category (Google's own when enrichment read one), then its name.
  */
-export function notAFit(lead: { categories: (string | null | undefined)[]; name: string | null | undefined }): string | null {
+export function notAFit(lead: SortedLead): string | null {
+  if (noGoogleCategory(lead)) return NO_GOOGLE_CATEGORY;
   const category = deciding(lead.categories);
   if (category && NOT_A_FIT.test(category)) return `Not a kind of place the lists take: ${category}`;
   const word = known(lead.name).match(NOT_A_FIT_NAME)?.[0];
@@ -166,12 +181,13 @@ export type TopicVerdict = "on" | "off" | "unknown";
 
 /**
  * The industry a lead belongs to, whatever scrape it came from. Its first category decides: the
- * one Google gave when the lead was enriched, and the scraped one only when Google gave none
- * (until 24 Dec 2026 the scraped one was read as well, so a lead Google files under "Recreation
- * center" was still fitness when its scraped row said "Gym"). Then its name. Null: none of them,
- * no category at all, or a kind of place no list takes.
+ * one Google gave when the lead was enriched, and the scraped one only for a lead that was never
+ * enriched (until 24 Dec 2026 the scraped one was read as well, so a lead Google files under
+ * "Recreation center" was still fitness when its scraped row said "Gym"). Then its name. Null:
+ * none of them, no category at all, an enriched lead Google gave no category for, or a kind of
+ * place no list takes.
  */
-export function industryOf(lead: { categories: (string | null | undefined)[]; name: string | null | undefined }): Topic | null {
+export function industryOf(lead: SortedLead): Topic | null {
   if (notAFit(lead)) return null;
   const category = deciding(lead.categories);
   if (!category) return null;
@@ -199,10 +215,11 @@ export const GROUPS: { key: GroupKey; name: string }[] = [
 ];
 
 /**
- * The group a lead is exported in, when it is not of an approved brand. A lead with no category
- * anywhere goes with the industry its scrape was looking for, since nothing says otherwise.
+ * The group a lead is exported in, when it is not of an approved brand. A lead that was never
+ * enriched and has no category anywhere goes with the industry its scrape was looking for, since
+ * nothing says otherwise. An enriched lead Google gave no category for goes with none.
  */
-export function groupOf(lead: { categories: (string | null | undefined)[]; name: string | null | undefined; source: string | null | undefined }): GroupKey {
+export function groupOf(lead: SortedLead & { source: string | null | undefined }): GroupKey {
   if (notAFit(lead)) return "other";
   const industry = industryOf(lead) ?? (hasCategory(lead.categories) ? null : (TOPICS.find((topic) => topic.categories.test(known(lead.name))) ?? topicFor(lead.source)));
   return (industry?.key as GroupKey | undefined) ?? "other";
@@ -221,7 +238,7 @@ const deciding = (categories: (string | null | undefined)[]) => categories.map(k
  * "off": it has a category and nothing says so. "unknown": no category at all, so it cannot be
  * told and the lead is left where it is.
  */
-export function judgeTopic(topic: Topic, lead: { categories: (string | null | undefined)[]; name: string | null | undefined }): TopicVerdict {
+export function judgeTopic(topic: Topic, lead: SortedLead): TopicVerdict {
   const categories = lead.categories.map(known).filter(Boolean);
   if (notAFit(lead)) return "off";
   if (categories.some((category) => topic.categories.test(category) && !topic.never.test(category))) return "on";

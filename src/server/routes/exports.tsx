@@ -238,9 +238,10 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                   </summary>
                   <div style="padding:0 24px 16px;display:grid;gap:10px">
                     <span class="muted small">
-                      Each lead is sorted by the category Google gave when it was enriched; the category in the scraped file is used only when Google gave none. Public
-                      and community places, schools, sports venues, pools, stores and the like fit no industry, whatever their name says. Those are under Other,
-                      and on the <a href="/not-eligible?why=category">Not eligible page</a> with the reason.
+                      Each enriched lead is sorted by the category Google gave. An enriched lead Google gave no category for fits no industry; the category in
+                      the scraped file is used only for a lead that was never enriched. Public and community places, schools, sports venues, pools, stores and
+                      the like fit no industry either, whatever their name says. Those are under Other, and on the{" "}
+                      <a href="/not-eligible?why=category">Not eligible page</a> with the reason.
                     </span>
                     <table data-category-table>
                       <thead>

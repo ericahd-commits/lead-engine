@@ -45,8 +45,8 @@ const ALPHA = {
 };
 const ITEMS = [
   ALPHA,
-  { title: "Beta Animal Hospital", address: "40 Oak Ave, Dayton, OH 45402", placeId: ID("B"), totalScore: 5, reviewsCount: 12, reviews: [] },
-  { title: "Gone Grooming", address: "3 Ash St, Dayton, OH 45402", placeId: ID("G"), permanentlyClosed: true },
+  { title: "Beta Animal Hospital", address: "40 Oak Ave, Dayton, OH 45402", placeId: ID("B"), categoryName: "Animal hospital", totalScore: 5, reviewsCount: 12, reviews: [] },
+  { title: "Gone Grooming", address: "3 Ash St, Dayton, OH 45402", placeId: ID("G"), categoryName: "Pet groomer", permanentlyClosed: true },
 ];
 
 const ON = { ...DEFAULT_SETTINGS, handsFree: true, enrichReviewsPerLead: 100 };

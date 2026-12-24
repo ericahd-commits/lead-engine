@@ -80,6 +80,15 @@ describe("the category check", () => {
     expect(groupOf({ categories: ["Massage spa", "Medical spa"], name: "X", source: null })).toBe("wellness");
     expect(groupOf({ categories: ["Hotel", "Gym"], name: "X", source: "Octoparse: Fitness / Gym – AZ" })).toBe("other");
     expect(groupOf({ categories: [null, "Gym"], name: "X", source: null })).toBe("fitness");
+    // Once a lead is enriched, no Google category means it is not a fit: the scraped category,
+    // the name and the scrape no longer place it (24 Dec 2026).
+    const noGoogle = { categories: [null, "Gym"], name: "Iron Gym", source: "Octoparse: Fitness / Gym – AZ" };
+    expect(groupOf({ ...noGoogle, enriched: true })).toBe("other");
+    expect(groupOf({ ...noGoogle, categories: ["n/a", "Gym"], enriched: true })).toBe("other");
+    expect(industryOf({ ...noGoogle, enriched: true })).toBeNull();
+    expect(notAFit({ ...noGoogle, enriched: true })).toBe("It was enriched and Google gave no category for it");
+    expect(groupOf({ ...noGoogle, enriched: false })).toBe("fitness");
+    expect(groupOf({ ...noGoogle, categories: ["Gym", null], enriched: true })).toBe("fitness");
     expect(group("Medical clinic", "Serenity Med Spa")).toBe("beauty");
     expect(group("Medical clinic", "Brown Family Clinic")).toBe("other");
     // No category at all: by the name, then by what the scrape was looking for.
