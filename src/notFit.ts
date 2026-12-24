@@ -1,6 +1,6 @@
 import { many, type Db } from "./db/db.js";
 import { NOT_PICKED } from "./enrich.js";
-import { groupOf } from "./topics.js";
+import { groupOf, notAFit } from "./topics.js";
 
 export type ListedLead = {
   id: number;
@@ -76,9 +76,10 @@ export async function notEligible(db: Db): Promise<NotEligible> {
     let detail = row.status_reason;
     // A lead still on its way that fits none of the industries: it is exported in the "Other" batch.
     if (!reason) {
-      if (groupOf({ categories: [row.google_category, row.category], name: row.business_name, source: row.source_name }) !== "other") continue;
+      const lead = { categories: [row.google_category, row.category], name: row.business_name };
+      if (groupOf({ ...lead, source: row.source_name }) !== "other") continue;
       reason = "category";
-      detail = "None of the industries the team works";
+      detail = notAFit(lead) ?? "None of the industries the team works";
     }
     result.leads.push({ ...row, reason, detail });
     result.counts[reason] += 1;

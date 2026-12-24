@@ -3,7 +3,7 @@ import { createBatch, getBatch, getBatchLeads } from "../src/exports.js";
 import { notEligible } from "../src/notFit.js";
 import { decideLeads } from "../src/reviews.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
-import { groupOf, industryOf, judgeTopic, topicFor } from "../src/topics.js";
+import { groupOf, industryOf, judgeTopic, notAFit, topicFor } from "../src/topics.js";
 import { addUser, freshDb, importCsv } from "./helpers.js";
 
 const CSV =
@@ -76,14 +76,58 @@ describe("the category check", () => {
     })) {
       for (const category of categories) expect(group(category), category).toBe(key);
     }
-    // Google's own category is read before the scraped one, and the name only after both.
+    // Google's own category decides when there is one; the scraped one only stands in for it.
     expect(groupOf({ categories: ["Massage spa", "Medical spa"], name: "X", source: null })).toBe("wellness");
+    expect(groupOf({ categories: ["Hotel", "Gym"], name: "X", source: "Octoparse: Fitness / Gym – AZ" })).toBe("other");
+    expect(groupOf({ categories: [null, "Gym"], name: "X", source: null })).toBe("fitness");
     expect(group("Medical clinic", "Serenity Med Spa")).toBe("beauty");
     expect(group("Medical clinic", "Brown Family Clinic")).toBe("other");
     // No category at all: by the name, then by what the scrape was looking for.
     expect(group(null, "Iron Gym")).toBe("fitness");
     expect(group("null", "Mystery Place", "Octoparse: HVAC – CA")).toBe("home");
     expect(group(null, "Mystery Place")).toBe("other");
+  });
+
+  it("keeps the kinds of places the dialer team sent back out of every industry", () => {
+    const fitness = "Octoparse: Fitness / Gym – AZ";
+    const group = (category: string | null, name = "Some Fitness Gym") => groupOf({ categories: [category], name, source: fitness });
+    // By the category, whatever the name says.
+    for (const category of [
+      "Recreation center", "Community center", "Senior citizen center", "Park", "City government office",
+      "Amusement center", "Indoor playground", "Trampoline park", "Family entertainment center",
+      "Sports complex", "Swimming pool", "Swim school", "Aquatic centre", "Ice skating rink", "Bowling alley", "Golf club", "Tennis club", "Pickleball court",
+      "School", "High school", "University", "College", "Military base", "Youth organization", "Non-profit organization",
+      "Gun shop", "Shooting range", "Firearms academy",
+      "Bicycle store", "Sporting goods store", "Martial arts supply store", "Restaurant", "Hospital", "Medical clinic",
+    ]) {
+      expect(group(category), category).toBe("other");
+    }
+    // Therapy and chiropractic are wellness, not fitness, also with a name that says fitness.
+    expect(group("Physical therapy clinic", "Peak Fitness Physical Therapy")).toBe("wellness");
+    expect(group("Chiropractor", "Fitness Chiropractic")).toBe("wellness");
+    // By the name, for an institution Google files under "Gym".
+    for (const name of ["Mesa Family YMCA", "Tucson JCC", "Boys & Girls Clubs of the Valley", "Gilbert Parks and Recreation", "Eastside Recreation Center", "Sun City Senior Center", "University of Arizona Campus Recreation", "Luke Air Force Base Fitness Center"]) {
+      expect(group("Gym", name), name).toBe("other");
+      expect(notAFit({ categories: ["Gym"], name }), name).toMatch(/^Its name says/);
+    }
+    expect(group(null, "Valley YMCA")).toBe("other");
+    expect(notAFit({ categories: ["Recreation center", "Gym"], name: "X" })).toBe("Not a kind of place the lists take: Recreation center");
+    // Businesses stay, also where a word of theirs is close to one of those.
+    for (const [category, name, key] of [
+      ["Gym", "Orange County CrossFit", "fitness"],
+      ["Yoga studio", "College Park Yoga", "fitness"],
+      ["Martial arts school", "Tiger Dojo", "fitness"],
+      ["Rock climbing gym", "Parkour Gym", "fitness"],
+      ["Boot camp", "Burn", "fitness"],
+      ["Sports club", "Iron Fitness", "fitness"],
+      ["Sports club", "Phoenix Soccer Club", "other"],
+      ["Barber shop", "University Barbers", "beauty"],
+      ["Animal hospital", "Paws", "pets"],
+      ["Plumber", "Navy Plumbing", "home"],
+    ] as const) {
+      expect(groupOf({ categories: [category], name, source: null }), name).toBe(key);
+      expect(notAFit({ categories: [category], name }), name).toBeNull();
+    }
   });
 
   it("judges a lead by its Google category, with the name as a second chance", () => {

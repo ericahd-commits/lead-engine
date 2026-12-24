@@ -174,7 +174,25 @@ async function waitingGroups(db: Db, only: { runId?: number | null; enrichRunId?
   return { split, groups };
 }
 
-export type WaitingIndustry = { group: GroupKey; name: string; leads: number; scrapes: string[] };
+export type WaitingIndustry = {
+  group: GroupKey;
+  name: string;
+  leads: number;
+  scrapes: string[];
+  // What is in it, by the category each lead was sorted by (Google's own when enrichment read
+  // one), most frequent first, so it can be looked over before a batch is made (24 Dec 2026).
+  categories: { category: string; leads: number }[];
+};
+
+// The categories of some leads, most frequent first. "" is a lead with no category anywhere.
+function categoryCounts(leads: { google_category: string | null; category: string | null }[]): { category: string; leads: number }[] {
+  const counts = new Map<string, number>();
+  for (const lead of leads) {
+    const category = (lead.google_category || lead.category || "").trim();
+    counts.set(category, (counts.get(category) ?? 0) + 1);
+  }
+  return [...counts].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).map(([category, count]) => ({ category, leads: count }));
+}
 
 // The same waiting leads by industry, whatever scrape they came from, and the scrapes each
 // industry's leads are from (newest first). One batch can then take a whole industry (asked on
@@ -188,7 +206,7 @@ export async function waitingByIndustry(db: Db): Promise<WaitingIndustry[]> {
     if (!members) return [];
     const scrapes = new Map<number, string>();
     for (const lead of members) scrapes.set(lead.run_id, lead.source_name.replace(/^Octoparse: /, ""));
-    return [{ group: group.key, name: group.name, leads: members.length, scrapes: [...scrapes].sort((a, b) => b[0] - a[0]).map(([, name]) => name) }];
+    return [{ group: group.key, name: group.name, leads: members.length, scrapes: [...scrapes].sort((a, b) => b[0] - a[0]).map(([, name]) => name), categories: categoryCounts(members) }];
   });
 }
 
@@ -233,17 +251,12 @@ export async function createBatch(
     for (const batch of batches) {
       if (!batch.group) continue;
       const members = groups.get(batch.group)!;
-      const categories = new Map<string, number>();
-      for (const lead of members) {
-        const category = (lead.google_category || lead.category || "").trim();
-        categories.set(category, (categories.get(category) ?? 0) + 1);
-      }
       const note: BatchGroup = {
         group: batch.group,
         groupName: batch.groupName,
         unknown: members.filter((lead) => !hasCategory([lead.google_category, lead.category])).length,
         siblings: batches.filter((other) => other !== batch).map((other) => ({ batchId: other.batchId, groupName: other.groupName, leads: other.leadCount })),
-        categories: [...categories].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).map(([category, count]) => ({ category, leads: count })),
+        categories: categoryCounts(members),
       };
       await tx.query("UPDATE export_batches SET topic_json = $2::jsonb WHERE id = $1", [batch.batchId, JSON.stringify(note)]);
     }

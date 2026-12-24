@@ -93,7 +93,11 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
     const waitingTotal = waiting.reduce((sum, scrape) => sum + scrape.leads, 0);
     // With more than one scrape waiting, a whole industry can go into one batch (22 Dec 2026).
     // That is what the card opens on; one scrape at a time is the other tab.
-    const industries = byIndustry && waiting.length > 1 ? await waitingByIndustry(db) : [];
+    const sorted = byIndustry ? await waitingByIndustry(db) : [];
+    const industries = waiting.length > 1 ? sorted : [];
+    // The fold under the table: what is in each industry, to look over before a batch is made.
+    const SHOWN = 15;
+    const notFit = sorted.find((industry) => industry.group === "other")?.leads ?? 0;
     const combine = industries.length > 0 && c.req.query("by") !== "scrape";
     const today = new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short" });
     const fromScrapes = (names: string[]) => (names.length <= 3 ? names.join(", ") : `${names.slice(0, 3).join(", ")} and ${count(names.length - 3)} more`);
@@ -223,6 +227,58 @@ export function registerExportRoutes(app: App, { db, config, fetchImpl }: Deps):
                   </tbody>
                 </table>
               </div>
+              {sorted.length > 0 ? (
+                <details class="raw" data-category-check>
+                  <summary>
+                    <span>
+                      Check the categories first: {count(waitingTotal - notFit)} lead(s) in {count(sorted.length - (notFit > 0 ? 1 : 0))} industr{sorted.length - (notFit > 0 ? 1 : 0) === 1 ? "y" : "ies"}
+                      {notFit > 0 ? `, and ${count(notFit)} that fit none and are kept out of them` : ""}
+                    </span>
+                    <span class="muted">Show</span>
+                  </summary>
+                  <div style="padding:0 24px 16px;display:grid;gap:10px">
+                    <span class="muted small">
+                      Each lead is sorted by the category Google gave when it was enriched; the category in the scraped file is used only when Google gave none. Public
+                      and community places, schools, sports venues, pools, stores and the like fit no industry, whatever their name says. Those are under Other,
+                      and on the <a href="/not-eligible?why=category">Not eligible page</a> with the reason.
+                    </span>
+                    <table data-category-table>
+                      <thead>
+                        <tr>
+                          <th>Industry</th>
+                          <th>Category it was sorted by</th>
+                          <th>Leads</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {sorted.flatMap((industry) => {
+                          const rest = industry.categories.slice(SHOWN);
+                          return [
+                            ...industry.categories.slice(0, SHOWN).map((row, at) => (
+                              <tr>
+                                <td>{at === 0 ? <strong>{industry.name}</strong> : null}</td>
+                                <td>{row.category || <span class="muted">No category; went by its name or its scrape</span>}</td>
+                                <td>{count(row.leads)}</td>
+                              </tr>
+                            )),
+                            ...(rest.length > 0
+                              ? [
+                                  <tr>
+                                    <td></td>
+                                    <td class="muted" title={rest.map((row) => `${row.category || "No category"} (${row.leads})`).join(", ")}>
+                                      and {count(rest.length)} more categor{rest.length === 1 ? "y" : "ies"}
+                                    </td>
+                                    <td>{count(rest.reduce((sum, row) => sum + row.leads, 0))}</td>
+                                  </tr>,
+                                ]
+                              : []),
+                          ];
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+              ) : null}
               <div class="card-f">
                 <span class="fill muted small">Nothing leaves the app until an admin approves the batch. After that an admin loads it into a VICIdial list, or the file is downloaded.</span>
               </div>

@@ -55,8 +55,16 @@ describe("the brand list", () => {
     // A stylist renting a room in a salon suite may link to the suite: the website alone does not count.
     expect(brand("Hair by Jane", "solasalonstudios.com/jane")).toBeNull();
     expect(brand("Not Mygym", "notmygym.com")).toBeNull();
-    // Every brand on Alonso's list is there, and the two that are no names catch nothing.
-    expect(brands).toHaveLength(83);
+    // The chains the dialer team sent back on 24 Dec 2026. The play centres are not wanted at all.
+    expect(brand("Burn Boot Camp - Mesa, AZ")).toBe("Burn Boot Camp");
+    expect(brand("9Round Kickboxing Fitness")).toBe("9Round");
+    expect(brand("Curves")).toBe("Curves");
+    expect(brand("Dangerous Curves Pole Studio")).toBeNull();
+    expect(brand("Sky Zone Trampoline Park")).toBe("Sky Zone");
+    expect(brands.find((item) => item.name === "Sky Zone")?.decision).toBe("never");
+    expect(brands.find((item) => item.name === "Retro Fitness")?.decision).toBe("undecided");
+    // Every brand on Alonso's list is there with those 15, and the two that are no names catch nothing.
+    expect(brands).toHaveLength(98);
     expect(brands.filter((item) => !item.names && !item.sites).map((item) => item.name)).toEqual(["Hospital or health-system owned locations", "Dermatology private-equity groups"]);
     expect(brandOf([{ id: 1, name: "Empty", kind: "corporate", names: "", sites: "", decision: "undecided" } as Brand], { names: [""], categories: [], sites: [""] })).toBeNull();
     await db.close();

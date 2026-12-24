@@ -39,6 +39,14 @@
 // A plain "Medical clinic", "Community center" or "Contractor" counts for none of them unless
 // the business name says otherwise. Holistic and Reiki businesses count for none: they are held
 // before this matters (filters.ts).
+//
+// 24 Dec 2026, the dialer team's review of the VICIdial list "Fitness Test Erica" (999931): 1,198
+// of its leads were not a fit and 67 were chains. What they asked to be kept out is NOT_A_FIT
+// below (kinds of places no list takes), the new words in the fitness "never" (medical and
+// therapy places are not gyms), and the chains, which are brands (migration 0021). Two things let
+// such leads in and were changed with it: the scraped category was still read when Google's own
+// said something else, and a name with "fitness" or "gym" in it rescued a recreation centre or a
+// YMCA. Swimming and "Sports club" counted as fitness until then.
 
 export type Topic = {
   key: string;
@@ -70,8 +78,9 @@ export const TOPICS: Topic[] = [
     name: "Fitness",
     scrapes: /fitness|\bgym|personal train|yoga|pilates|\bbarre\b|dance|martial|gymnastic|boxing|crossfit/i,
     categories:
-      /\bgym|fitness|personal trainer|yoga|pilates|\bbarre\b|\bdanc(e|ing)|ballet|martial art|karate|taekwondo|judo|jiu|boxing|muay thai|kickbox|self defense|gymnastic|indoor cycling|rock climbing|boot camp|salsa|athletic club|sports club|aerial sports|parkour|body shaping|crossfit|climbing gym|swim(ming)? (school|club|instructor|lessons?|class(es)?)|^swimming pool$/i,
-    never: /store|\bshop\b|wholesaler|supplier|night club|dance club|dance hall|playground/i,
+      /\bgym|fitness|personal trainer|yoga|pilates|\bbarre\b|\bdanc(e|ing)|ballet|martial art|karate|taekwondo|judo|jiu|boxing|muay thai|kickbox|self defense|gymnastic|indoor cycling|rock climbing|boot camp|salsa|athletic club|aerial sports|parkour|body shaping|crossfit|climbing gym/i,
+    // Therapy and medical places are wellness or nothing, whatever their name says ("Peak Fitness Rehab").
+    never: /store|\bshop\b|wholesaler|supplier|night club|dance club|dance hall|playground|physical therap|chiropract|medical|clinic|doctor|physician|hospital|rehabilitation/i,
   },
   {
     key: "pets",
@@ -109,6 +118,39 @@ export const TOPICS: Topic[] = [
   },
 ];
 
+// Kinds of places no list takes, by the category (24 Dec 2026, see the top of this file): public
+// and community places, schools, the military, nonprofits, family entertainment, sports venues,
+// pools and swim schools, firearms, stores and restaurants, hospitals. A lead filed under one of
+// these belongs to no industry, and its name does not rescue it.
+const NOT_A_FIT = new RegExp(
+  [
+    "\\brecreation\\b|community cent(er|re)|senior (citizen )?cent(er|re)|civic cent(er|re)|\\bparks?\\b|government|city hall",
+    "amusement|trampoline|playground|indoor play|play ?cent(er|re)|family entertainment|entertainment cent(er|re)",
+    "sports complex|stadium|\\barena\\b|athletic field|aquatic|swimming|\\bswim\\b|water park|skating|ice rink|hockey|bowling|\\bgolf|tennis|pickleball|racquetball|country club",
+    "^school$|(elementary|primary|middle|high|secondary|charter|private|public|preparatory|boarding|vocational|trade|nursery|montessori)[ -]school|preschool|school district|kindergarten|university|college|educational institution",
+    "military|\\barmy\\b|air force|\\bnav(y|al)\\b|non-?profit|charit|youth (organi[sz]ation|cent(er|re)|club)",
+    "firearm|\\bguns?\\b|shooting|ammunition",
+    "\\bstores?\\b|bicycle|sporting goods|restaurant|(?<!animal |veterinary |pet )hospital",
+  ].join("|"),
+  "i",
+);
+
+// The same by the name, for a place Google files under "Gym" or "Fitness center" all the same.
+// Only words that name an institution: "University Barbers" and "College Park Yoga" are businesses.
+const NOT_A_FIT_NAME =
+  /\by[mw]ca\b|\bjcc\b|jewish community|boys (and|&|n) girls club|parks? (and|&) rec|\brec(reation)? (cent(er|re)|department|district|complex)|community (cent(er|re)|college)|senior (cent(er|re)|citizens)|aquatics? cent(er|re)|swim (school|club|team|academy)|swimming (school|pool|lessons)|trampoline park|shooting range|\bgun (range|club|shop|store)|firearms|university of|state university|campus rec|(high|middle|elementary) school|school district|(air force|army|naval|military|joint) base/i;
+
+/**
+ * Why a lead is a kind of place no list takes, in words for the Not eligible page. Null: it is
+ * not one. Judged by its first category (Google's own when enrichment read one), then its name.
+ */
+export function notAFit(lead: { categories: (string | null | undefined)[]; name: string | null | undefined }): string | null {
+  const category = deciding(lead.categories);
+  if (category && NOT_A_FIT.test(category)) return `Not a kind of place the lists take: ${category}`;
+  const word = known(lead.name).match(NOT_A_FIT_NAME)?.[0];
+  return word ? `Its name says it is not a business for the lists ("${word.trim()}")` : null;
+}
+
 /** What a scrape was looking for, read from its name. Null: this scrape is not checked. */
 export function topicFor(sourceName: string | null | undefined): Topic | null {
   if (!sourceName) return null;
@@ -123,15 +165,21 @@ export function topicByKey(key: string | null | undefined): Topic | null {
 export type TopicVerdict = "on" | "off" | "unknown";
 
 /**
- * The industry a lead belongs to, whatever scrape it came from. Its categories are read in the
- * order given (Google's own first), then its name. Null: none of them, or no category at all.
+ * The industry a lead belongs to, whatever scrape it came from. Its first category decides: the
+ * one Google gave when the lead was enriched, and the scraped one only when Google gave none
+ * (until 24 Dec 2026 the scraped one was read as well, so a lead Google files under "Recreation
+ * center" was still fitness when its scraped row said "Gym"). Then its name. Null: none of them,
+ * no category at all, or a kind of place no list takes.
  */
 export function industryOf(lead: { categories: (string | null | undefined)[]; name: string | null | undefined }): Topic | null {
-  for (const category of lead.categories) {
-    const topic = TOPICS.find((item) => judgeTopic(item, { categories: [category], name: null }) === "on");
-    if (topic) return topic;
-  }
-  return TOPICS.find((topic) => judgeTopic(topic, lead) === "on") ?? null;
+  if (notAFit(lead)) return null;
+  const category = deciding(lead.categories);
+  if (!category) return null;
+  return (
+    TOPICS.find((item) => judgeTopic(item, { categories: [category], name: null }) === "on") ??
+    TOPICS.find((topic) => judgeTopic(topic, { categories: [category], name: lead.name }) === "on") ??
+    null
+  );
 }
 
 // ---- The groups an export is split into (Alonso's VICIdial lists, 16 Dec 2026) ----
@@ -155,6 +203,7 @@ export const GROUPS: { key: GroupKey; name: string }[] = [
  * anywhere goes with the industry its scrape was looking for, since nothing says otherwise.
  */
 export function groupOf(lead: { categories: (string | null | undefined)[]; name: string | null | undefined; source: string | null | undefined }): GroupKey {
+  if (notAFit(lead)) return "other";
   const industry = industryOf(lead) ?? (hasCategory(lead.categories) ? null : (TOPICS.find((topic) => topic.categories.test(known(lead.name))) ?? topicFor(lead.source)));
   return (industry?.key as GroupKey | undefined) ?? "other";
 }
@@ -164,6 +213,9 @@ export const hasCategory = (categories: (string | null | undefined)[]) => catego
 
 const known = (value: string | null | undefined) => (value && !/^(null|undefined|none|n\/a)$/i.test(value.trim()) ? value.trim() : "");
 
+// The category a lead is sorted by: the first one it has.
+const deciding = (categories: (string | null | undefined)[]) => categories.map(known).find(Boolean) ?? "";
+
 /**
  * "on": a category (or, failing that, the name) says it is that kind of business.
  * "off": it has a category and nothing says so. "unknown": no category at all, so it cannot be
@@ -171,6 +223,7 @@ const known = (value: string | null | undefined) => (value && !/^(null|undefined
  */
 export function judgeTopic(topic: Topic, lead: { categories: (string | null | undefined)[]; name: string | null | undefined }): TopicVerdict {
   const categories = lead.categories.map(known).filter(Boolean);
+  if (notAFit(lead)) return "off";
   if (categories.some((category) => topic.categories.test(category) && !topic.never.test(category))) return "on";
   if (categories.length === 0) return "unknown";
   // Something that sells or teaches is not rescued by its name ("Sally Beauty Supply").

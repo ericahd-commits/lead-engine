@@ -4,7 +4,7 @@ import { decideApproval, requestApproval } from "../src/approvals.js";
 import { startEnrichment } from "../src/adapters/apify.js";
 import { testConfig } from "../src/config.js";
 import { collectEnrichRun, countEligible, createEnrichRun, getEnrichRun, holdLowReviewLeads, judge, reviewRuleState, monthSpend, sameName, startEnrichRun, describeEnrichRun, perLeadMaxUsd } from "../src/enrich.js";
-import { batchCsv, createBatch, getBatchLeads } from "../src/exports.js";
+import { batchCsv, createBatch, getBatchLeads, waitingByIndustry } from "../src/exports.js";
 import { approveEnrichRun, decideLeads, runExportStates } from "../src/reviews.js";
 import { createApp } from "../src/server/app.js";
 import { DEFAULT_SETTINGS, saveSettings } from "../src/settings.js";
@@ -725,6 +725,54 @@ describe("enrichment through the pages", () => {
       // The other scrape is not touched, and Put them back undoes all of it.
       expect(await countEligible(db, spa.runId)).toBe(1);
       expect(message(await post(app, who, "/not-eligible/put-back", { import_id: String(gyms.runId) }))).toContain("4 lead(s) were put back and wait for enrichment again.");
+      await db.close();
+    });
+
+    it("sorts an enriched lead by the category Google gave, and keeps places the lists do not take out of every industry", async () => {
+      const db = await freshDb();
+      const rita = await addUser(db, "Rita", "reviewer");
+      const ann = await addUser(db, "Ann", "admin");
+      await saveSettings(db, { ...MANUAL, enrichMinReviews: 0 }, ann.id);
+      const config = testConfig({ apifyApiToken: "apify_test" });
+      // Every row was scraped as "Gym". Google says what each one is.
+      const apify = fakeApify([
+        { title: "Iron Gym", placeId: ID("A"), categoryName: "Gym" },
+        { title: "Mesa Fitness Center", placeId: ID("B"), categoryName: "Recreation center" },
+        { title: "Peak Fitness Therapy", placeId: ID("C"), categoryName: "Physical therapist" },
+        { title: "Tucson JCC Fitness", placeId: ID("D"), categoryName: "Gym" },
+      ]);
+      const gyms = await importCsv(
+        db,
+        rita,
+        "Name,Phone,City,State,Place_id,Category\n" +
+          `Iron Gym,480-555-0201,Mesa,AZ,${ID("A")},Gym\nMesa Fitness Center,480-555-0202,Mesa,AZ,${ID("B")},Gym\n` +
+          `Peak Fitness Therapy,480-555-0203,Mesa,AZ,${ID("C")},Gym\nTucson JCC Fitness,480-555-0204,Tucson,AZ,${ID("D")},Gym\n`,
+        "Octoparse: Fitness / Gym – AZ",
+      );
+      const run = await createEnrichRun(db, { user: rita, importId: gyms.runId, limit: null });
+      await approve(db, rita, ann, run.runId);
+      await startEnrichRun(db, config, apify.fetchImpl, { user: ann, runId: run.runId });
+      await collectEnrichRun(db, config, apify.fetchImpl, run.runId);
+      expect(await approveEnrichRun(db, { user: rita, runId: run.runId, minReviews: 0, needVici: false })).toMatchObject({ approved: 4 });
+
+      // Only the gym is fitness now. The therapist is wellness; the recreation centre and the JCC fit nothing.
+      expect((await waitingByIndustry(db)).map((industry) => [industry.group, industry.leads, industry.categories])).toEqual([
+        ["fitness", 1, [{ category: "Gym", leads: 1 }]],
+        ["wellness", 1, [{ category: "Physical therapist", leads: 1 }]],
+        ["other", 2, [{ category: "Gym", leads: 1 }, { category: "Recreation center", leads: 1 }]],
+      ]);
+      expect((await notEligible(db)).leads.map((lead) => [lead.business_name, lead.reason, lead.detail]).sort()).toEqual([
+        ["Mesa Fitness Center", "category", "Not a kind of place the lists take: Recreation center"],
+        ["Tucson JCC Fitness", "category", 'Its name says it is not a business for the lists ("JCC")'],
+      ]);
+      // The Export page lists what each industry holds before a batch is made, also for one scrape.
+      const app = createApp({ db, config, fetchImpl: apify.fetchImpl });
+      const page = (await get(app, await signIn(app, "rita"), "/exports")).replace(/<!-- -->/g, "").replace(/\s+/g, " ");
+      expect(page).toContain("Check the categories first: 2 lead(s) in 2 industries, and 2 that fit none and are kept out of them");
+      expect(page).toMatch(/data-category-table.*?<strong>Fitness<\/strong><\/td> ?<td>Gym<\/td> ?<td>1<\/td>.*?<strong>Other<\/strong><\/td> ?<td>Gym<\/td> ?<td>1<\/td>.*?<td>Recreation center<\/td> ?<td>1<\/td>/);
+      // The fitness batch takes the one gym.
+      const made = await createBatch(db, { user: rita, name: "Gyms", targetRef: null, runId: null, group: "fitness" });
+      expect((await getBatchLeads(db, made.batchId)).map((lead) => lead.business_name)).toEqual(["Iron Gym"]);
       await db.close();
     });
 
